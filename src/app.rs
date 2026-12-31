@@ -181,16 +181,45 @@ struct ReconnectCtx {
     udid: String,
     host_id: String,
     rp: Vec<u8>,
+    pair_record: Vec<u8>,
     tailscale_ip: Option<IpAddr>,
+    config: Arc<ConfigStore>,
 }
 
 impl ReconnectCtx {
-    async fn reconnect(&self, transport: Transport) -> Result<Session, ConnectError> {
+    fn cached_wifi_ip(&self) -> Option<IpAddr> {
+        self.config.get().wifi_ip.parse().ok()
+    }
+
+    fn remember_wifi_ip(&self, ip: IpAddr) {
+        if !ip.is_ipv4() {
+            return;
+        }
+        let text = ip.to_string();
+        if self.config.get().wifi_ip != text {
+            match self.config.update(|s| s.wifi_ip = text.clone()) {
+                Ok(_) => tracing::info!("IP Wi-Fi iPhone disimpan: {text}"),
+                Err(e) => tracing::warn!("gagal menyimpan IP Wi-Fi iPhone: {e}"),
+            }
+        }
+    }
+
+    async fn connect(&self, transport: Transport) -> Result<Session, ConnectError> {
         match transport {
             Transport::Usb => usb::connect(&self.udid)
                 .await
-                .map_err(ConnectError::transient),
-            Transport::Wifi => network::connect_wifi(&self.host_id, &self.rp).await,
+                .map_err(|e| ConnectError::transient(format!("Koneksi lewat kabel gagal: {e}"))),
+            Transport::Wifi => {
+                let (session, ip) = network::connect_wifi(
+                    &self.host_id,
+                    &self.rp,
+                    &self.pair_record,
+                    self.cached_wifi_ip(),
+                )
+                .await?;
+                self.remember_wifi_ip(ip);
+                Ok(session)
+            }
             Transport::Tailscale => {
                 let ip = self.tailscale_ip.ok_or_else(|| {
                     ConnectError::transient("Tailscale belum dipilih di wizard.")
@@ -198,6 +227,10 @@ impl ReconnectCtx {
                 network::connect_tailscale(ip, 0, &self.host_id, &self.rp).await
             }
         }
+    }
+
+    async fn reconnect(&self, transport: Transport) -> Result<Session, ConnectError> {
+        self.connect(transport).await
     }
 }
 
@@ -583,6 +616,7 @@ impl Engine {
         let host_id = settings.host_id;
         let ddi_root = self.config.paths().ddi.clone();
         let pair_record = pair_record.clone();
+        let config = self.config.clone();
         let internal = self.internal_tx.clone();
         let emit = self.emit.clone();
         tokio::spawn(async move {
@@ -601,6 +635,7 @@ impl Engine {
                 &rp,
                 &pair_record,
                 &ddi_root,
+                &config,
                 &progress,
             )
             .await;
@@ -733,13 +768,15 @@ impl Engine {
             return;
         }
         let settings = self.config.get();
-        let Some(rp) = self.vault.load().ok().and_then(|s| s.rp_pairing()) else {
+        let secrets = self.vault.load().ok().unwrap_or_default();
+        let Some(rp) = secrets.rp_pairing() else {
             self.emit(
                 "connection_error",
                 json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
             );
             return;
         };
+        let pair_record = secrets.pair_record().unwrap_or_default();
         if settings.udid.is_empty() {
             let _ = self.config.update(|s| s.wizard_done = false);
             self.emit_init();
@@ -754,7 +791,9 @@ impl Engine {
             udid: settings.udid,
             host_id: settings.host_id,
             rp,
+            pair_record,
             tailscale_ip,
+            config: self.config.clone(),
         };
         let ddi_root = self.config.paths().ddi.clone();
         let internal = self.internal_tx.clone();
@@ -792,20 +831,7 @@ impl Engine {
                         json!({ "phase": "tailscale", "message": format!("Mencoba Tailscale {}...", ctx.tailscale_ip.map(|ip| ip.to_string()).unwrap_or_default()) }),
                     ),
                 }
-                let attempt = match transport {
-                    Transport::Usb => usb::connect(&ctx.udid).await.map_err(|e| {
-                        ConnectError::transient(format!("Koneksi lewat kabel gagal: {e}"))
-                    }),
-                    Transport::Wifi => network::connect_wifi(&ctx.host_id, &ctx.rp).await,
-                    Transport::Tailscale => match ctx.tailscale_ip {
-                        Some(ip) => {
-                            network::connect_tailscale(ip, 0, &ctx.host_id, &ctx.rp).await
-                        }
-                        None => Err(ConnectError::transient(
-                            "Tailscale belum dipilih di wizard.",
-                        )),
-                    },
-                };
+                let attempt = ctx.connect(transport).await;
                 match attempt {
                     Ok(session) => {
                         connected = Some((transport, session));
@@ -932,8 +958,33 @@ impl Engine {
         self.emit("media_state", json!({ "running": true, "reason": "active" }));
         self.state = State::Active(Box::new(active));
         self.backoff_attempt = 0;
+        if transport == Transport::Usb {
+            self.spawn_usb_wifi_wake();
+        }
         self.queue_startup_setup();
         Ok(())
+    }
+
+    /// While a USB tunnel is live, enable iOS Wi-Fi lockdown and wake the
+    /// Remote Pairing Wi-Fi listener in the background so unplugging the
+    /// cable can fall straight into local Wi-Fi.
+    fn spawn_usb_wifi_wake(&self) {
+        let Some(rp) = self.vault.load().ok().and_then(|s| s.rp_pairing()) else {
+            return;
+        };
+        let settings = self.config.get();
+        if settings.udid.is_empty() {
+            return;
+        }
+        let udid = settings.udid;
+        let sending_host = self.sending_host.clone();
+        tokio::spawn(async move {
+            if usb::wake_wifi_over_usb(&udid, &rp, &sending_host).await {
+                tracing::info!("Wi-Fi lockdown & Remote Pairing siap lewat USB untuk {udid}");
+            } else {
+                tracing::debug!("wake Wi-Fi lewat USB tidak terkonfirmasi untuk {udid}");
+            }
+        });
     }
 
     /// Queues the automatic unlock + brightness/volume floor routine whenever
@@ -1377,13 +1428,21 @@ impl Engine {
                     self.notice("error", "Belum ada iPhone yang dipasangkan.");
                     return;
                 }
-                let Some(rp) = self.vault.load().ok().and_then(|s| s.rp_pairing()) else {
+                let Some(secrets) = self.vault.load().ok() else {
                     self.notice(
                         "error",
                         "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB.",
                     );
                     return;
                 };
+                let Some(rp) = secrets.rp_pairing() else {
+                    self.notice(
+                        "error",
+                        "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB.",
+                    );
+                    return;
+                };
+                let pair_record = secrets.pair_record().unwrap_or_default();
                 self.reconnect_at = None;
                 let state = std::mem::replace(&mut self.state, State::Idle);
                 match state {
@@ -1402,21 +1461,21 @@ impl Engine {
                     udid: settings.udid,
                     host_id: settings.host_id,
                     rp,
+                    pair_record,
                     tailscale_ip,
+                    config: self.config.clone(),
                 };
                 let ddi_root = self.config.paths().ddi.clone();
                 let internal = self.internal_tx.clone();
                 let emit = self.emit.clone();
                 let task = tokio::spawn(async move {
                     let progress = status_progress(emit.clone());
-                    let result = match usb::connect(&ctx.udid).await {
+                    let result = match ctx.connect(Transport::Usb).await {
                         Ok(session) => {
                             prepare_session(session, Transport::Usb, &ctx, &ddi_root, &progress)
                                 .await
                         }
-                        Err(e) => Err(ConnectError::transient(format!(
-                            "Koneksi lewat kabel gagal: {e}"
-                        ))),
+                        Err(e) => Err(e),
                     };
                     let _ = internal.send(Internal::ConnectDone {
                         transport: Transport::Usb,
@@ -1719,6 +1778,7 @@ async fn prepare_wizard_device(
     rp: &[u8],
     pair_record: &[u8],
     ddi_root: &Path,
+    config: &Arc<ConfigStore>,
     progress: &Progress,
 ) -> Result<(), ConnectError> {
     progress("Memeriksa status Developer Mode di iPhone...");
@@ -1761,7 +1821,9 @@ async fn prepare_wizard_device(
         udid: udid.to_string(),
         host_id: host_id.to_string(),
         rp: rp.to_vec(),
+        pair_record: pair_record.to_vec(),
         tailscale_ip: None,
+        config: config.clone(),
     };
     prepare_session(session, Transport::Usb, &ctx, ddi_root, progress).await?;
     progress("Semua layanan remote siap.");

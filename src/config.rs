@@ -30,6 +30,9 @@ pub struct Settings {
     pub tailscale_host: String,
     pub tailscale_name: String,
     pub tailscale_ip: String,
+    /// Last local Wi-Fi IP that answered for this paired iPhone; tried first
+    /// on the next connection before mDNS multicast and the LAN scan.
+    pub wifi_ip: String,
     pub clipboard_sync: bool,
     pub idle_seconds: u64,
     pub wizard_done: bool,
@@ -45,6 +48,7 @@ impl Default for Settings {
             tailscale_host: String::new(),
             tailscale_name: String::new(),
             tailscale_ip: String::new(),
+            wifi_ip: String::new(),
             clipboard_sync: true,
             idle_seconds: DEFAULT_IDLE_SECONDS,
             wizard_done: false,
@@ -187,6 +191,7 @@ mod tests {
                 s.device_name = "iPhone".into();
                 s.wizard_done = true;
                 s.tailscale_ip = "100.64.0.2".into();
+                s.wifi_ip = "192.168.1.7".into();
                 s.idle_seconds = 0;
                 s.clipboard_sync = false;
             })
@@ -195,6 +200,7 @@ mod tests {
         assert_eq!(fresh.host_id.len(), 36);
         assert_ne!(fresh.host_id, old_host);
         assert!(fresh.udid.is_empty());
+        assert!(fresh.wifi_ip.is_empty());
         assert!(!fresh.wizard_done);
         assert_eq!(fresh.idle_seconds, DEFAULT_IDLE_SECONDS);
         assert!(fresh.clipboard_sync);

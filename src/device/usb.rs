@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use idevice::lockdown::LockdownClient;
 use idevice::pairing_file::PairingFile;
+use idevice::provider::IdeviceProvider;
 use idevice::remote_pairing::{RemotePairingLockdownService, RpPairingFile};
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::{IdeviceError, IdeviceService};
@@ -20,6 +21,8 @@ const SAVE_RECORD_TIMEOUT: Duration = Duration::from_secs(6);
 const RP_SERVICE_TIMEOUT: Duration = Duration::from_secs(12);
 const RP_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const USB_CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
+const WIFI_WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WIFI_LOCKDOWN_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsbDevice {
@@ -453,6 +456,20 @@ where
         }
     }
 
+    let rp_pairing = rpf.to_bytes();
+    let provider = provider_of(&device);
+    if enable_wifi_over_usb(&provider, &rp_pairing, sending_host).await {
+        tracing::info!(
+            "Wi-Fi lockdown & Remote Pairing diaktifkan lewat USB untuk {}",
+            device.udid
+        );
+    } else {
+        tracing::debug!(
+            "aktivasi Wi-Fi lewat USB tidak terkonfirmasi untuk {}",
+            device.udid
+        );
+    }
+
     Ok(PairedInfo {
         udid: device.udid,
         device_name,
@@ -460,12 +477,71 @@ where
         product_version,
         developer_mode,
         pair_record: record,
-        rp_pairing: rpf.to_bytes(),
+        rp_pairing,
     })
 }
 
 fn provider_of(device: &UsbmuxdDevice) -> idevice::provider::UsbmuxdProvider {
     device.to_provider(UsbmuxdAddr::default(), "ifluent-remote")
+}
+
+/// Enables iOS `com.apple.mobile.wireless_lockdown` (Wi-Fi sync + Wi-Fi
+/// debugging) and wakes the `_remotepairing._tcp` listener by running an
+/// RPPairing pair-verify + validate over the USB lockdown channel. Without
+/// these two values the iPhone keeps Wi-Fi lockdown/RP asleep after the cable
+/// is unplugged. Best effort: a refusal never breaks the USB session.
+async fn enable_wifi_over_usb(
+    provider: &idevice::provider::UsbmuxdProvider,
+    rp_bytes: &[u8],
+    sending_host: &str,
+) -> bool {
+    let fut = async {
+        if let Ok(mut lockdown) = LockdownClient::connect(provider).await {
+            if let Ok(pairing) = provider.get_pairing_file().await {
+                if lockdown.start_session(&pairing).await.is_ok() {
+                    let _ = lockdown
+                        .set_value(
+                            "EnableWifiConnections",
+                            plist::Value::Boolean(true),
+                            Some(WIFI_LOCKDOWN_DOMAIN),
+                        )
+                        .await;
+                    let _ = lockdown
+                        .set_value(
+                            "EnableWifiDebugging",
+                            plist::Value::Boolean(true),
+                            Some(WIFI_LOCKDOWN_DOMAIN),
+                        )
+                        .await;
+                }
+            }
+        }
+        let Ok(service) = RemotePairingLockdownService::connect(provider).await else {
+            return false;
+        };
+        let Ok(mut client) = service.into_client(sending_host) else {
+            return false;
+        };
+        if client.attempt_pair_verify().await.is_err() {
+            return false;
+        }
+        let Ok(mut rpf) = RpPairingFile::from_bytes(rp_bytes) else {
+            return false;
+        };
+        client.validate_pairing(&mut rpf).await.is_ok()
+    };
+    tokio::time::timeout(WIFI_WAKE_TIMEOUT, fut).await.unwrap_or(false)
+}
+
+/// Wakes Wi-Fi lockdown and the Remote Pairing Wi-Fi listener over USB for an
+/// attached, already-paired iPhone. Returns whether iOS confirmed the saved
+/// RPPairing key over USB. Never shows a pairing prompt.
+pub async fn wake_wifi_over_usb(udid: &str, rp_bytes: &[u8], sending_host: &str) -> bool {
+    let Ok(Some(device)) = find_usb_device(Some(udid)).await else {
+        return false;
+    };
+    let provider = provider_of(&device);
+    enable_wifi_over_usb(&provider, rp_bytes, sending_host).await
 }
 
 async fn paused_after_drop<F>(
