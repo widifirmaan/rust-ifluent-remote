@@ -13,10 +13,8 @@ use serde::Serialize;
 use super::Session;
 
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
-const PENDING_POLL: Duration = Duration::from_millis(450);
 const DEVICE_POLL: Duration = Duration::from_millis(700);
 const LOCKDOWN_TIMEOUT: Duration = Duration::from_secs(8);
-const PAIR_ONCE_TIMEOUT: Duration = Duration::from_secs(12);
 const SAVE_RECORD_TIMEOUT: Duration = Duration::from_secs(6);
 const RP_SERVICE_TIMEOUT: Duration = Duration::from_secs(12);
 const RP_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -355,18 +353,35 @@ where
             "waiting_trust",
             "Di iPhone: tekan \"Trust\" / \"Percayai\" pada dialog yang muncul, lalu masukkan kode sandi bila diminta.",
         );
-        let outcome = tokio::time::timeout(
-            PAIR_ONCE_TIMEOUT,
-            lockdown.pair_once(host_id, buid, Some(sending_host)),
-        )
-        .await;
-        match outcome {
-            Ok(Ok(pf)) => break (device, pf),
-            Ok(Err(IdeviceError::PairingDialogResponsePending)) => {
-                announced_unlock = false;
-                pause(&cancel, PENDING_POLL).await?;
+        tracing::info!("lockdown pair dimulai untuk {}", device.udid);
+        // Keep ONE Pair request alive on this connection and let idevice
+        // resend the same request while iOS reports the Trust dialog pending.
+        // Reconnecting with a fresh certificate on every pending poll used to
+        // leave stale Trust dialogs on the iPhone that could pop up again
+        // after pairing had already succeeded and the mirror was running.
+        let pair_fut = lockdown.pair(host_id, buid, Some(sending_host));
+        tokio::pin!(pair_fut);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                result = &mut pair_fut => break result,
+                _ = tokio::time::sleep(Duration::from_millis(90)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Pemasangan dibatalkan.".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(pair_timeout_message(saw_device));
+                    }
+                }
             }
-            Ok(Err(IdeviceError::UserDeniedPairing)) => {
+        };
+        match outcome {
+            Ok(pf) => {
+                tracing::info!("lockdown pair diterima untuk {}", device.udid);
+                break (device, pf);
+            }
+            Err(IdeviceError::UserDeniedPairing) => {
+                tracing::info!("lockdown pair ditolak pengguna untuk {}", device.udid);
                 announced_unlock = false;
                 progress(
                     "waiting_trust",
@@ -374,7 +389,7 @@ where
                 );
                 pause(&cancel, Duration::from_millis(900)).await?;
             }
-            Ok(Err(IdeviceError::PasswordProtected)) | Ok(Err(IdeviceError::DeviceLocked)) => {
+            Err(IdeviceError::PasswordProtected) | Err(IdeviceError::DeviceLocked) => {
                 if !announced_unlock {
                     announced_unlock = true;
                     progress(
@@ -384,15 +399,10 @@ where
                 }
                 pause(&cancel, Duration::from_millis(900)).await?;
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 // USB reset mid-pair: start over from device discovery.
-                tracing::debug!("pair_once gagal: {e}");
+                tracing::debug!("pair gagal untuk {}: {e}", device.udid);
                 paused_after_drop(&cancel, &progress, &mut announced_waiting).await?;
-            }
-            Err(_) => {
-                // pair_once hung (device UI away); bounded retry.
-                tracing::debug!("pair_once timeout");
-                pause(&cancel, PENDING_POLL).await?;
             }
         }
     };

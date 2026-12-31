@@ -429,6 +429,16 @@ impl Engine {
             }
             Command::ListUsb => self.spawn_usb_list(),
             Command::PairUsb { udid } => {
+                // Pairing writes new trust records for this host. Never leave a
+                // mirror/stream alive while the iPhone is showing the Trust
+                // dialog: stop the old session first so the prompt cannot pop
+                // up on top of a running mirror.
+                if !self.pair_running
+                    && matches!(self.state, State::Active(_) | State::Connecting { .. })
+                {
+                    tracing::info!("pairing lewat USB dimulai; sesi aktif dihentikan dulu");
+                    self.disconnect("Memasangkan ulang iPhone lewat USB.").await;
+                }
                 self.start_pair(udid.filter(|u| !u.is_empty()));
             }
             Command::CancelPair => {

@@ -415,12 +415,19 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`,
   `wizard_open_suppresses_cable_modal_and_closes_any_open_prompt`,
   `wizard_close_returns_wizard_close_command`.
+- Trust prompt berulang setelah pairing (commit setelah v1.1.0): `usb::pair`
+  memakai satu koneksi lockdown dan satu request `lockdown.pair()` yang
+  di-resend idevice selama iOS melaporkan dialog Trust pending; tidak lagi
+  membuka koneksi + sertifikat baru setiap 450 ms / timeout 12 s. `Command::PairUsb`
+  menghentikan sesi aktif lebih dulu sehingga dialog Trust tidak muncul di atas
+  mirror yang masih berjalan. Test: 183 passed; verifikasi fisik dengan iPhone
+  USB belum dijalankan pada commit ini (perangkat tidak terlampir saat build).
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` setelah perbaikan race: **183 passed, 0 failed**.
+- `cargo test --release` setelah perbaikan race + pairing trust: **183 passed, 0 failed**.
 - `cargo clippy --all-targets -- -D warnings`: bersih.
 - `cargo build --release`: sukses; `target/release/ifluent-remote.exe`
-  69.913.088 byte; `tailscale.exe` dan DDI tertanam.
+  69.929.984 byte; `tailscale.exe` dan DDI tertanam.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
   lalu `media stream up` 0,4 s kemudian; transport Wi-Fi lokal, bukan Tailscale.
