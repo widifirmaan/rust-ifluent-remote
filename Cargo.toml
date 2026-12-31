@@ -58,8 +58,13 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_System_LibraryLoader",
   "Win32_Security",
   "Win32_System_SystemInformation",
+  "Win32_System_Com",
 ] }
 rust_h265 = { version = "0.5.0", default-features = false }
+# Pure-Rust AAC-ELD decoder for the forwarded iPhone audio stream.
+rusty_aac = "=2.3.1"
+# WASAPI shared-mode render client (own COM bindings, no `windows` crate).
+wasapi = "=0.29.0"
 
 # jktcp 0.1.8 drops out-of-order segments; over the iPhone tunnel that turns
 # every lost segment into an RTO-paced crawl on 1 GB readback. The vendored

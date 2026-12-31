@@ -10,6 +10,7 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::audio::{AudioDecoder, AudioPlayer};
 use crate::device::Session;
 use crate::hevc::{self, HevcDepacketizer};
 use crate::input;
@@ -41,6 +43,7 @@ const AUDIO_SENDER_PORT: u16 = 50000;
 const VIDEO_SENDER_PORT: u16 = 50001;
 const AUDIO_FALLBACK_RTCP_PORT: u16 = 50000;
 const VIDEO_FALLBACK_RTCP_PORT: u16 = 50001;
+const RTP_HEADER_LEN: usize = 12;
 
 /// No datagram (RTP or RTCP sender report) for this long = stalled stream.
 pub const STALL_SECS: f64 = 5.0;
@@ -345,6 +348,7 @@ pub struct MediaHandle {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
     video: VideoBus,
     decoder_alive: Arc<AtomicBool>,
+    audio: Option<AudioPlayer>,
 }
 
 /// Brings up audio then video on one shared session id, binds the two UDP
@@ -470,6 +474,10 @@ pub async fn start(
         ..Default::default()
     }));
     let audio_shared = Arc::new(Mutex::new(AudioShared::default()));
+    // Audio forwarding: AAC-ELD decode plus WASAPI playback. Skipped silently
+    // if no output device exists; video and RTP/RTCP keep running either way.
+    let audio_player = AudioPlayer::start();
+    let audio_tx = audio_player.sender();
     let decoder_alive = Arc::new(AtomicBool::new(true));
     let decoder_threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(1, 4))
@@ -509,6 +517,7 @@ pub async fn start(
         tokio::spawn(audio_recv_loop(
             audio_udp.clone(),
             audio_shared.clone(),
+            audio_tx,
             stop_rx.clone(),
         )),
         tokio::spawn(audio_liveness_loop(
@@ -531,6 +540,7 @@ pub async fn start(
         client,
         video,
         decoder_alive,
+        audio: Some(audio_player),
     })
 }
 
@@ -548,6 +558,9 @@ impl MediaHandle {
             {
                 task.abort();
             }
+        }
+        if let Some(player) = self.audio.take() {
+            player.stop();
         }
         self.video.clear();
     }
@@ -809,8 +822,10 @@ async fn video_liveness_loop(
 async fn audio_recv_loop(
     audio_udp: Arc<UdpSocketHandle>,
     shared: Arc<Mutex<AudioShared>>,
+    audio_tx: SyncSender<Vec<f32>>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let mut decoder = AudioDecoder::new();
     loop {
         let datagram = tokio::select! {
             _ = stop.changed() => break,
@@ -830,6 +845,46 @@ async fn audio_recv_loop(
             s.packets_received = s.packets_received.saturating_add(1);
             s.highest_seq = extend_sequence(s.highest_seq, pkt.sequence_number);
         }
+        let Some(au) = audio_payload(data) else {
+            continue;
+        };
+        let Some(samples) = decoder.decode(au) else {
+            continue;
+        };
+        // drop on backpressure: never block the RTP receive loop
+        let _ = crate::audio::push_frame(&audio_tx, samples);
+    }
+}
+
+/// Returns the RTP audio payload (after the fixed 12-byte header), skipping
+/// CSRC identifiers and header extensions when the RTP header requests them.
+fn audio_payload(datagram: &[u8]) -> Option<&[u8]> {
+    if is_rtcp(datagram) || datagram.len() < RTP_HEADER_LEN {
+        return None;
+    }
+    let first = datagram[0];
+    if first >> 6 != 2 {
+        return None;
+    }
+    let mut offset = RTP_HEADER_LEN + 4 * usize::from(first & 0x0F);
+    if offset > datagram.len() {
+        return None;
+    }
+    if first & 0x10 != 0 {
+        if offset + 4 > datagram.len() {
+            return None;
+        }
+        let ext_words = u16::from_be_bytes([datagram[offset + 2], datagram[offset + 3]]) as usize;
+        offset += 4 + 4 * ext_words;
+        if offset > datagram.len() {
+            return None;
+        }
+    }
+    let payload = &datagram[offset..];
+    if payload.is_empty() {
+        None
+    } else {
+        Some(payload)
     }
 }
 
