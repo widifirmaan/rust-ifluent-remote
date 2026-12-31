@@ -641,6 +641,7 @@ impl UiState {
 
     pub fn open_wizard_at(&mut self, step: u8, now: Instant) -> Vec<Command> {
         self.close_settings();
+        self.cable_modal_open = false;
         self.finish_pending = false;
         self.pair_error = None;
         self.pair_progress = None;
@@ -658,17 +659,19 @@ impl UiState {
         self.wizard_open = true;
         self.render_usb_selection();
         self.apply_tailscale_selection();
-        let mut cmds = self.set_wizard_step(step, now);
+        let mut cmds = vec![Command::WizardOpen];
+        cmds.extend(self.set_wizard_step(step, now));
         if step == 1 {
             cmds.extend(self.refresh_usb(now));
         }
         cmds
     }
 
-    pub fn close_wizard(&mut self) {
+    pub fn close_wizard(&mut self) -> Vec<Command> {
         self.wizard_open = false;
         self.finish_pending = false;
         self.focus = FocusField::None;
+        vec![Command::WizardClose]
     }
 
     /// Reserves the Finish action. Returns false while a previous
@@ -1192,7 +1195,7 @@ impl UiState {
                 self.prepare_running = false;
                 self.prepare_error.clear();
                 self.finish_pending = false;
-                self.close_wizard();
+                cmds.extend(self.close_wizard());
                 self.toast(
                     "Wizard selesai. Semua layanan siap. Menghubungkan ke iPhone…",
                     ToastKind::Success,
@@ -1312,6 +1315,12 @@ impl UiState {
                 }
             }
             "cable_detected" => {
+                // The wizard owns the stage: a cable plugged while the user
+                // is in wizard (including settings shortcuts and repair) must
+                // never stack the cable modal over it.
+                if self.wizard_open {
+                    return cmds;
+                }
                 self.cable_modal_open = true;
                 let name = str_field(ev, "name");
                 let name = if name.is_empty() { "iPhone" } else { name };
@@ -1392,8 +1401,7 @@ impl UiState {
         if !self.wizard_done {
             self.open_wizard_at(1, now)
         } else {
-            self.close_wizard();
-            Vec::new()
+            self.close_wizard()
         }
     }
 
@@ -1681,7 +1689,8 @@ mod tests {
         s.on_engine_event("tailscale_error", &json!({"message":"down"}), now);
         let cmds = s.poll_scans(now + Duration::from_millis(12000));
         assert!(cmds.iter().any(|c| matches!(c, Command::ListTailscale)));
-        s.close_wizard();
+        let cmds = s.close_wizard();
+        assert!(cmds.iter().any(|c| matches!(c, Command::WizardClose)));
         assert!(!s.needs_scan_timer());
         assert!(s.poll_scans(now + Duration::from_millis(60000)).is_empty());
     }
@@ -2000,5 +2009,40 @@ mod tests {
         assert!(s.cable_modal_open);
         s.on_engine_event("cable_gone", &json!({}), now);
         assert!(!s.cable_modal_open);
+    }
+
+    #[test]
+    fn wizard_open_suppresses_cable_modal_and_closes_any_open_prompt() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+        assert!(s.cable_modal_open);
+
+        let cmds = s.open_wizard_at(1, now);
+        assert!(s.wizard_open);
+        assert!(!s.cable_modal_open);
+        assert!(cmds.iter().any(|c| matches!(c, Command::WizardOpen)));
+
+        s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+        assert!(!s.cable_modal_open, "cable must not stack over an open wizard");
+
+        s.on_engine_event("cable_gone", &json!({}), now);
+        assert!(!s.cable_modal_open);
+    }
+
+    #[test]
+    fn wizard_close_returns_wizard_close_command() {
+        let mut s = UiState {
+            wizard_open: true,
+            finish_pending: true,
+            focus: FocusField::Pin,
+            ..Default::default()
+        };
+        let cmds = s.close_wizard();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], Command::WizardClose));
+        assert!(!s.wizard_open);
+        assert!(!s.finish_pending);
+        assert_eq!(s.focus, FocusField::None);
     }
 }

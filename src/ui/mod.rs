@@ -597,10 +597,21 @@ impl Shell {
                 let seconds = next_idle_timeout(self.state.settings.idle_seconds);
                 self.send(Command::SetIdleSeconds { seconds });
             }
+            HitAction::SettingsRow(SettingsRowKind::Repair) => {
+                // The engine wipes pairing data and emits the authoritative
+                // init_state that reopens the wizard; opening it locally first
+                // would race a cable prompt against a wizard that is about to
+                // be torn down and rebuilt.
+                self.state.close_settings();
+                self.send(Command::Repair);
+                unsafe {
+                    SetFocus(self.hwnd);
+                }
+            }
             HitAction::SettingsRow(kind) => {
                 self.state.close_settings();
                 let step = match kind {
-                    SettingsRowKind::Repair => 1,
+                    SettingsRowKind::Repair => unreachable!("handled above"),
                     SettingsRowKind::Tailscale => 3,
                     SettingsRowKind::Pin | SettingsRowKind::Password => 4,
                     SettingsRowKind::IdleTimeout => unreachable!("handled above"),
@@ -608,9 +619,6 @@ impl Shell {
                 let cmds = self.state.open_wizard_at(step, now);
                 for cmd in cmds {
                     self.send(cmd);
-                }
-                if !self.state.wizard_open {
-                    self.state.wizard_open = true;
                 }
                 match kind {
                     SettingsRowKind::Pin => self.state.focus_field(FocusField::Pin, now),
@@ -629,7 +637,9 @@ impl Shell {
             HitAction::WizardClose => {
                 self.state.pair_cancelled = true;
                 self.send(Command::CancelPair);
-                self.state.close_wizard();
+                for cmd in self.state.close_wizard() {
+                    self.send(cmd);
+                }
             }
             HitAction::UsbDevice(i) => {
                 if let Some(d) = self.state.usb_devices.get(i) {

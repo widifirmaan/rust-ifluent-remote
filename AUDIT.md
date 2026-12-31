@@ -404,9 +404,20 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `prepare_events_are_ignored_while_the_wizard_is_closed`,
   `pair_progress_only_lands_while_the_wizard_is_open`,
   `cable_gone_closes_the_cable_modal`.
+- Race modal kabel vs wizard (commit setelah v1.1.0): `SettingsRowKind::Repair`
+  mengirim `Command::Repair`, engine menjalankan `wipe_and_restart_wizard`
+  (wipe `data/` + `init_state` otoritatif). Engine melacak `wizard_active` lewat
+  `Command::WizardOpen` / `WizardClose`; `poll_cable` tidak memunculkan modal
+  saat wizard aktif dan menutup modal kabel yang telanjur terbuka dengan
+  `cable_gone`. UI mengabaikan `cable_detected` selama `wizard_open` dan
+  `open_wizard_at` menutup modal kabel. Test baru:
+  `repair_command_wipes_data_and_marks_wizard_active`,
+  `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`,
+  `wizard_open_suppresses_cable_modal_and_closes_any_open_prompt`,
+  `wizard_close_returns_wizard_close_command`.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada v1.1.0 (`f6f8060`): **179 passed, 0 failed**.
+- `cargo test --release` setelah perbaikan race: **183 passed, 0 failed**.
 - `cargo clippy --all-targets -- -D warnings`: bersih.
 - `cargo build --release`: sukses; `target/release/ifluent-remote.exe`
   69.913.088 byte; `tailscale.exe` dan DDI tertanam.

@@ -124,6 +124,15 @@ pub enum Command {
     CableChoice {
         action: String,
     },
+    /// Re-pair from any entry point (settings, cable modal, wizard): stop the
+    /// session, wipe `data/`, and let the engine-authoritative `init_state`
+    /// reopen the wizard. Keeps modal state synchronized so no cable prompt
+    /// races an open wizard.
+    Repair,
+    /// The UI wizard opened / closed; suppresses the cable prompt while the
+    /// user is in the wizard and re-arms it on close.
+    WizardOpen,
+    WizardClose,
     /// Files dropped from Windows Explorer; uploaded to the iPhone's
     /// `iFluent` folder under the Temporary file-service domain.
     UploadFiles {
@@ -287,6 +296,9 @@ pub struct Engine {
     wizard_paired: bool,
     cable_present: bool,
     cable_modal_open: bool,
+    /// Mirrors the UI wizard/modal: while true the cable prompt must never
+    /// open behind or on top of the wizard.
+    wizard_active: bool,
     ready: bool,
 }
 
@@ -333,6 +345,7 @@ impl Engine {
             wizard_paired: false,
             cable_present: false,
             cable_modal_open: false,
+            wizard_active: false,
             ready: false,
         };
         (engine, cmd_tx, cmd_rx)
@@ -463,6 +476,9 @@ impl Engine {
             Command::ClipboardCancel => self.cancel_clipboard(),
             Command::SetIdleSeconds { seconds } => self.set_idle_seconds(seconds),
             Command::CableChoice { action } => self.cable_choice(&action).await,
+            Command::Repair => self.wipe_and_restart_wizard().await,
+            Command::WizardOpen => self.on_wizard_open(),
+            Command::WizardClose => self.on_wizard_close(),
             Command::UploadFiles { paths } => self.start_upload(paths),
             Command::Quit => return true,
         }
@@ -744,6 +760,8 @@ impl Engine {
         }
         self.wizard_paired = false;
         self.wizard_ready = false;
+        self.wizard_active = false;
+        self.cable_present = false;
         let buttons = input::buttons_for(&self.config.get().product_type);
         self.emit("wizard_done", json!({ "settings": self.settings_json(), "buttons": buttons }));
         // Editing Tailscale / PIN / password from settings keeps the live
@@ -1376,7 +1394,34 @@ impl Engine {
 
     // ---- cable -----------------------------------------------------------
 
+    fn on_wizard_open(&mut self) {
+        self.wizard_active = true;
+        // Re-arm cable detection after the wizard closes so a cable still
+        // attached at that point prompts once, not never.
+        self.cable_present = false;
+        if self.cable_modal_open {
+            self.cable_modal_open = false;
+            self.emit("cable_gone", json!({}));
+        }
+    }
+
+    fn on_wizard_close(&mut self) {
+        self.wizard_active = false;
+        self.cable_present = false;
+        if self.cable_modal_open {
+            self.cable_modal_open = false;
+            self.emit("cable_gone", json!({}));
+        }
+    }
+
     async fn poll_cable(&mut self) {
+        if self.wizard_active {
+            if self.cable_modal_open {
+                self.cable_modal_open = false;
+                self.emit("cable_gone", json!({}));
+            }
+            return;
+        }
         let settings = self.config.get();
         if settings.udid.is_empty() || !settings.wizard_done {
             return;
@@ -1510,6 +1555,7 @@ impl Engine {
         self.wizard_ready = false;
         self.cable_modal_open = false;
         self.cable_present = false;
+        self.wizard_active = true;
         self.reconnect_at = None;
         self.backoff_attempt = 0;
         let state = std::mem::replace(&mut self.state, State::Idle);
@@ -2150,6 +2196,12 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let c: Command = serde_json::from_str(r#"{"cmd":"repair"}"#).unwrap();
+        assert!(matches!(c, Command::Repair));
+        let c: Command = serde_json::from_str(r#"{"cmd":"wizard_open"}"#).unwrap();
+        assert!(matches!(c, Command::WizardOpen));
+        let c: Command = serde_json::from_str(r#"{"cmd":"wizard_close"}"#).unwrap();
+        assert!(matches!(c, Command::WizardClose));
         let c: Command = serde_json::from_str(r#"{"cmd":"remote_pointer","action":"down","x":0.5,"y":0.25}"#).unwrap();
         assert!(matches!(c, Command::RemotePointer { action, .. } if action == "down"));
         let c: Command = serde_json::from_str(r#"{"cmd":"remote_key","name":"backspace"}"#).unwrap();
@@ -2485,6 +2537,93 @@ mod tests {
         assert!(config.get().udid.is_empty());
         assert!(vault.load().unwrap().rp_pairing().is_none());
         assert!(events.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn repair_command_wipes_data_and_marks_wizard_active() {
+        let dir = scratch("repair-cmd");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        use crate::vault::Secrets;
+        config
+            .update(|s| {
+                s.udid = "OLD-UDID".into();
+                s.device_name = "Old Phone".into();
+                s.wizard_done = true;
+                s.tailscale_ip = "100.64.0.9".into();
+            })
+            .unwrap();
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.cable_modal_open = true;
+        engine.cable_present = true;
+        engine.wizard_active = false;
+        events.lock().unwrap().clear();
+
+        assert!(!engine.handle_command(Command::Repair).await);
+        assert!(engine.wizard_active);
+        assert!(!engine.cable_modal_open);
+        assert!(!engine.cable_present);
+        let fresh = config.get();
+        assert!(!fresh.wizard_done);
+        assert!(fresh.udid.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        let recorded = events.lock().unwrap().clone();
+        assert!(recorded.iter().any(|(name, payload)| {
+            name == "init_state"
+                && payload["wizardDone"] == false
+                && payload["hasPairing"] == false
+        }));
+        assert!(!recorded.iter().any(|(name, _)| name == "cable_detected"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wizard_open_suppresses_cable_poll_and_wizard_close_rearms() {
+        let dir = scratch("wizard-cable");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.cable_modal_open = true;
+        engine.cable_present = true;
+        events.lock().unwrap().clear();
+
+        assert!(!engine.handle_command(Command::WizardOpen).await);
+        assert!(engine.wizard_active);
+        assert!(!engine.cable_modal_open);
+        assert!(!engine.cable_present);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "cable_gone"));
+
+        events.lock().unwrap().clear();
+        engine.cable_modal_open = true;
+        engine.poll_cable().await;
+        assert!(!engine.cable_modal_open);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "cable_gone"));
+
+        events.lock().unwrap().clear();
+        engine.cable_present = true;
+        engine.poll_cable().await;
+        assert!(!engine.cable_modal_open);
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "cable_detected"));
+
+        assert!(!engine.handle_command(Command::WizardClose).await);
+        assert!(!engine.wizard_active);
+        assert!(!engine.cable_present);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
