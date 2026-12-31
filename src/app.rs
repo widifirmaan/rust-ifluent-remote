@@ -166,6 +166,9 @@ enum HidJob {
     KeyCombo { modifiers: Vec<String>, name: String },
     Button(String),
     Unlock { secret: String },
+    /// Startup automation after a paired connection: unlock, then lower
+    /// brightness and volume to their floors.
+    Startup { secret: String },
     /// Best-effort lock before a tunnel or media stream goes away. The worker
     /// clears keep-awake, reconnects Indigo once even if it was in cooldown,
     /// and acknowledges whether the lock press was delivered.
@@ -913,7 +916,28 @@ impl Engine {
         self.emit("media_state", json!({ "running": true, "reason": "active" }));
         self.state = State::Active(Box::new(active));
         self.backoff_attempt = 0;
+        self.queue_startup_setup();
         Ok(())
+    }
+
+    /// Queues the automatic unlock + brightness/volume floor routine whenever
+    /// a paired session becomes active. Skipped quietly when no unlock secret
+    /// is stored (the manual unlock path explains how to set one).
+    fn queue_startup_setup(&mut self) {
+        let secret = self
+            .vault
+            .load()
+            .ok()
+            .and_then(|s| s.unlock_secret().map(str::to_string));
+        let Some(secret) = secret else {
+            tracing::info!("startup automation dilewati: tidak ada PIN/password tersimpan");
+            return;
+        };
+        if let State::Active(active) = &self.state {
+            if let Some(hid) = &active.hid {
+                let _ = hid.tx.send(HidJob::Startup { secret });
+            }
+        }
     }
 
     fn spawn_hid(&self, active: &mut Active) {
@@ -1986,6 +2010,7 @@ async fn hid_worker(
             }
             HidJob::Button(name) => h.press_button(&name).await.map(|_| None),
             HidJob::Unlock { secret } => h.unlock(&secret).await.map(Some),
+            HidJob::Startup { secret } => h.startup_setup(&secret).await.map(Some),
             HidJob::Lock { .. } => Ok(None),
         };
         match result {

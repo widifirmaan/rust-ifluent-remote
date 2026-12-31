@@ -578,6 +578,33 @@ impl Hid {
         }
         Ok(format!("Kunci dikirim ({} karakter) lalu Return. Periksa layar iPhone.", report.typed))
     }
+
+    /// Startup automation: unlock the device, then step brightness and volume
+    /// down to their floors. iOS only exposes incremental Consumer HID steps
+    /// (0x70 Brightness Decrement, 0xEA Volume Decrement), not an absolute
+    /// setter, so the only documented way to reach the floor is repeated
+    /// presses. iOS has 16 brightness steps; 16 bounded presses each is enough
+    /// to saturate both levels regardless of the starting value. A press below
+    /// the floor is a no-op.
+    pub async fn startup_setup(&mut self, secret: &str) -> Result<String, String> {
+        let message = self.unlock(secret).await?;
+        for id in startup_press_sequence() {
+            self.press_button(id).await?;
+        }
+        Ok(format!("{message} Kecerahan dan volume diturunkan ke minimum."))
+    }
+}
+
+/// Number of decrement presses per control during startup automation. iOS's
+/// brightness slider has 16 steps, so 16 presses cover any starting level.
+pub const STARTUP_LEVEL_DECREMENTS: usize = 16;
+
+/// Ordered Consumer HID button presses run after the startup unlock.
+pub fn startup_press_sequence() -> Vec<&'static str> {
+    let mut presses = Vec::with_capacity(STARTUP_LEVEL_DECREMENTS * 2);
+    presses.extend(std::iter::repeat_n("brightness_down", STARTUP_LEVEL_DECREMENTS));
+    presses.extend(std::iter::repeat_n("volume_down", STARTUP_LEVEL_DECREMENTS));
+    presses
 }
 
 #[cfg(test)]
@@ -619,6 +646,19 @@ mod tests {
         assert_eq!(modifier_usage("shift"), Some(KEY_LEFT_SHIFT));
         assert_eq!(modifier_usage("option"), Some(KEY_LEFT_ALT));
         assert_eq!(modifier_usage("bogus"), None);
+    }
+
+    #[test]
+    fn startup_sequence_dims_brightness_then_volume_within_bounds() {
+        let sequence = startup_press_sequence();
+        assert_eq!(sequence.len(), STARTUP_LEVEL_DECREMENTS * 2);
+        assert!(sequence[..STARTUP_LEVEL_DECREMENTS]
+            .iter()
+            .all(|id| *id == "brightness_down"));
+        assert!(sequence[STARTUP_LEVEL_DECREMENTS..]
+            .iter()
+            .all(|id| *id == "volume_down"));
+        assert!(sequence.iter().all(|id| button(id).is_some()));
     }
 
     #[test]
