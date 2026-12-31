@@ -21,7 +21,14 @@ use crate::device::Session;
 pub const DEVICE_INFO_SERVICE: &str = "com.apple.coredevice.deviceinfo";
 const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
 
+const KEY_LEFT_CTRL: u64 = 0xE0;
 const KEY_LEFT_SHIFT: u64 = 0xE1;
+const KEY_LEFT_ALT: u64 = 0xE2;
+const KEY_LEFT_GUI: u64 = 0xE3;
+const KEY_RIGHT_CTRL: u64 = 0xE4;
+const KEY_RIGHT_SHIFT: u64 = 0xE5;
+const KEY_RIGHT_ALT: u64 = 0xE6;
+const KEY_RIGHT_GUI: u64 = 0xE7;
 const KEY_RETURN: u64 = 0x28;
 const KEY_GAP_MS: u64 = 12;
 const HOME_USAGE_PAGE: u64 = 0x0C;
@@ -288,28 +295,58 @@ pub fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
     })
 }
 
-/// Named key or hexadecimal/decimal HID keyboard usage.
-pub fn parse_key(name: &str) -> Option<u64> {
+/// Modifier name to HID Keyboard/Keypad usage (USB HID Usage Tables 10,
+/// Keyboard/Keypad page 0x07: 0xE0–0xE7 left/right Ctrl, Shift, Alt, GUI).
+/// `cmd` / `meta` / `gui` all address the left GUI key, which iOS treats as
+/// Command (hardware-keyboard Cmd+A, Cmd+C, Cmd+V).
+pub fn modifier_usage(name: &str) -> Option<u64> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "return" | "enter" => Some(0x28),
-        "esc" | "escape" => Some(0x29),
-        "backspace" => Some(0x2A),
-        "delete" | "del" => Some(0x4C),
-        "tab" => Some(0x2B),
-        "space" => Some(0x2C),
-        "right" => Some(0x4F),
-        "left" => Some(0x50),
-        "down" => Some(0x51),
-        "up" => Some(0x52),
-        "home" => Some(0x4A),
-        "end" => Some(0x4D),
-        "pageup" => Some(0x4B),
-        "pagedown" => Some(0x4E),
-        other => {
-            let raw = other.strip_prefix("0x").unwrap_or(other);
-            u64::from_str_radix(raw, 16).ok().filter(|u| *u <= 0xFF)
+        "ctrl" | "control" => Some(KEY_LEFT_CTRL),
+        "shift" => Some(KEY_LEFT_SHIFT),
+        "alt" | "option" | "opt" => Some(KEY_LEFT_ALT),
+        "cmd" | "command" | "meta" | "gui" | "win" => Some(KEY_LEFT_GUI),
+        "rctrl" => Some(KEY_RIGHT_CTRL),
+        "rshift" => Some(KEY_RIGHT_SHIFT),
+        "ralt" => Some(KEY_RIGHT_ALT),
+        "rcmd" | "rgui" => Some(KEY_RIGHT_GUI),
+        _ => None,
+    }
+}
+
+/// Named key, single printable character (US layout), or hex/decimal HID
+/// keyboard usage. Single letters must resolve to their HID usage (0x04..)
+/// rather than be mistaken for bare hex digits, so combos like `a` or `c`
+/// work.
+pub fn parse_key(name: &str) -> Option<u64> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "return" | "enter" => return Some(0x28),
+        "esc" | "escape" => return Some(0x29),
+        "backspace" => return Some(0x2A),
+        "delete" | "del" => return Some(0x4C),
+        "tab" => return Some(0x2B),
+        "space" => return Some(0x2C),
+        "right" => return Some(0x4F),
+        "left" => return Some(0x50),
+        "down" => return Some(0x51),
+        "up" => return Some(0x52),
+        "home" => return Some(0x4A),
+        "end" => return Some(0x4D),
+        "pageup" => return Some(0x4B),
+        "pagedown" => return Some(0x4E),
+        _ => {}
+    }
+    // Single printable ASCII characters go through the US keymap; this covers
+    // every letter, digit and symbol a keyboard shortcut can carry.
+    let mut chars = name.trim().chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if let Some((usage, _)) = ascii_to_usage(c) {
+            return Some(usage);
         }
     }
+    let other = lower.as_str();
+    let raw = other.strip_prefix("0x").unwrap_or(other);
+    u64::from_str_radix(raw, 16).ok().filter(|u| *u <= 0xFF)
 }
 
 /// Outcome of a typed string: how many characters were sent and skipped.
@@ -389,6 +426,57 @@ impl Hid {
     pub async fn press_named_key(&mut self, name: &str) -> Result<(), String> {
         let usage = parse_key(name).ok_or_else(|| format!("Tombol keyboard tidak dikenal: {name}"))?;
         self.key(usage, false).await
+    }
+
+    /// Presses a modifier chord (for example Cmd+A or Cmd+Shift+Z). Modifiers
+    /// are held in the order given, the key is tapped, then the modifiers are
+    /// released in reverse order. On any send failure the already-pressed
+    /// modifiers are released best-effort so the phone is never left with a
+    /// stuck modifier.
+    pub async fn press_combo(&mut self, modifiers: &[String], key: &str) -> Result<(), String> {
+        let key_usage =
+            parse_key(key).ok_or_else(|| format!("Tombol keyboard tidak dikenal: {key}"))?;
+        let mut usages = Vec::with_capacity(modifiers.len());
+        for name in modifiers {
+            let usage = modifier_usage(name)
+                .ok_or_else(|| format!("Modifier keyboard tidak dikenal: {name}"))?;
+            if let Err(e) = self
+                .client
+                .send_keyboard(usage, ButtonState::Down)
+                .await
+            {
+                self.release_modifiers(&usages).await;
+                return Err(format!("Modifier {name} down gagal: {e}"));
+            }
+            usages.push(usage);
+        }
+        let down = self
+            .client
+            .send_keyboard(key_usage, ButtonState::Down)
+            .await;
+        let result = match down {
+            Ok(()) => {
+                tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
+                let up = self
+                    .client
+                    .send_keyboard(key_usage, ButtonState::Up)
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
+                up.map_err(|e| format!("Tombol up gagal: {e}"))
+            }
+            Err(e) => Err(format!("Tombol down gagal: {e}")),
+        };
+        self.release_modifiers(&usages).await;
+        result
+    }
+
+    async fn release_modifiers(&mut self, usages: &[u64]) {
+        for usage in usages.iter().rev() {
+            let _ = self
+                .client
+                .send_keyboard(*usage, ButtonState::Up)
+                .await;
+        }
     }
 
     pub async fn press_button(&mut self, id: &str) -> Result<(), String> {
@@ -516,6 +604,21 @@ mod tests {
         assert_eq!(parse_key("0x52"), Some(0x52));
         assert_eq!(parse_key("nope"), None);
         assert_eq!(parse_key("0x100"), None);
+    }
+
+    #[test]
+    fn shortcut_keys_and_modifiers_map_to_hid_usages() {
+        // Letters must hit the keymap, not be interpreted as single hex digits.
+        assert_eq!(parse_key("a"), Some(0x04));
+        assert_eq!(parse_key("c"), Some(0x06));
+        assert_eq!(parse_key("v"), Some(0x19));
+        assert_eq!(parse_key("1"), Some(0x1E));
+        assert_eq!(parse_key("Z"), Some(0x1D));
+        assert_eq!(modifier_usage("cmd"), Some(KEY_LEFT_GUI));
+        assert_eq!(modifier_usage("Control"), Some(KEY_LEFT_CTRL));
+        assert_eq!(modifier_usage("shift"), Some(KEY_LEFT_SHIFT));
+        assert_eq!(modifier_usage("option"), Some(KEY_LEFT_ALT));
+        assert_eq!(modifier_usage("bogus"), None);
     }
 
     #[test]

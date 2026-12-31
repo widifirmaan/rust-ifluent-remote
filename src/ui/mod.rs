@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_TAB, VK_UP, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -984,28 +984,40 @@ impl Shell {
         let ctrl = is_down(VK_CONTROL as i32);
         let alt = is_down(VK_MENU as i32);
         let win_key = is_down(VK_LWIN as i32) || is_down(VK_RWIN as i32);
-        if ctrl || alt || win_key {
+        let shift = is_down(VK_SHIFT as i32);
+        // AltGr arrives as Ctrl+Alt without Win; let it through as a text
+        // character instead of turning it into a shortcut chord.
+        let altgr = ctrl && alt && !win_key;
+        if (ctrl || alt || win_key) && !altgr {
+            let Some(name) = shortcut_key(vk) else {
+                return;
+            };
+            let mut modifiers = Vec::new();
+            if ctrl || win_key {
+                // iOS hardware keyboards use Command for select all / copy /
+                // paste / cut / undo, while Windows users press Ctrl (or Win).
+                modifiers.push("cmd".to_string());
+            }
+            if alt {
+                modifiers.push("alt".to_string());
+            }
+            if shift {
+                modifiers.push("shift".to_string());
+            }
+            self.send(Command::RemoteKey {
+                text: None,
+                name: Some(name),
+                modifiers,
+            });
             return;
         }
-        let name = match vk {
-            v if v == VK_RETURN as u32 => "enter",
-            v if v == VK_BACK as u32 => "backspace",
-            v if v == VK_DELETE as u32 => "delete",
-            v if v == VK_ESCAPE as u32 => "esc",
-            v if v == VK_TAB as u32 => "tab",
-            v if v == VK_UP as u32 => "up",
-            v if v == VK_DOWN as u32 => "down",
-            v if v == VK_LEFT as u32 => "left",
-            v if v == VK_RIGHT as u32 => "right",
-            v if v == VK_HOME as u32 => "home",
-            v if v == VK_END as u32 => "end",
-            v if v == VK_PRIOR as u32 => "pageup",
-            v if v == VK_NEXT as u32 => "pagedown",
-            _ => return,
+        let Some(name) = named_key(vk) else {
+            return;
         };
         self.send(Command::RemoteKey {
             text: None,
             name: Some(name.to_string()),
+            modifiers: Vec::new(),
         });
     }
 
@@ -1039,11 +1051,13 @@ impl Shell {
             self.send(Command::RemoteKey {
                 text: None,
                 name: Some("space".to_string()),
+                modifiers: Vec::new(),
             });
         } else {
             self.send(Command::RemoteKey {
                 text: Some(ch.to_string()),
                 name: None,
+                modifiers: Vec::new(),
             });
         }
     }
@@ -1220,6 +1234,37 @@ unsafe extern "system" fn wnd_proc(
 
 fn is_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+/// Non-character keys that map to a named HID usage on their own.
+fn named_key(vk: u32) -> Option<&'static str> {
+    Some(match vk {
+        v if v == VK_RETURN as u32 => "enter",
+        v if v == VK_BACK as u32 => "backspace",
+        v if v == VK_DELETE as u32 => "delete",
+        v if v == VK_ESCAPE as u32 => "esc",
+        v if v == VK_TAB as u32 => "tab",
+        v if v == VK_UP as u32 => "up",
+        v if v == VK_DOWN as u32 => "down",
+        v if v == VK_LEFT as u32 => "left",
+        v if v == VK_RIGHT as u32 => "right",
+        v if v == VK_HOME as u32 => "home",
+        v if v == VK_END as u32 => "end",
+        v if v == VK_PRIOR as u32 => "pageup",
+        v if v == VK_NEXT as u32 => "pagedown",
+        _ => return None,
+    })
+}
+
+/// Key part of a shortcut chord. Letters and digits arrive as their ASCII
+/// virtual-key codes on Windows; named keys reuse `named_key`.
+fn shortcut_key(vk: u32) -> Option<String> {
+    match vk {
+        0x41..=0x5A => Some(((vk as u8) as char).to_ascii_lowercase().to_string()),
+        0x30..=0x39 => Some(((vk as u8) as char).to_string()),
+        0x20 => Some("space".to_string()),
+        other => named_key(other).map(str::to_string),
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {

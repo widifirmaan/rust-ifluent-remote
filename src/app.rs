@@ -101,6 +101,10 @@ pub enum Command {
         text: Option<String>,
         #[serde(default)]
         name: Option<String>,
+        /// Modifier names (`cmd`, `shift`, `alt`, `ctrl`). Empty for a plain
+        /// key tap; non-empty sends a held chord such as Cmd+A / Cmd+C.
+        #[serde(default)]
+        modifiers: Vec<String>,
     },
     RemoteButton {
         name: String,
@@ -150,6 +154,7 @@ enum HidJob {
     Pointer { action: String, x: f64, y: f64 },
     Text(String),
     KeyName(String),
+    KeyCombo { modifiers: Vec<String>, name: String },
     Button(String),
     Unlock { secret: String },
 }
@@ -386,9 +391,17 @@ impl Engine {
             Command::RemotePointer { action, x, y } => {
                 self.send_hid(HidJob::Pointer { action, x, y });
             }
-            Command::RemoteKey { text, name } => {
+            Command::RemoteKey {
+                text,
+                name,
+                modifiers,
+            } => {
                 if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
-                    self.send_hid(HidJob::KeyName(name));
+                    if modifiers.is_empty() {
+                        self.send_hid(HidJob::KeyName(name));
+                    } else {
+                        self.send_hid(HidJob::KeyCombo { modifiers, name });
+                    }
                 } else if let Some(text) = text.filter(|t| !t.is_empty()) {
                     self.send_hid(HidJob::Text(text));
                 }
@@ -1673,6 +1686,9 @@ async fn hid_worker(
                 Err(e) => Err(e),
             },
             HidJob::KeyName(name) => h.press_named_key(&name).await.map(|_| None),
+            HidJob::KeyCombo { modifiers, name } => {
+                h.press_combo(&modifiers, &name).await.map(|_| None)
+            }
             HidJob::Button(name) => h.press_button(&name).await.map(|_| None),
             HidJob::Unlock { secret } => h.unlock(&secret).await.map(Some),
         };
@@ -1717,7 +1733,26 @@ mod tests {
         let c: Command = serde_json::from_str(r#"{"cmd":"remote_pointer","action":"down","x":0.5,"y":0.25}"#).unwrap();
         assert!(matches!(c, Command::RemotePointer { action, .. } if action == "down"));
         let c: Command = serde_json::from_str(r#"{"cmd":"remote_key","name":"backspace"}"#).unwrap();
-        assert!(matches!(c, Command::RemoteKey { text: None, name: Some(n) } if n == "backspace"));
+        assert!(matches!(
+            c,
+            Command::RemoteKey {
+                text: None,
+                name: Some(n),
+                modifiers,
+            } if n == "backspace" && modifiers.is_empty()
+        ));
+        let c = serde_json::from_str::<Command>(
+            r#"{"cmd":"remote_key","name":"a","modifiers":["cmd"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            c,
+            Command::RemoteKey {
+                name: Some(n),
+                modifiers,
+                ..
+            } if n == "a" && modifiers == vec!["cmd".to_string()]
+        ));
         let c: Command = serde_json::from_str(r#"{"cmd":"pair_usb"}"#).unwrap();
         assert!(matches!(c, Command::PairUsb { udid: None }));
         let c: Command =
