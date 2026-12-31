@@ -623,6 +623,9 @@ impl Renderer {
             let thumb = lctx.r(card_x + card_w - 13.0, thumb_y + 6.0, 6.0, (thumb_h - 12.0).max(8.0));
             paint::fill_rr(&mut stage_pix, thumb, 3.0 * s, Color::from_rgba8(0, 0, 0, (41.0 * e).round() as u8));
         }
+        if !state.cable_modal_open {
+            self.draw_alerts(&mut stage_pix, lctx, geo, state, now);
+        }
 
         if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, ctx.l(geo.radius)) {
             stage_pix.apply_mask(&mask);
@@ -757,6 +760,8 @@ impl Renderer {
         }
         paint::inner_top_highlight(&mut modal, card_rect, radius_px, 1.5 * s, Color::from_rgba8(255, 255, 255, (217.0 * ce).round() as u8));
         paint::stroke_rr(&mut modal, card_rect, radius_px, Color::from_rgba8(255, 255, 255, (115.0 * ce).round() as u8), 1.5 * s);
+        let lctx = paint::Ctx { s, tx: 0.0, ty: 0.0 };
+        self.draw_alerts(&mut modal, lctx, geo, state, now);
 
         if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, ctx.l(geo.radius)) {
             modal.apply_mask(&mask);

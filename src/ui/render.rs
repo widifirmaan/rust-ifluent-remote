@@ -295,8 +295,6 @@ impl Renderer {
         if !state.wizard_open {
             self.draw_main(pixmap, state, snapshot, &geo, now, target_w, target_h, vr, &mut hits);
         }
-        self.draw_notice(pixmap, &geo, state, now);
-        self.draw_toasts(pixmap, &geo, state, now);
         if state.wizard_open {
             scroll_max = self.draw_wizard(pixmap, state, &geo, now, &mut hits);
         }
@@ -396,6 +394,9 @@ impl Renderer {
         }
         if state.clip.visible {
             self.draw_clip(&mut stage_pix, lctx, origin, geo, state, now, hits);
+        }
+        if !state.cable_modal_open {
+            self.draw_alerts(&mut stage_pix, lctx, geo, state, now);
         }
 
         let mask_arc = radius_px;
@@ -769,6 +770,32 @@ mod tests {
             .find(|h| h.action == HitAction::SettingsClose)
             .expect("close pill");
         assert!(cta.rect[1] + cta.rect[3] <= stage[1] + stage[3] + 0.01);
+    }
+
+    #[test]
+    fn notifications_render_inside_the_phone_stage() {
+        let mut renderer = Renderer::new();
+        let now = Instant::now();
+        let mut state = UiState::default();
+        state.toast("Tersambung ke iPhone", crate::ui::state::ToastKind::Success, now);
+        let mut pix = Pixmap::new(679, 1019).unwrap();
+        let snapshot = VideoSnapshot { frame: None, display: None };
+        let out = renderer.render(
+            &mut pix,
+            &mut state,
+            &snapshot,
+            now + std::time::Duration::from_millis(600),
+            None,
+            false,
+        );
+        let [sx, sy, sw, sh] = out.stage;
+        // The tinted app-icon tile sits near the top of the stage, over the
+        // dark overlay; without the banner this pixel would be near-black.
+        let px = (sx + sw * 0.1158) as u32;
+        let py = (sy + sh * 0.0505) as u32;
+        let c = pix.pixel(px, py).unwrap();
+        assert!(c.green() > 140 && c.alpha() == 255, "banner tile {:?}", (c.red(), c.green(), c.blue(), c.alpha()));
+        assert_eq!(pix.pixel((sx + 1.0) as u32, (sy + 1.0) as u32).unwrap().alpha(), 0);
     }
 
     #[test]

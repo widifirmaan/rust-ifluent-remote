@@ -1,8 +1,8 @@
-//! Widgets painted into the stage or the full window: the glass rail, notices,
-//! toasts, clipboard progress card and the settings panel. Layout follows the
-//! reference UI rules in design pixels.
+//! Widgets painted into the stage or the full window: the glass rail,
+//! in-screen notification banners, clipboard progress card and the settings
+//! panel. Layout follows the reference UI rules in design pixels.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, Pixmap};
 
@@ -10,7 +10,6 @@ use super::icons;
 use super::paint::{self, rect_ltrb, Ctx};
 use super::render::{
     hit_px, local_hit, CursorKind, Geo, Hit, HitAction, Renderer, SettingsRowKind, BLUE, INK,
-    LABEL,
 };
 use super::state::{
     idle_timeout_label, ClipKind, ToastKind, UiState, NOTICE_LIFETIME, TOAST_FADE,
@@ -33,6 +32,73 @@ struct RailItem<'a> {
     enabled: bool,
     alpha: f32,
     flash: bool,
+}
+
+const ALERT_TOP: f32 = 28.0;
+const ALERT_GAP: f32 = 12.0;
+const ALERT_MAX_VISIBLE: usize = 3;
+const ALERT_ENTER: f32 = 0.34;
+const ALERT_FADE: Duration = Duration::from_millis(350);
+
+/// One in-screen notification banner derived from toast/notice state.
+#[derive(Clone, Debug)]
+struct AlertEntry {
+    message: String,
+    kind: ToastKind,
+    created: Instant,
+    lifetime: Duration,
+    fade: Duration,
+}
+
+fn notice_kind(kind: &str) -> ToastKind {
+    match kind {
+        "error" => ToastKind::Error,
+        "warning" | "warn" => ToastKind::Warn,
+        "success" => ToastKind::Success,
+        _ => ToastKind::Info,
+    }
+}
+
+/// Merges the sidebar notice and transient toasts into one ordered stack.
+/// The same event often raises both with the same message; the notice wins so
+/// only one banner appears. Newest banners sit on top; the stack is bounded.
+fn alert_entries(state: &UiState) -> Vec<AlertEntry> {
+    let mut entries: Vec<AlertEntry> = Vec::new();
+    if let Some(n) = &state.notice {
+        let created = n.expires.checked_sub(NOTICE_LIFETIME).unwrap_or(n.expires);
+        entries.push(AlertEntry {
+            message: n.message.clone(),
+            kind: notice_kind(n.kind),
+            created,
+            lifetime: NOTICE_LIFETIME,
+            fade: ALERT_FADE,
+        });
+    }
+    for t in &state.toasts {
+        if entries.iter().any(|e| e.message == t.message) {
+            continue;
+        }
+        entries.push(AlertEntry {
+            message: t.message.clone(),
+            kind: t.kind,
+            created: t.created,
+            lifetime: TOAST_LIFETIME + TOAST_FADE,
+            fade: TOAST_FADE,
+        });
+    }
+    entries.sort_by_key(|e| std::cmp::Reverse(e.created));
+    entries.truncate(ALERT_MAX_VISIBLE);
+    entries
+}
+
+/// App-icon tile gradient stops (top, bottom) for each alert severity.
+fn alert_tint(kind: ToastKind) -> ([u8; 3], [u8; 3]) {
+    match kind {
+        ToastKind::Info => ([74, 174, 255], [0, 98, 224]),
+        ToastKind::Success => ([96, 224, 128], [22, 158, 62]),
+        ToastKind::Warn => ([255, 194, 76], [218, 124, 0]),
+        ToastKind::Error => ([255, 116, 106], [214, 38, 30]),
+    }
 }
 
 impl Renderer {
@@ -207,121 +273,153 @@ impl Renderer {
         }
     }
 
-    pub(super) fn draw_notice(
+    /// iOS-style notification banners inside the phone screen. Painted in
+    /// stage-local coordinates after every stage layer so the stage mask clips
+    /// the slide-in from the top edge and nothing leaks onto the window.
+    pub(super) fn draw_alerts(
         &mut self,
         pix: &mut Pixmap,
+        lctx: Ctx,
         geo: &Geo,
         state: &UiState,
         now: Instant,
     ) {
-        let Some(n) = &state.notice else {
+        let entries = alert_entries(state);
+        if entries.is_empty() {
             return;
-        };
-        let ctx = geo.ctx;
-        let s = ctx.s;
-        let spec = TextSpec::single(n.message.clone(), 24.0 * s, 400, LABEL, 34.8 * s)
-            .wrap(504.0 * s);
-        let (tw, th) = self.text.measure(&spec);
-        let w = tw / s + 56.0 + 2.0;
-        let h = th / s + 40.0 + 2.0;
-        let x = geo.stage_x + 24.0;
-        let created = n.expires.checked_sub(NOTICE_LIFETIME).unwrap_or(n.expires);
-        let t = (now.saturating_duration_since(created).as_secs_f32() / 0.30).clamp(0.0, 1.0);
-        let e = paint::ease_out(t);
-        let dy = 14.0 * (1.0 - e);
-        let a = e;
-        let r = ctx.r(x, 1920.0 - 32.0 - h + dy, w, h);
-        let radius = 30.0 * s;
-        paint::fill_rr(
-            pix,
-            r,
-            radius,
-            Color::from_rgba8(22, 23, 26, (219.0 * a).round() as u8),
-        );
-        let border = match n.kind {
-            "warning" | "warn" => Color::from_rgba8(255, 159, 10, (140.0 * a).round() as u8),
-            "error" => Color::from_rgba8(255, 69, 58, (153.0 * a).round() as u8),
-            _ => Color::from_rgba8(255, 255, 255, (56.0 * a).round() as u8),
-        };
-        paint::stroke_rr(pix, r, radius, border, 1.0 * s);
-        paint::inner_top_highlight(
-            pix,
-            r,
-            radius,
-            1.0 * s,
-            Color::from_rgba8(255, 255, 255, (51.0 * a).round() as u8),
-        );
-        self.text.draw(pix, &spec, r.left() + 28.0 * s, r.top() + 21.0 * s);
-    }
+        }
+        let s = lctx.s;
+        let w = (geo.stage_w - 48.0).clamp(200.0, 720.0);
+        let x = (geo.stage_w - w) / 2.0;
+        let text_x = x + 118.0;
+        let text_w = (w - 118.0 - 26.0).max(80.0);
+        let mut y = ALERT_TOP;
 
-    pub(super) fn draw_toasts(
-        &mut self,
-        pix: &mut Pixmap,
-        geo: &Geo,
-        state: &UiState,
-        now: Instant,
-    ) {
-        if state.toasts.is_empty() {
-            return;
-        }
-        let ctx = geo.ctx;
-        let s = ctx.s;
-        struct Entry {
-            spec: TextSpec,
-            w: f32,
-            h: f32,
-            kind: ToastKind,
-            age: f32,
-        }
-        let mut entries: Vec<Entry> = Vec::new();
-        for t in &state.toasts {
-            let spec = TextSpec::single(t.message.clone(), 24.0 * s, 400, LABEL, 34.8 * s)
-                .wrap(504.0 * s);
-            let (tw, th) = self.text.measure(&spec);
-            entries.push(Entry {
-                spec,
-                w: tw / s + 58.0,
-                h: th / s + 42.0,
-                kind: t.kind,
-                age: now.saturating_duration_since(t.created).as_secs_f32(),
-            });
-        }
-        let gap = 14.0f32;
-        let total: f32 = entries.iter().map(|e| e.h).sum::<f32>()
-            + gap * (entries.len() as f32 - 1.0);
-        let right = geo.stage_x + geo.stage_w - 24.0;
-        let mut y = 1920.0 - 40.0 - total;
-        let life = TOAST_LIFETIME.as_secs_f32();
-        let fade = TOAST_FADE.as_secs_f32();
-        for t in &entries {
-            let entry = (t.age / 0.32).clamp(0.0, 1.0);
-            let exit = ((t.age - life) / fade).clamp(0.0, 1.0);
-            let a = paint::ease_out(entry) * (1.0 - exit);
-            let rise = 14.0 * (1.0 - paint::ease_out(entry)) + 12.0 * exit;
-            let r = ctx.r(right - t.w, y + rise, t.w, t.h);
-            let radius = 32.0 * s;
-            paint::fill_rr(
+        for e in &entries {
+            let age = now.saturating_duration_since(e.created).as_secs_f32();
+            let life = e.lifetime.as_secs_f32();
+            let fade = e.fade.as_secs_f32().max(0.001);
+            let enter = paint::ease_out((age / ALERT_ENTER).clamp(0.0, 1.0));
+            let exit = paint::ease_out(((age - (life - fade)) / fade).clamp(0.0, 1.0));
+            let a = enter * (1.0 - exit);
+            let a8 = |v: f32| (v * a).round().clamp(0.0, 255.0) as u8;
+
+            let msg = TextSpec::single(
+                e.message.clone(),
+                25.0 * s,
+                400,
+                with_alpha([42, 42, 50, 255], a),
+                33.0 * s,
+            )
+            .wrap(text_w * s);
+            let (_, msg_h) = self.text.measure(&msg);
+            let h = (17.0 + 32.0 + 5.0 + msg_h / s + 18.0).max(116.0);
+            let slide = ((1.0 - enter) + exit) * (h + 44.0);
+            let y_here = y;
+            y += h + ALERT_GAP;
+            if a <= 0.001 {
+                continue;
+            }
+            let ty = y_here - slide;
+            let card = lctx.r(x, ty, w, h);
+            let radius = 42.0 * s;
+            paint::shadow_rr(
                 pix,
-                r,
+                card,
                 radius,
-                Color::from_rgba8(22, 23, 26, (224.0 * a).round() as u8),
+                40.0 * s,
+                14.0 * s,
+                Color::from_rgba8(0, 0, 0, a8(82.0)),
             );
-            let border = match t.kind {
-                ToastKind::Warn => Color::from_rgba8(255, 159, 10, (140.0 * a).round() as u8),
-                ToastKind::Error => Color::from_rgba8(255, 69, 58, (153.0 * a).round() as u8),
-                ToastKind::Success => Color::from_rgba8(48, 209, 88, (140.0 * a).round() as u8),
-                ToastKind::Info => Color::from_rgba8(255, 255, 255, (56.0 * a).round() as u8),
-            };
-            paint::stroke_rr(pix, r, radius, border, 1.0 * s);
+            paint::fill_rr_vgrad(
+                pix,
+                card,
+                radius,
+                &[
+                    (0.0, [252, 252, 254, a8(244.0)]),
+                    (1.0, [236, 236, 243, a8(232.0)]),
+                ],
+            );
             paint::inner_top_highlight(
                 pix,
-                r,
+                card,
                 radius,
-                1.0 * s,
-                Color::from_rgba8(255, 255, 255, (56.0 * a).round() as u8),
+                1.2 * s,
+                Color::from_rgba8(255, 255, 255, a8(230.0)),
             );
-            self.text.draw(pix, &t.spec, r.left() + 28.0 * s, r.top() + 21.0 * s);
-            y += t.h + gap;
+            paint::stroke_rr(
+                pix,
+                card,
+                radius,
+                Color::from_rgba8(255, 255, 255, a8(190.0)),
+                1.2 * s,
+            );
+
+            let tile_x = x + 18.0;
+            let tile_y = ty + 18.0;
+            let tile = lctx.r(tile_x, tile_y, 80.0, 80.0);
+            let (hi, lo) = alert_tint(e.kind);
+            paint::fill_rr_vgrad(
+                pix,
+                tile,
+                20.0 * s,
+                &[
+                    (0.0, [hi[0], hi[1], hi[2], a8(255.0)]),
+                    (1.0, [lo[0], lo[1], lo[2], a8(255.0)]),
+                ],
+            );
+            paint::inner_top_highlight(
+                pix,
+                tile,
+                20.0 * s,
+                1.2 * s,
+                Color::from_rgba8(255, 255, 255, a8(95.0)),
+            );
+            paint::stroke_rr(
+                pix,
+                tile,
+                20.0 * s,
+                Color::from_rgba8(255, 255, 255, a8(105.0)),
+                1.0 * s,
+            );
+            icons::draw(
+                pix,
+                "waveform",
+                lctx.x(tile_x + 19.0),
+                lctx.y(tile_y + 19.0),
+                42.0 * s,
+                2.4,
+                Color::from_rgba8(255, 255, 255, a8(255.0)),
+            );
+
+            let title = TextSpec::single(
+                "iFluent Remote",
+                26.0 * s,
+                700,
+                with_alpha([15, 15, 20, 255], a),
+                32.0 * s,
+            );
+            let (tw, th) = self.text.draw(pix, &title, lctx.x(text_x), lctx.y(ty + 17.0));
+            let stamp = TextSpec::single(
+                "sekarang",
+                21.0 * s,
+                500,
+                with_alpha([116, 116, 128, 255], a),
+                28.0 * s,
+            );
+            let (_, sh) = self.text.measure(&stamp);
+            self.text.draw(
+                pix,
+                &stamp,
+                lctx.x(text_x) + tw + 12.0 * s,
+                lctx.y(ty + 17.0) + (th - sh).max(0.0),
+            );
+            self.text.draw(
+                pix,
+                &msg,
+                lctx.x(text_x),
+                lctx.y(ty + 17.0 + 32.0 + 5.0),
+            );
         }
     }
 
@@ -604,5 +702,44 @@ impl Renderer {
             HitAction::SettingsClose,
             CursorKind::Hand,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alerts_dedupe_notice_and_toast_with_same_message() {
+        let now = Instant::now();
+        let mut state = UiState::default();
+        state.toast("Koneksi gagal", ToastKind::Error, now);
+        state.sidebar_notice("Koneksi gagal", "error", now);
+        let entries = alert_entries(&state);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "Koneksi gagal");
+        assert_eq!(entries[0].kind, ToastKind::Error);
+        assert_eq!(entries[0].lifetime, NOTICE_LIFETIME);
+    }
+
+    #[test]
+    fn alerts_are_newest_first_and_capped() {
+        let t0 = Instant::now();
+        let mut state = UiState::default();
+        for (i, msg) in ["first", "second", "third", "fourth"].iter().enumerate() {
+            state.toast(msg, ToastKind::Info, t0 + Duration::from_millis(i as u64 * 10));
+        }
+        let entries = alert_entries(&state);
+        let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, ["fourth", "third", "second"]);
+    }
+
+    #[test]
+    fn alert_kinds_follow_notice_severity() {
+        assert_eq!(notice_kind("warning"), ToastKind::Warn);
+        assert_eq!(notice_kind("error"), ToastKind::Error);
+        assert_eq!(notice_kind("success"), ToastKind::Success);
+        assert_eq!(notice_kind("info"), ToastKind::Info);
+        assert_ne!(alert_tint(ToastKind::Info), alert_tint(ToastKind::Error));
     }
 }
