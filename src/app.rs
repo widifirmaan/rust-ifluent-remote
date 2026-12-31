@@ -23,6 +23,7 @@ use crate::device::{
     ddi, network, tailscale, usb, ConnectError, ConnectFailure, Session, Transport,
 };
 use crate::display::{self, MediaEvent, MediaHandle};
+use crate::files;
 use crate::input::{self, Hid};
 use crate::logging;
 use crate::vault::{encode_b64, Vault};
@@ -122,6 +123,11 @@ pub enum Command {
     },
     CableChoice {
         action: String,
+    },
+    /// Files dropped from Windows Explorer; uploaded to the iPhone's
+    /// `iFluent` folder under the Temporary file-service domain.
+    UploadFiles {
+        paths: Vec<String>,
     },
     Quit,
 }
@@ -419,6 +425,7 @@ impl Engine {
             Command::ClipboardCancel => self.cancel_clipboard(),
             Command::SetIdleSeconds { seconds } => self.set_idle_seconds(seconds),
             Command::CableChoice { action } => self.cable_choice(&action).await,
+            Command::UploadFiles { paths } => self.start_upload(paths),
             Command::Quit => return true,
         }
         false
@@ -1097,6 +1104,98 @@ impl Engine {
         self.send_hid(HidJob::Unlock { secret });
     }
 
+    /// Uploads dropped files into the iPhone's `iFluent` folder (Temporary
+    /// domain). Progress is emitted as aggregate bytes handed to the data
+    /// port; each file is capped and cancellable only by session loss.
+    fn start_upload(&mut self, paths: Vec<String>) {
+        let State::Active(active) = &self.state else {
+            self.notice("error", "Belum terhubung ke iPhone. Sambungkan dulu sebelum mengirim file.");
+            return;
+        };
+        let session = active.session.clone();
+        let emit = self.emit.clone();
+        let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        tokio::spawn(async move {
+            let mut queue: Vec<(PathBuf, String, u64)> = Vec::new();
+            let mut total: u64 = 0;
+            for path in files {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        if meta.len() > files::MAX_FILE_SIZE {
+                            emit(
+                                "notice",
+                                json!({ "kind": "error", "message": format!("{name}: ukuran melebihi batas 1 GiB.") }),
+                            );
+                            continue;
+                        }
+                        total = total.saturating_add(meta.len());
+                        queue.push((path, name, meta.len()));
+                    }
+                    Ok(_) => emit(
+                        "notice",
+                        json!({ "kind": "error", "message": format!("{name}: hanya file yang didukung (bukan folder).") }),
+                    ),
+                    Err(e) => emit(
+                        "notice",
+                        json!({ "kind": "error", "message": format!("{name}: tidak bisa dibaca ({e}).") }),
+                    ),
+                }
+            }
+            if queue.is_empty() {
+                return;
+            }
+            let count = queue.len();
+            emit_upload(&emit, "start", 0, total, &format!("Mengirim {count} file ke iFluent"));
+            let mut sent: u64 = 0;
+            let mut ok_count = 0usize;
+            let cancel = || false;
+            for (path, name, _size) in queue {
+                let mut progress = |done: u64, _file_total: u64| {
+                    emit_upload(&emit, "progress", sent.saturating_add(done), total, &name);
+                };
+                let mut transfer = files::Transfer {
+                    is_cancelled: &cancel,
+                    on_progress: &mut progress,
+                };
+                match files::upload_to_ifluent(&session, &path, &name, &mut transfer).await {
+                    Ok(written) => {
+                        sent = sent.saturating_add(written);
+                        ok_count += 1;
+                    }
+                    Err(e) => {
+                        emit(
+                            "upload",
+                            json!({ "phase": "error", "done": sent, "total": total, "name": name, "error": e }),
+                        );
+                        emit(
+                            "notice",
+                            json!({ "kind": "error", "message": format!("Gagal mengirim {name}: {e}") }),
+                        );
+                        return;
+                    }
+                }
+            }
+            emit_upload(
+                &emit,
+                "done",
+                total,
+                total,
+                &format!("{ok_count} file tersimpan di folder iFluent (Temporary)"),
+            );
+            emit(
+                "notice",
+                json!({ "kind": "success", "message": format!("{ok_count} file dikirim ke folder iFluent di iPhone.") }),
+            );
+        });
+    }
+
     fn set_idle_seconds(&mut self, seconds: u64) {
         if !valid_idle_seconds(seconds) {
             return;
@@ -1455,6 +1554,26 @@ impl Engine {
             Internal::Notice { kind, message } => self.notice(kind, message),
         }
     }
+}
+
+fn emit_upload(emit: &Emit, phase: &str, done: u64, total: u64, name: &str) {
+    let pct = if total > 0 {
+        ((done as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u64
+    } else if phase == "done" {
+        100
+    } else {
+        0
+    };
+    emit(
+        "upload",
+        json!({
+            "phase": phase,
+            "done": done,
+            "total": total,
+            "pct": pct,
+            "name": name,
+        }),
+    );
 }
 
 /// Transport order for a fresh connection attempt. A paired iPhone on the

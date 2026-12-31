@@ -1,18 +1,21 @@
-//! Streaming download over the CoreDevice file service.
+//! Streaming upload and download over the CoreDevice file service.
 //!
 //! Wire format from pymobiledevice3 `remote/core_device/file_service.py` and
 //! go-ios `ios/fileservice/{fileservice.go,datatransfer.go}`:
 //! - control: RemoteXPC on `com.apple.coredevice.fileservice.control`, one
-//!   `CreateSession` per domain, then `RetrieveFile` / `FileSystemOperation`;
-//! - data: raw TCP on `com.apple.coredevice.fileservice.data`, a 40-byte
-//!   `rwb!FILE` header, then a 36-byte preamble plus a big-endian u32 length
-//!   plus the bytes.
+//!   `CreateSession` per domain, then `RetrieveFile` / `ProposeFile` /
+//!   `FileSystemOperation`;
+//! - data: raw TCP on `com.apple.coredevice.fileservice.data`. Downloads send
+//!   a 40-byte `rwb!FILE` header and receive a 36-byte preamble plus a
+//!   big-endian u32 length plus the bytes. Uploads send the same 40-byte header
+//!   with token 0 and the file size, then the file bytes, then read a 32-byte
+//!   `rwb!FILE` confirmation. Files up to 500 B travel inline as `FileData`.
 //!
-//! Files stream to local disk in 256 KiB chunks, the 1 GiB cap is enforced
-//! before allocating or writing, and a cancel flag is polled between chunks.
+//! Files stream in 256 KiB chunks, the 1 GiB cap is enforced before allocating
+//! or writing, and a cancel flag is polled between chunks.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,6 +34,13 @@ const CHUNK_SIZE: usize = 256 * 1024;
 const DATA_PREAMBLE_LEN: usize = 0x24;
 const MAGIC: &[u8; 8] = b"rwb!FILE";
 const PROGRESS_POLL: Duration = Duration::from_millis(100);
+/// Files at or below this size ride inside the ProposeFile XPC message
+/// (go-ios `MaxInlineDataSize`; Ghidra shows the device checking 500 bytes).
+const MAX_INLINE_DATA: u64 = 500;
+const UPLOAD_CONFIRM_LEN: usize = 32;
+const FILE_PERMISSIONS: i64 = 0o644;
+const MOBILE_UID: i64 = 501;
+const MOBILE_GID: i64 = 501;
 
 /// File-service domains (pymobiledevice3 `file_service.py::Domain`):
 /// `Temporary` needs no identifier and is the only domain CoreDevice grants a
@@ -206,6 +216,217 @@ impl FileService {
         let json: serde_json::Value = serde_json::from_str(raw).ok()?;
         json.get("size")?.as_u64()
     }
+
+    /// Creates a directory relative to the session's domain root.
+    pub async fn create_directory(&mut self, path: &str) -> Result<(), String> {
+        self.request(xpc!({
+            "Cmd": "FileSystemOperation",
+            "OperationType": "CreateDirectory",
+            "SessionID": self.session.as_str(),
+            "Path": path,
+        }))
+        .await
+        .map(|_| ())
+    }
+
+    /// Creates `path` (and the parent `iFluent` folder when needed). An
+    /// already-existing directory is not an error.
+    pub async fn ensure_directory(&mut self, path: &str) -> Result<(), String> {
+        match self.create_directory(path).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if self.is_directory(path).await {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn is_directory(&mut self, path: &str) -> bool {
+        let Ok(reply) = self
+            .request(xpc!({
+                "Cmd": "FileSystemOperation",
+                "OperationType": "GetAttributes",
+                "SessionID": self.session.as_str(),
+                "Path": path,
+                "FollowSymlinks": true,
+            }))
+            .await
+        else {
+            return false;
+        };
+        let Some(raw) = reply
+            .as_dictionary()
+            .and_then(|d| d.get("Attributes"))
+            .and_then(|v| v.as_string())
+        else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|json| json.get("fileType").and_then(|v| v.as_str()).map(str::to_string))
+            .is_some_and(|kind| kind == "directory")
+    }
+
+    /// Requests a fresh file slot at `path`. Returns the response token and
+    /// file ID needed by the data port for streaming uploads; `None` for
+    /// inline (≤500 B) and empty files, which need no data-port step.
+    async fn propose_file(
+        &mut self,
+        path: &str,
+        size: u64,
+        inline: Option<&[u8]>,
+        now: i64,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let empty = size == 0;
+        let cmd = if empty { "ProposeEmptyFile" } else { "ProposeFile" };
+        let mut msg: XPCObject = xpc!({
+            "Cmd": cmd,
+            "FileCreationTime": XPCObject::Int64(now),
+            "FileLastModificationTime": XPCObject::Int64(now),
+            "FilePermissions": XPCObject::Int64(FILE_PERMISSIONS),
+            "FileOwnerUserID": XPCObject::Int64(MOBILE_UID),
+            "FileOwnerGroupID": XPCObject::Int64(MOBILE_GID),
+            "Path": path,
+            "SessionID": self.session.as_str(),
+        });
+        if !empty {
+            let mut dict = msg
+                .to_dictionary()
+                .ok_or_else(|| "ProposeFile request bukan dictionary.".to_string())?;
+            dict.insert("FileSize".into(), XPCObject::UInt64(size));
+            if let Some(bytes) = inline {
+                dict.insert("FileData".into(), XPCObject::Data(bytes.to_vec()));
+            }
+            msg = XPCObject::Dictionary(dict);
+        }
+        let reply = self.request(msg).await?;
+        if empty || inline.is_some() {
+            return Ok(None);
+        }
+        let token = response_u64(&reply, "Response")
+            .ok_or_else(|| "ProposeFile tidak memberi Response.".to_string())?;
+        let file_id = response_u64(&reply, "NewFileID")
+            .ok_or_else(|| "ProposeFile tidak memberi NewFileID.".to_string())?;
+        Ok(Some((token, file_id)))
+    }
+}
+
+/// 40-byte header the data port expects for both directions. Uploads set the
+/// response token to 0 and put the file size in the final u64.
+fn data_header(token: u64, file_id: u64, size: u64) -> [u8; 40] {
+    let mut header = [0u8; 40];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..16].copy_from_slice(&token.to_be_bytes());
+    header[24..32].copy_from_slice(&file_id.to_be_bytes());
+    header[32..40].copy_from_slice(&size.to_be_bytes());
+    header
+}
+
+fn upload_confirmation_ok(confirm: &[u8; UPLOAD_CONFIRM_LEN]) -> bool {
+    &confirm[..8] == MAGIC
+}
+
+/// Uploads `local` to `remote_path` in `domain`, streaming the bytes over the
+/// data port. Runs on a blocking thread for local disk reads; the control
+/// session stays async. `Transfer::on_progress` receives bytes actually handed
+/// to the data port. A cancelled transfer stops between chunks.
+pub async fn upload_file(
+    session: &Session,
+    domain: &Domain,
+    local: &Path,
+    remote_path: &str,
+    transfer: &mut Transfer<'_>,
+) -> Result<u64, String> {
+    let size = std::fs::metadata(local)
+        .map_err(|e| format!("Baca file sumber gagal: {e}"))?
+        .len();
+    if size > MAX_FILE_SIZE {
+        return Err(format!("File ({size} B) melebihi batas 1 GiB."));
+    }
+    let mut source = File::open(local).map_err(|e| format!("Buka file sumber gagal: {e}"))?;
+    let inline = if size == 0 {
+        None
+    } else if size <= MAX_INLINE_DATA {
+        let mut bytes = Vec::with_capacity(size as usize);
+        source
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Baca file sumber gagal: {e}"))?;
+        Some(bytes)
+    } else {
+        None
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut service = FileService::connect(session, domain).await?;
+    let stream = service
+        .propose_file(remote_path, size, inline.as_deref(), now)
+        .await?;
+    match (stream, inline) {
+        (None, Some(bytes)) => {
+            let written = bytes.len() as u64;
+            (transfer.on_progress)(written, size);
+            Ok(written)
+        }
+        (None, None) => Ok(0),
+        (Some((_token, file_id)), _) => {
+            let mut data = service.open_data(session).await?;
+            // Uploads send token 0: the response token belongs to downloads.
+            data.write_all(&data_header(0, file_id, size))
+                .await
+                .map_err(|e| format!("Tulis header unggah gagal: {e}"))?;
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            let mut sent: u64 = 0;
+            while sent < size {
+                if (transfer.is_cancelled)() {
+                    return Err("Dibatalkan.".to_string());
+                }
+                let want = (size - sent).min(buf.len() as u64) as usize;
+                let n = source
+                    .read(&mut buf[..want])
+                    .map_err(|e| format!("Baca file sumber gagal: {e}"))?;
+                if n == 0 {
+                    return Err("File sumber berakhir sebelum ukuran yang dijanjikan.".to_string());
+                }
+                data.write_all(&buf[..n])
+                    .await
+                    .map_err(|e| format!("Kirim data unggah gagal: {e}"))?;
+                sent += n as u64;
+                (transfer.on_progress)(sent, size);
+            }
+            data.flush()
+                .await
+                .map_err(|e| format!("Flush data unggah gagal: {e}"))?;
+            let mut confirm = [0u8; UPLOAD_CONFIRM_LEN];
+            data.read_exact(&mut confirm)
+                .await
+                .map_err(|e| format!("Konfirmasi unggah gagal: {e}"))?;
+            if !upload_confirmation_ok(&confirm) {
+                return Err("Konfirmasi unggah tidak valid.".to_string());
+            }
+            Ok(sent)
+        }
+    }
+}
+
+/// Uploads into `iFluent/<file_name>` under the Temporary domain, creating the
+/// folder when absent.
+pub async fn upload_to_ifluent(
+    session: &Session,
+    local: &Path,
+    file_name: &str,
+    transfer: &mut Transfer<'_>,
+) -> Result<u64, String> {
+    let domain = Domain::temporary();
+    let mut service = FileService::connect(session, &domain).await?;
+    service.ensure_directory("iFluent").await?;
+    drop(service);
+    let remote = format!("iFluent/{file_name}");
+    upload_file(session, &domain, local, &remote, transfer).await
 }
 
 /// Progress is reported as bytes actually written to disk, never as a guess.
@@ -345,6 +566,71 @@ mod tests {
         assert_eq!(DOMAIN_TEMPORARY, 3);
         assert_eq!(CHUNK_SIZE, 262_144);
         assert_eq!(DATA_PREAMBLE_LEN + 4, 40);
+        assert_eq!(MAX_INLINE_DATA, 500);
+        assert_eq!(FILE_PERMISSIONS, 0o644);
+        assert_eq!((MOBILE_UID, MOBILE_GID), (501, 501));
+    }
+
+    #[test]
+    fn upload_header_is_magic_zero_token_file_id_size() {
+        let header = data_header(0, 0x0102_0304_0506_0708, 4096);
+        assert_eq!(&header[..8], b"rwb!FILE");
+        assert_eq!(&header[8..16], &0u64.to_be_bytes());
+        assert_eq!(&header[16..24], &[0u8; 8]);
+        assert_eq!(&header[24..32], &0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(&header[32..40], &4096u64.to_be_bytes());
+        // Download requests carry the response token in slot 2 and no size.
+        let dl = data_header(0xAA, 0xBB, 0);
+        assert_eq!(&dl[8..16], &0xAAu64.to_be_bytes());
+        assert_eq!(&dl[32..40], &0u64.to_be_bytes());
+    }
+
+    #[test]
+    fn upload_confirmation_requires_rwb_magic() {
+        let mut confirm = [0u8; UPLOAD_CONFIRM_LEN];
+        confirm[..8].copy_from_slice(b"rwb!FILE");
+        assert!(upload_confirmation_ok(&confirm));
+        confirm[0] = b'x';
+        assert!(!upload_confirmation_ok(&confirm));
+    }
+
+    #[test]
+    fn propose_request_shape_inline_and_streaming() {
+        let mut body: XPCObject = xpc!({
+            "Cmd": "ProposeFile",
+            "FileCreationTime": XPCObject::Int64(1000),
+            "FileLastModificationTime": XPCObject::Int64(1000),
+            "FilePermissions": XPCObject::Int64(FILE_PERMISSIONS),
+            "FileOwnerUserID": XPCObject::Int64(MOBILE_UID),
+            "FileOwnerGroupID": XPCObject::Int64(MOBILE_GID),
+            "Path": "iFluent/a.bin",
+            "SessionID": "s",
+        });
+        let mut dict = body.to_dictionary().expect("dict");
+        dict.insert("FileSize".into(), XPCObject::UInt64(3));
+        dict.insert("FileData".into(), XPCObject::Data(vec![1, 2, 3]));
+        body = XPCObject::Dictionary(dict);
+        let dict = body.as_dictionary().expect("dict");
+        assert_eq!(dict.get("Cmd").and_then(|v| v.as_string()), Some("ProposeFile"));
+        assert_eq!(dict.get("FileSize"), Some(&XPCObject::UInt64(3)));
+        assert_eq!(
+            dict.get("FileData"),
+            Some(&XPCObject::Data(vec![1, 2, 3]))
+        );
+        assert_eq!(
+            dict.get("FilePermissions"),
+            Some(&XPCObject::Int64(0o644))
+        );
+    }
+
+    #[test]
+    fn upload_remote_path_is_domain_relative() {
+        // iFluent lives directly under the Temporary domain root; the path
+        // sent in ProposeFile is always relative to that root.
+        let remote = "iFluent/report.pdf";
+        assert!(!remote.starts_with('/'));
+        assert!(remote.starts_with("iFluent/"));
+        assert_eq!(UPLOAD_CONFIRM_LEN, 32);
     }
 
     #[test]

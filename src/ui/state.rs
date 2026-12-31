@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::app::Command;
 use crate::config::IDLE_OPTIONS_SECONDS;
@@ -985,6 +985,49 @@ impl UiState {
         }
     }
 
+    /// Drag-in uploads from Explorer reuse the clipboard progress card so a
+    /// transfer always shows bytes actually sent.
+    fn on_upload_event(&mut self, ev: &Value, now: Instant) {
+        let phase = str_field(ev, "phase");
+        let done = ev.get("done").and_then(Value::as_u64).unwrap_or(0);
+        let total = ev.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let name = str_field(ev, "name");
+        let mapped = match phase {
+            "start" | "progress" => "progress",
+            "done" => "done",
+            _ => "error",
+        };
+        let mut value = json!({
+            "type": "progress",
+            "direction": "host_to_device",
+            "phase": mapped,
+            "done": done,
+            "total": total,
+        });
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("pct".into(), ev.get("pct").cloned().unwrap_or(json!(0)));
+        }
+        self.on_clipboard_event(&value, now);
+        if !name.is_empty() && matches!(phase, "start" | "progress") {
+            self.clip.title = "Mengirim file ke iPhone".into();
+        }
+        if phase == "done" {
+            self.clip.title = "Terkirim ke iFluent".into();
+            self.clip.sub = if total > 0 {
+                format!("{} · selesai", fmt_bytes(total))
+            } else {
+                "Selesai".into()
+            };
+        } else if phase == "error" {
+            self.clip.title = "Gagal mengirim file".into();
+        }
+        if let Some(err) = ev.get("error").and_then(Value::as_str) {
+            if !err.is_empty() {
+                self.toast(err, ToastKind::Error, now);
+            }
+        }
+    }
+
     // ---- engine events ---------------------------------------------------
 
     pub fn on_engine_event(&mut self, name: &str, ev: &Value, now: Instant) -> Vec<Command> {
@@ -1266,6 +1309,7 @@ impl UiState {
                 }
             }
             "clipboard" => self.on_clipboard_event(ev, now),
+            "upload" => self.on_upload_event(ev, now),
             "idle_timeout" => {
                 if let Some(n) = ev.get("seconds").and_then(Value::as_u64) {
                     self.settings.idle_seconds = n;

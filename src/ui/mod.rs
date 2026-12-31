@@ -31,6 +31,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -51,8 +52,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_MINIMIZE, SW_SHOW, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
+    WM_DROPFILES, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
 };
 
 use crate::app::{Command, Emit, Engine};
@@ -1195,6 +1196,31 @@ impl Shell {
                 }
                 None
             }
+            WM_DROPFILES => {
+                let hdrop = wparam as HDROP;
+                let mut paths = Vec::new();
+                let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
+                for i in 0..count.min(4096) {
+                    let len = unsafe { DragQueryFileW(hdrop, i, null_mut(), 0) };
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let wrote = unsafe {
+                        DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32)
+                    };
+                    if wrote > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..wrote as usize]));
+                    }
+                }
+                unsafe {
+                    DragFinish(hdrop);
+                }
+                if !paths.is_empty() {
+                    self.send(Command::UploadFiles { paths });
+                }
+                Some(0)
+            }
             WM_CLOSE => {
                 self.request_close();
                 Some(0)
@@ -1425,6 +1451,10 @@ pub fn run(
         fatal("Jendela aplikasi tidak bisa dibuat.");
     }
     shell.hwnd = hwnd;
+    unsafe {
+        // WS_EX_ACCEPTFILES: Explorer drops arrive as WM_DROPFILES.
+        DragAcceptFiles(hwnd, 1);
+    }
     hwnd_slot.store(hwnd as isize, Ordering::Release);
     let _leak = Box::into_raw(shell);
     let shell: &mut Shell = unsafe { &mut *shell_ptr };
