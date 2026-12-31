@@ -14,6 +14,7 @@ use rand::RngExt as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::clipboard::{self, ClipboardEvent, ClipboardHandle, ClipboardSignal};
@@ -30,7 +31,8 @@ pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 type Progress = Arc<dyn Fn(&str) + Send + Sync>;
 
 const CABLE_POLL_EVERY_TICKS: u32 = 2;
-const HID_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+const HID_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const HID_STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HID_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const KEEP_AWAKE_PULSE: Duration = Duration::from_secs(12);
 const KEEP_AWAKE_HOLD: Duration = Duration::from_secs(30);
@@ -157,6 +159,10 @@ enum HidJob {
     KeyCombo { modifiers: Vec<String>, name: String },
     Button(String),
     Unlock { secret: String },
+    /// Best-effort lock before a tunnel or media stream goes away. The worker
+    /// clears keep-awake, reconnects Indigo once even if it was in cooldown,
+    /// and acknowledges whether the lock press was delivered.
+    Lock { ack: Option<oneshot::Sender<bool>> },
 }
 
 struct HidHandle {
@@ -948,21 +954,16 @@ impl Engine {
     }
 
     async fn stop_media(&mut self, reason: String) {
-        let media = {
+        let (media, hid, awake) = {
             let State::Active(active) = &mut self.state else {
                 return;
             };
             let Some(media) = active.media.take() else {
                 return;
             };
-            if let Some(HidHandle { tx, mut task }) = active.hid.take() {
-                drop(tx);
-                if tokio::time::timeout(HID_JOIN_TIMEOUT, &mut task).await.is_err() {
-                    task.abort();
-                }
-            }
-            media
+            (media, active.hid.take(), active.awake.clone())
         };
+        stop_hid(hid, &awake).await;
         media.stop().await;
         self.drain_media_events();
         self.emit("media_state", json!({ "running": false, "reason": reason }));
@@ -1578,19 +1579,83 @@ async fn ensure_ddi(
     .map_err(|e| format!("tugas pemasangan DDI gagal: {e}"))?
 }
 
+/// Stops a session in a fixed order: cancel the clipboard transfer, clear the
+/// temporary keep-awake window, ask Indigo to press Lock, then stop media.
+/// The lock is best effort because the phone may already be unreachable; the
+/// timeouts keep user-visible disconnect and app close bounded.
 async fn teardown(active: Active) {
-    if let Some(clip) = active.clipboard {
+    let Active {
+        clipboard,
+        hid,
+        media,
+        awake,
+        ..
+    } = active;
+    clear_awake(&awake);
+    if let Some(clip) = clipboard {
         clip.stop().await;
     }
-    if let Some(HidHandle { tx, mut task }) = active.hid {
-        drop(tx);
-        if tokio::time::timeout(HID_JOIN_TIMEOUT, &mut task).await.is_err() {
-            task.abort();
-        }
-    }
-    if let Some(media) = active.media {
+    stop_hid(hid, &awake).await;
+    if let Some(media) = media {
         media.stop().await;
     }
+}
+
+fn clear_awake(awake: &Arc<Mutex<SyncAwake>>) {
+    if let Ok(mut guard) = awake.lock() {
+        guard.clear();
+    }
+}
+
+async fn stop_hid(hid: Option<HidHandle>, awake: &Arc<Mutex<SyncAwake>>) {
+    clear_awake(awake);
+    let Some(HidHandle { tx, mut task }) = hid else {
+        return;
+    };
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if tx.send(HidJob::Lock { ack: Some(ack_tx) }).is_ok() {
+        match tokio::time::timeout(HID_STOP_TIMEOUT, ack_rx).await {
+            Ok(Ok(true)) => tracing::debug!("iPhone dikunci sebelum sesi berhenti"),
+            _ => tracing::debug!("lock saat stop tidak terkirim (sesi mungkin sudah putus)"),
+        }
+    }
+    drop(tx);
+    if tokio::time::timeout(HID_STOP_JOIN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
+async fn press_lock(session: &Session, hid: Option<Hid>) -> (Option<Hid>, bool) {
+    let mut hid = hid;
+    if hid.is_none() {
+        match tokio::time::timeout(HID_STOP_TIMEOUT, Hid::connect(session)).await {
+            Ok(Ok(h)) => hid = Some(h),
+            _ => return (None, false),
+        }
+    }
+    let Some(h) = hid.as_mut() else {
+        return (None, false);
+    };
+    match tokio::time::timeout(HID_STOP_TIMEOUT, h.press_button("lock")).await {
+        Ok(Ok(())) => (hid, true),
+        _ => (None, false),
+    }
+}
+
+/// Tries the existing Indigo stream first, then one fresh connection. A failed
+/// press drops the stream so the caller does not keep a stale client around.
+async fn lock_before_stop(session: &Session, hid: &mut Option<Hid>) -> bool {
+    let (next, ok) = press_lock(session, hid.take()).await;
+    *hid = next;
+    if ok {
+        return true;
+    }
+    let (retry, ok) = press_lock(session, None).await;
+    *hid = if ok { retry } else { None };
+    ok
 }
 
 async fn hid_worker(
@@ -1651,6 +1716,15 @@ async fn hid_worker(
                 continue;
             }
         };
+        if let HidJob::Lock { ack } = job {
+            clear_awake(&awake);
+            let ok = lock_before_stop(&session, &mut hid).await;
+            retry_at = None;
+            if let Some(ack) = ack {
+                let _ = ack.send(ok);
+            }
+            continue;
+        }
         if hid.is_none() {
             // While the Indigo stream is down, drop queued input for one
             // cooldown window instead of hammering connect and spamming the UI.
@@ -1691,6 +1765,7 @@ async fn hid_worker(
             }
             HidJob::Button(name) => h.press_button(&name).await.map(|_| None),
             HidJob::Unlock { secret } => h.unlock(&secret).await.map(Some),
+            HidJob::Lock { .. } => Ok(None),
         };
         match result {
             Ok(Some(message)) => {
@@ -1775,5 +1850,14 @@ mod tests {
         assert!(!awake.active(t0 + Duration::from_secs(40)));
         awake.clear();
         assert!(!awake.active(t0));
+    }
+
+    #[tokio::test]
+    async fn stop_hid_clears_keep_awake_even_without_a_worker() {
+        let awake = Arc::new(Mutex::new(SyncAwake::default()));
+        awake.lock().unwrap().extend(Instant::now());
+        assert!(awake_active(&awake, Instant::now()));
+        stop_hid(None, &awake).await;
+        assert!(!awake_active(&awake, Instant::now()));
     }
 }
