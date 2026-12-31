@@ -120,7 +120,6 @@ pub struct RenderOutput {
 #[derive(Clone, Copy)]
 pub(super) struct Geo {
     pub ctx: Ctx,
-    pub landscape: bool,
     pub stage_x: f32,
     pub stage_y: f32,
     pub stage_w: f32,
@@ -154,7 +153,6 @@ pub(super) fn geometry(vw: u32, vh: u32, spec: &DeviceSpec, frame_aspect: Option
     let sy = ay + (ah - h) / 2.0;
     Geo {
         ctx: Ctx { s, tx, ty },
-        landscape,
         stage_x: sx,
         stage_y: sy,
         stage_w: w,

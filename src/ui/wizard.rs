@@ -18,9 +18,9 @@ const CARD_PAD_X: f32 = 54.0;
 const CARD_PAD_TOP: f32 = 70.0;
 const CARD_PAD_BOT: f32 = 54.0;
 const CARD_RADIUS: f32 = 65.0;
-const CONTENT_W: f32 = CARD_W - 2.0 * CARD_PAD_X;
-const CARD_TOP: f32 = 332.0;
-const CARD_MAX_H: f32 = 1920.0 - 380.0;
+/// Minimum clearance between the card and the phone screen edge.
+const CARD_INSET: f32 = 32.0;
+const CARD_INSET_Y: f32 = 56.0;
 
 const TITLE_INK: [u8; 4] = [16, 16, 19, 255];
 const HINT_INK: [u8; 4] = [107, 107, 118, 255];
@@ -236,8 +236,8 @@ fn input_row(label: &str, field: FocusField, text: &str, placeholder: &str, mask
 }
 
 impl Renderer {
-    fn layout_wizard(&mut self, state: &UiState, s: f32) -> (Vec<Op>, f32) {
-        let mut b = Builder::new(self, s, CONTENT_W);
+    fn layout_wizard(&mut self, state: &UiState, s: f32, content_w: f32) -> (Vec<Op>, f32) {
+        let mut b = Builder::new(self, s, content_w);
         match state.wizard_step {
             1 => {
                 b.segs(1);
@@ -402,7 +402,6 @@ impl Renderer {
     ) -> f32 {
         let ctx = geo.ctx;
         let s = ctx.s;
-        let frame_w = if geo.landscape { 2480.0 } else { 1280.0 };
 
         // Phone backdrop where the device stage sits.
         let phone = ctx.r(geo.stage_x, geo.stage_y, geo.stage_w, geo.stage_h);
@@ -425,9 +424,14 @@ impl Renderer {
             cursor: CursorKind::Arrow,
         });
 
-        let (ops, content_y) = self.layout_wizard(state, s);
+        // The card lives inside the phone screen: it never exceeds the stage
+        // width and floats centered on both axes within the display.
+        let card_w = CARD_W.min(geo.stage_w - 2.0 * CARD_INSET).max(200.0);
+        let content_w = card_w - 2.0 * CARD_PAD_X;
+        let (ops, content_y) = self.layout_wizard(state, s, content_w);
         let content_h = CARD_PAD_TOP + content_y + CARD_PAD_BOT;
-        let card_h = content_h.min(CARD_MAX_H);
+        let max_card_h = (geo.stage_h - 2.0 * CARD_INSET_Y).max(160.0);
+        let card_h = content_h.min(max_card_h);
         let scroll_max = (content_h - card_h).max(0.0);
         let scroll = state.wizard_scroll.clamp(0.0, scroll_max);
         state.wizard_scroll = scroll;
@@ -435,9 +439,9 @@ impl Renderer {
         let t = (now.saturating_duration_since(self.wiz_start).as_secs_f32() / 0.30).clamp(0.0, 1.0);
         let e = paint::ease_out(t);
         let dy = 16.0 * (1.0 - e);
-        let card_x = (frame_w - CARD_W) / 2.0;
-        let card_y = CARD_TOP + dy;
-        let card_rect = ctx.r(card_x, card_y, CARD_W, card_h);
+        let card_x = geo.stage_x + (geo.stage_w - card_w) / 2.0;
+        let card_y = geo.stage_y + (geo.stage_h - card_h) / 2.0 + dy;
+        let card_rect = ctx.r(card_x, card_y, card_w, card_h);
         let radius_px = ctx.l(CARD_RADIUS);
 
         paint::shadow_rr(pix, card_rect, radius_px, 64.0 * s, 26.0 * s, Color::from_rgba8(0, 0, 0, 102));
@@ -447,7 +451,7 @@ impl Renderer {
             cursor: CursorKind::Arrow,
         });
 
-        let cw = (CARD_W * s).round().max(1.0) as u32;
+        let cw = (card_w * s).round().max(1.0) as u32;
         let ch = (card_h * s).round().max(1.0) as u32;
         if let Some(mut card) = Pixmap::new(cw, ch) {
             let full = rect_ltrb(0.0, 0.0, cw as f32, ch as f32);
@@ -488,7 +492,7 @@ impl Renderer {
             let frac = (card_h / content_h).clamp(0.0, 1.0);
             let thumb_h = (card_h * frac).max(48.0);
             let thumb_y = card_y + (scroll / scroll_max) * (card_h - thumb_h);
-            let thumb = ctx.r(card_x + CARD_W - 13.0, thumb_y + 6.0, 6.0, (thumb_h - 12.0).max(8.0));
+            let thumb = ctx.r(card_x + card_w - 13.0, thumb_y + 6.0, 6.0, (thumb_h - 12.0).max(8.0));
             paint::fill_rr(pix, thumb, 3.0 * s, Color::from_rgba8(0, 0, 0, (41.0 * e).round() as u8));
         }
 
@@ -642,7 +646,7 @@ impl Renderer {
             match op {
                 Op::Segs { y, active } => {
                     let seg_gap = 13.0;
-                    let area_w = CARD_W - 2.0 * CARD_PAD_X;
+                    let area_w = target.width() as f32 / s - 2.0 * dx;
                     let seg_w = (area_w - 2.0 * seg_gap) / 3.0;
                     let py = dy + *y;
                     for i in 0..3 {
