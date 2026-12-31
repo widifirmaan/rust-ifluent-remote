@@ -45,10 +45,12 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   (`ProposeFile` / `FileData` inline <= 500 B / `ProposeEmptyFile` / header
   `rwb!FILE` 40 byte / chunk 256 KiB / cap 1 GiB / cancel) ke domain
   `Temporary` di `iFluent/`. Dipicu drag file Windows ke window (§11).
-- **Koneksi.** `src/device/usb.rs` (pairing + USB tunnel/CDTunnel), `network.rs`
-  (mDNS Wi-Fi `_remotepairing._tcp.local.` port 49152, fallback Tailscale ke IP
-  langsung), `ddi.rs` (DDI tertanam), `tailscale.rs` (CLI tertanam). Urutan
-  transport mengikuti `connect_plan` (§14).
+- **Koneksi.** `src/device/usb.rs` (pairing + USB tunnel/CDTunnel + wake Wi-Fi
+  lewat USB), `network.rs` (cached IP Wi-Fi, mDNS multicast, unicast QU
+  `_remotepairing._tcp.local.`, scan `/24` port 62078, RPPairing lalu fallback
+  lockdown `RemotePairingLockdownService`/`CoreDeviceProxy`, fallback Tailscale
+  ke IP langsung), `ddi.rs` (DDI tertanam), `tailscale.rs` (CLI tertanam).
+  Urutan transport mengikuti `connect_plan` (§14).
   Reconnect mengirim `media_state` dengan reason `reconnecting` saat tunnel
   putus/stall; overlay menampilkan judul "Switching Connection" dengan orb
   berputar untuk `reconnecting`/`stalled` dan phase `reconnecting`.
@@ -268,15 +270,17 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   layanan `Apple Mobile Device Service` atau port TCP `127.0.0.1:27015` (300 ms);
   `tailscale_ready()` mengecek layanan `Tailscale`. Jika belum siap,
   `spawn_auto_install()` (thread `ifluent-deps`, dipanggil dari `bootstrap()`
-  setelah log tracing siap) memasang lewat winget
-  (`%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` lalu PATH):
-  `Apple.AppleMobileDeviceSupport`, `Tailscale.Tailscale`, dengan
-  `CREATE_NO_WINDOW`, poll 250 ms, timeout 600 s, lalu poll readiness 10x1 s.
-- Kegagalan (winget tidak ada, install gagal, timeout) di-log dan aplikasi tetap
-  jalan; pairing/USB menampilkan error normal bila driver belum ada.
-- Test offline: `usbmux_ready`/`tailscale_ready`/paket konstanta; install winget
-  nyata tidak dijalankan di mesin ini (driver sudah terpasang). Butuh winget
-  dan hak admin/konfirmasi UAC sesuai kebijakan paket.
+  setelah log tracing siap) memasang lewat winget elevated:
+  `ShellExecuteExW` verb `runas`, `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`,
+  `SW_HIDE`, `WaitForSingleObject` 600 s, `GetExitCodeProcess`.
+- Jika UAC ditolak (`ERROR_CANCELLED` 1223), `InstallError::UacDeclined`
+  ditangani dengan menunggu 2 s lalu menanyakan UAC lagi terus-menerus sampai
+  disetujui, dependensi terdeteksi aktif, atau aplikasi ditutup; log dibatasi
+  tiap 15 percobaan. Exit 0 -> poll readiness 10x1 s; exit non-zero, timeout,
+  atau error lain -> log dan lanjut ke prereq berikutnya.
+- Test offline (6): argumen winget, quoting Windows, `build_parameters`,
+  klasifikasi `ERROR_CANCELLED`, exit code, konstanta retry. Prompt UAC nyata
+  tidak dijalankan di mesin ini (driver sudah terpasang).
 
 ### 13. Shortcut chord keyboard (Ctrl/Cmd+A, C, V, ...)
 - `Command::RemoteKey` membawa `modifiers: Vec<String>`; UI mengirim modifier
@@ -402,10 +406,16 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `cable_gone_closes_the_cable_modal`.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada `5688c0a`: **170 passed, 0 failed**.
+- `cargo test --release` pada v1.1.0 (`f6f8060`): **179 passed, 0 failed**.
 - `cargo clippy --all-targets -- -D warnings`: bersih.
-- `cargo build --release`: sukses (lihat hasil build terakhir sebelum push);
-  `target/release/ifluent-remote.exe`; `tailscale.exe` dan DDI tertanam.
+- `cargo build --release`: sukses; `target/release/ifluent-remote.exe`
+  69.913.088 byte; `tailscale.exe` dan DDI tertanam.
+- Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
+  `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
+  lalu `media stream up` 0,4 s kemudian; transport Wi-Fi lokal, bukan Tailscale.
+  Jalur unicast IPv4 + lockdown diuji lewat probe live sebelumnya (iPhone
+  `192.168.1.7` menjawab QU SRV port 49152; lockdown `ProductType` iPhone15,5)
+  dan unit test fixture respons asli.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Uji portable/reset live sebelumnya: exe disalin ke folder kosong tanpa
   `data/`, dijalankan, state dibuat hanya di `data/` (`key.bin`,
@@ -445,8 +455,10 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
 - **Clipboard iPhone -> PC 1 GB penuh**: belum diuji dengan file 1 GiB nyata
   karena tidak ada file sebesar itu di iPhone saat pengujian; batas 261 MB
   terverifikasi SHA-256. Batas atas kode 1 GiB.
-- **Wi-Fi lokal mDNS `_remotepairing._tcp`**: tidak ditemukan di sesi ini;
-  Tailscale (IP langsung) bekerja saat iPhone unlocked dan Tailscale aktif.
+- **Wi-Fi lokal**: mDNS multicast bisa gagal bergantung kondisi jaringan;
+  v1.1.0 menambahkan cached IP, unicast QU ke tiap kandidat, scan `/24`, dan
+  fallback lockdown/CoreDeviceProxy. Live v1.1.0 tersambung lewat multicast
+  IPv6 link-local `Widew-2.local`; `wifi_ip` IPv4 belum tersimpan pada sesi itu.
 - **Audio forwarding**: decode AAC-ELD + WASAPI + RTP audio terverifikasi offline
   lewat unit test/clippy/build; playback nyata di speaker PC dan latency/drift
   vs video belum diuji di perangkat.

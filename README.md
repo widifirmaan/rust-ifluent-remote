@@ -16,7 +16,8 @@ iFluent Remote pairs an iPhone over USB once, then reconnects wirelessly through
 - **Touch, Keyboard, and Hardware Buttons (`src/input.rs`):** Indigo HID pointer input (tap, swipe, drag, long press), keyboard forwarding, and hardware buttons filtered per iPhone model: Home, Side/Lock, Volume +/-, Mute, Brightness +/- (with a temporary HID pulse only during active clipboard sync, never changing Auto-Lock), Siri, Action, and Camera Control.
 - **Auto Unlock (`src/input.rs`):** Wake and unlock from the PC using the stored PIN/password with the Home wake, settle, click, and type sequence from `agent-iphone`.
 - **Seamless Clipboard (`src/clipboard.rs`, `src/pasteboard.rs`):** Two-way text and file sync over the CoreDevice pasteboard service with SHA-256 verification, byte-based progress bars, and cancel. iPhone to PC streams files up to 1 GiB without hardcoded file types; PC to iPhone publishes single files up to 32 MiB inline under their concrete UTI, rejecting larger files, multi-file, empty, or unknown types with a notice.
-- **Connection Handling (`src/device/network.rs`, `src/device/tailscale.rs`):** Local Wi-Fi via mDNS with direct-IP Tailscale fallback, cable-plugged modal offering USB re-pair or continue over cable, and a "Switching Connection" overlay while the tunnel reconnects. Embedded `tailscale.exe` is unpacked under `data/tools/`.
+- **Connection Handling (`src/device/network.rs`, `src/device/tailscale.rs`):** Local Wi-Fi via cached IP, multicast mDNS, unicast QU mDNS, a `/24` lockdown scan, and RPPairing/lockdown tunnel fallbacks, with direct-IP Tailscale fallback, USB Wi-Fi wake, cable-plugged modal offering USB re-pair or continue over cable, and a "Switching Connection" overlay while the tunnel reconnects. Embedded `tailscale.exe` is unpacked under `data/tools/`.
+- **Automatic Dependencies (`src/deps.rs`):** Missing Apple Mobile Device Support and Tailscale are installed through elevated winget; a declined UAC prompt is retried every 2 seconds until approved.
 - **Portable Storage (`src/paths.rs`, `src/vault.rs`):** Single exe, no installer. Pairing records, settings, logs, caches, clipboard files, and XChaCha20-Poly1305 sealed secrets stay under `data/`; `TEMP`/`TMP` are redirected to `data/tmp`.
 
 ## Tech Stack
@@ -34,7 +35,7 @@ iFluent Remote pairs an iPhone over USB once, then reconnects wirelessly through
 
 ## Download
 
-- **Release:** [iFluent Remote v1.0.0](https://github.com/widifirmaan/rust-ifluent-remote/releases/tag/v1.0.0) — portable Windows x64 exe attached to the release.
+- **Release:** [iFluent Remote v1.1.0](https://github.com/widifirmaan/rust-ifluent-remote/releases/tag/v1.1.0) - portable Windows x64 exe attached to the release.
 
 ## Local Setup
 
