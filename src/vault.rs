@@ -1,0 +1,234 @@
+use std::fs;
+
+use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::Rng as _;
+use serde::{Deserialize, Serialize};
+
+use crate::paths::AppPaths;
+
+#[cfg(test)]
+trait VaultTestExt {
+    fn has_secrets_file(&self) -> bool;
+}
+
+#[cfg(test)]
+impl VaultTestExt for Vault {
+    fn has_secrets_file(&self) -> bool {
+        self.paths.secrets_file().is_file()
+    }
+}
+
+const MAGIC: &[u8; 5] = b"IFLT1";
+const NONCE_LEN: usize = 24;
+const KEY_LEN: usize = 32;
+
+/// Secrets sealed on disk. Portability: the key lives beside the sealed file,
+/// so moving the exe + data/ folder keeps every value readable on any PC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Secrets {
+    #[serde(default)]
+    pub pin: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub pair_record_b64: String,
+    #[serde(default)]
+    pub rp_pairing_b64: String,
+}
+
+impl Secrets {
+    pub fn pair_record(&self) -> Option<Vec<u8>> {
+        decode_b64(&self.pair_record_b64)
+    }
+    pub fn rp_pairing(&self) -> Option<Vec<u8>> {
+        decode_b64(&self.rp_pairing_b64)
+    }
+    pub fn unlock_secret(&self) -> Option<&str> {
+        if !self.password.is_empty() {
+            Some(&self.password)
+        } else if !self.pin.is_empty() {
+            Some(&self.pin)
+        } else {
+            None
+        }
+    }
+}
+
+fn decode_b64(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
+}
+
+pub fn encode_b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[derive(Debug)]
+pub enum VaultError {
+    Io(std::io::Error),
+    Corrupt,
+    Crypto,
+}
+
+impl std::fmt::Display for VaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VaultError::Io(e) => write!(f, "vault io error: {e}"),
+            VaultError::Corrupt => write!(f, "secrets file is corrupt"),
+            VaultError::Crypto => write!(f, "secrets file failed authentication"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
+pub struct Vault {
+    paths: AppPaths,
+    key: [u8; KEY_LEN],
+}
+
+impl Vault {
+    pub fn open(paths: AppPaths) -> Result<Self, String> {
+        let key_path = paths.key_file();
+        let key = if key_path.exists() {
+            let bytes = fs::read(&key_path)
+                .map_err(|e| format!("Cannot read {}: {e}", key_path.display()))?;
+            if bytes.len() != KEY_LEN {
+                return Err(format!(
+                    "{} is damaged (expected {KEY_LEN} bytes). Restore it from backup or delete data/ to reset.",
+                    key_path.display()
+                ));
+            }
+            let mut key = [0u8; KEY_LEN];
+            key.copy_from_slice(&bytes);
+            key
+        } else {
+            let mut key = [0u8; KEY_LEN];
+            rand::rng().fill_bytes(&mut key);
+            paths
+                .write_atomic(&key_path, &key)
+                .map_err(|e| format!("Cannot create {}: {e}", key_path.display()))?;
+            key
+        };
+        Ok(Self { paths, key })
+    }
+
+    pub fn load(&self) -> Result<Secrets, VaultError> {
+        let path = self.paths.secrets_file();
+        if !path.exists() {
+            return Ok(Secrets::default());
+        }
+        let raw = fs::read(&path).map_err(VaultError::Io)?;
+        if raw.len() < MAGIC.len() + NONCE_LEN + 16 || &raw[..MAGIC.len()] != MAGIC {
+            return Err(VaultError::Corrupt);
+        }
+        let nonce = XNonce::from_slice(&raw[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
+        let cipher = XChaCha20Poly1305::new((&self.key).into());
+        let plain = cipher
+            .decrypt(nonce, &raw[MAGIC.len() + NONCE_LEN..])
+            .map_err(|_| VaultError::Crypto)?;
+        serde_json::from_slice(&plain).map_err(|_| VaultError::Corrupt)
+    }
+
+    pub fn save(&self, secrets: &Secrets) -> Result<(), VaultError> {
+        let plain = serde_json::to_vec(secrets).map_err(|_| VaultError::Corrupt)?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce = XNonce::from_slice(&nonce_bytes);
+        let cipher = XChaCha20Poly1305::new((&self.key).into());
+        let sealed = cipher.encrypt(nonce, plain.as_ref()).map_err(|_| VaultError::Crypto)?;
+        let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&sealed);
+        self.paths
+            .write_atomic(&self.paths.secrets_file(), &out)
+            .map_err(VaultError::Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-vault-{tag}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample() -> Secrets {
+        Secrets {
+            pin: "123456".into(),
+            password: "hunter2".into(),
+            pair_record_b64: encode_b64(b"pair-record-bytes"),
+            rp_pairing_b64: encode_b64(b"rp-pairing-bytes"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_survives_reopen() {
+        let dir = scratch("roundtrip");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths.clone()).unwrap();
+        assert!(!vault.has_secrets_file());
+        vault.save(&sample()).unwrap();
+        assert!(vault.has_secrets_file());
+        drop(vault);
+        // Simulates moving exe + data/ to another PC: reopen from disk only.
+        let reopened = Vault::open(paths).unwrap();
+        let loaded = reopened.load().unwrap();
+        assert_eq!(loaded.pin, "123456");
+        assert_eq!(loaded.password, "hunter2");
+        assert_eq!(decode_b64(&loaded.pair_record_b64).unwrap(), b"pair-record-bytes");
+        assert_eq!(loaded.rp_pairing().unwrap(), b"rp-pairing-bytes");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wrong_key_fails_authentication() {
+        let dir = scratch("wrongkey");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths.clone()).unwrap();
+        vault.save(&sample()).unwrap();
+        fs::write(paths.key_file(), [7u8; 32]).unwrap();
+        let other = Vault::open(paths).unwrap();
+        assert!(matches!(other.load(), Err(VaultError::Crypto)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tampered_ciphertext_is_rejected() {
+        let dir = scratch("tamper");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths.clone()).unwrap();
+        vault.save(&sample()).unwrap();
+        let mut raw = fs::read(paths.secrets_file()).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x40;
+        fs::write(paths.secrets_file(), &raw).unwrap();
+        assert!(matches!(vault.load(), Err(VaultError::Crypto)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_secrets_file_is_empty_default() {
+        let dir = scratch("missing");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths).unwrap();
+        let loaded = vault.load().unwrap();
+        assert!(loaded.pin.is_empty());
+        assert_eq!(loaded.unlock_secret(), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

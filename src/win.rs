@@ -1,0 +1,277 @@
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+use std::ptr;
+use std::thread;
+use std::time::Duration;
+
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn message_box_error(title: &str, text: &str) {
+    let t = wide(title);
+    let m = wide(text);
+    unsafe {
+        MessageBoxW(ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+const OPEN_RETRIES: u32 = 8;
+const OPEN_RETRY_WAIT: Duration = Duration::from_millis(15);
+
+fn open_clipboard_retry() -> bool {
+    for _ in 0..OPEN_RETRIES {
+        // NULL owner: the clipboard is opened for the current task.
+        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            return true;
+        }
+        thread::sleep(OPEN_RETRY_WAIT);
+    }
+    false
+}
+
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// True when the host clipboard currently holds one or more files.
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) != 0 }
+}
+
+/// True when a CF_UNICODETEXT payload is advertised, even if another process
+/// currently holds the clipboard open.
+pub fn clipboard_has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) != 0 }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+/// Reads CF_UNICODETEXT. Returns None when absent or unreadable.
+pub fn clipboard_read_text() -> Option<String> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 } {
+        return None;
+    }
+    if !open_clipboard_retry() {
+        return None;
+    }
+    let result = (|| {
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
+        if handle.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        if size < 2 {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let units = size / 2;
+        let slice = unsafe { std::slice::from_raw_parts(ptr, units) };
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(units);
+        let text = OsString::from_wide(&slice[..end]).to_string_lossy().into_owned();
+        unsafe {
+            GlobalUnlock(handle);
+        }
+        Some(text)
+    })();
+    unsafe {
+        CloseClipboard();
+    }
+    result
+}
+
+/// Writes CF_UNICODETEXT. The system takes ownership of the allocated handle
+/// only when SetClipboardData succeeds.
+pub fn clipboard_write_text(text: &str) -> bool {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    let bytes = units.len() * std::mem::size_of::<u16>();
+    if !open_clipboard_retry() {
+        return false;
+    }
+    let ok = (|| {
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return false;
+            }
+        }
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+        if handle.is_null() {
+            return false;
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *mut u16;
+        if ptr.is_null() {
+            unsafe { GlobalFree(handle) };
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+            GlobalUnlock(handle);
+            let stored = SetClipboardData(CF_UNICODETEXT as u32, handle);
+            if stored.is_null() {
+                // Ownership stayed with us when SetClipboardData fails.
+                GlobalFree(handle);
+                return false;
+            }
+        }
+        true
+    })();
+    unsafe {
+        CloseClipboard();
+    }
+    ok
+}
+
+const MAX_CLIPBOARD_FILES: u32 = 4096;
+
+/// Reads CF_HDROP as a list of filesystem paths. `None` when the format is not
+/// advertised or the clipboard cannot be opened; `Some(empty)` when the handle
+/// lists nothing usable.
+pub fn clipboard_read_files() -> Option<Vec<PathBuf>> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 {
+            return None;
+        }
+    }
+    if !open_clipboard_retry() {
+        return None;
+    }
+    let result = (|| {
+        let handle = unsafe { GetClipboardData(CF_HDROP as u32) };
+        if handle.is_null() {
+            return None;
+        }
+        let hdrop = handle as HDROP;
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
+        let count = count.min(MAX_CLIPBOARD_FILES);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, i, ptr::null_mut(), 0) };
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let wrote =
+                unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) };
+            if wrote == 0 {
+                continue;
+            }
+            let path = PathBuf::from(OsString::from_wide(&buf[..wrote as usize]));
+            if !path.as_os_str().is_empty() {
+                out.push(path);
+            }
+        }
+        Some(out)
+    })();
+    unsafe {
+        CloseClipboard();
+    }
+    result
+}
+
+/// Writes CF_HDROP from a DROPFILES header plus a double-NUL-terminated UTF-16
+/// path list. The system owns the handle once SetClipboardData succeeds.
+pub fn clipboard_write_files(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&20u32.to_ne_bytes()); // pFiles: sizeof(DROPFILES)
+    bytes.extend_from_slice(&0i32.to_ne_bytes()); // pt.x
+    bytes.extend_from_slice(&0i32.to_ne_bytes()); // pt.y
+    bytes.extend_from_slice(&0i32.to_ne_bytes()); // fNC
+    bytes.extend_from_slice(&1i32.to_ne_bytes()); // fWide
+    for path in paths {
+        for unit in path.as_os_str().encode_wide() {
+            bytes.extend_from_slice(&unit.to_ne_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_ne_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_ne_bytes());
+
+    if !open_clipboard_retry() {
+        return false;
+    }
+    let ok = (|| {
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return false;
+            }
+        }
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if handle.is_null() {
+            return false;
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *mut u8;
+        if ptr.is_null() {
+            unsafe { GlobalFree(handle) };
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(handle);
+            let stored = SetClipboardData(CF_HDROP as u32, handle);
+            if stored.is_null() {
+                GlobalFree(handle);
+                return false;
+            }
+        }
+        true
+    })();
+    unsafe {
+        CloseClipboard();
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The real clipboard is process-global; hold this across tests that touch it.
+    static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn write_then_read_roundtrip() {
+        // Touches the real Windows clipboard for the current test process.
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sample = "ifluent clipboard test - baris dua";
+        if !clipboard_write_text(sample) {
+            // Clipboard can be locked by another process in CI; not a code failure.
+            return;
+        }
+        assert_eq!(clipboard_read_text().as_deref(), Some(sample));
+        assert_eq!(clipboard_read_files(), None);
+    }
+
+    #[test]
+    fn files_roundtrip_keeps_order_and_unicode() {
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let paths = vec![
+            PathBuf::from(r"C:\data\clipboard\satu file.txt"),
+            PathBuf::from(r"C:\data\clipboard\foto ü 写真.jpg"),
+            PathBuf::from(r"C:\data\clipboard\ketiga.bin"),
+        ];
+        if !clipboard_write_files(&paths) {
+            return;
+        }
+        assert_eq!(clipboard_read_files(), Some(paths));
+        assert!(!clipboard_write_files(&[]));
+    }
+}

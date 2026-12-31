@@ -1,0 +1,366 @@
+//! Tailscale device discovery.
+//!
+//! The Windows CLI (`tailscale.exe`) is embedded in the executable and
+//! unpacked under `data/tools/tailscale.exe` so the app does not depend on a
+//! separate CLI install for listing peers. The Tailscale service and TUN
+//! driver are still OS-installed components; the CLI talks to that daemon.
+//! An installed CLI is used as a fallback if the embedded copy cannot be
+//! unpacked (for example on a read-only folder).
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+
+/// Windows `CREATE_NO_WINDOW`: the CLI is a console program and must not flash
+/// a console window behind the frameless UI.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const EMBEDDED_CLI: &[u8] = include_bytes!("../vendor/tailscale.exe");
+const EMBEDDED_CLI_NAME: &str = "tailscale.exe";
+const EMBEDDED_CLI_SHA256: &str =
+    "dae73755bb1344966e5ef299d70955e3e5e35ea2fd8963b9118d7003392850ae";
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TailscaleDevice {
+    pub hostname: String,
+    pub dns_name: String,
+    pub ip: String,
+    pub online: bool,
+    pub last_seen: String,
+    pub os: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusJson {
+    #[serde(rename = "Self")]
+    _self: Option<serde_json::Value>,
+    #[serde(rename = "Peer", default)]
+    peer: HashMap<String, PeerJson>,
+    #[serde(rename = "BackendState", default)]
+    backend_state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerJson {
+    #[serde(rename = "HostName", default)]
+    host_name: String,
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(rename = "OS", default)]
+    os: String,
+    #[serde(rename = "TailscaleIPs", default)]
+    tailscale_ips: Vec<String>,
+    #[serde(rename = "Online", default)]
+    online: bool,
+    #[serde(rename = "LastSeen", default)]
+    last_seen: String,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_lower(&Sha256::digest(bytes))
+}
+
+fn embedded_cli_path(tools_dir: &Path) -> PathBuf {
+    tools_dir.join(EMBEDDED_CLI_NAME)
+}
+
+fn file_matches_embedded(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(existing) => existing.len() == EMBEDDED_CLI.len() && sha256_hex(&existing) == EMBEDDED_CLI_SHA256,
+        Err(_) => false,
+    }
+}
+
+/// Writes the embedded CLI into `data/tools/` when missing or stale.
+/// Only writes inside the provided tools directory.
+pub fn ensure_embedded(tools_dir: &Path) -> Result<PathBuf, String> {
+    let target = embedded_cli_path(tools_dir);
+    if file_matches_embedded(&target) {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(tools_dir).map_err(|e| {
+        format!(
+            "Tidak bisa membuat folder tools di data/tools: {e}\nPastikan folder aplikasi bisa ditulis."
+        )
+    })?;
+    let tmp = tools_dir.join(format!("{EMBEDDED_CLI_NAME}.tmp"));
+    if tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&tmp, EMBEDDED_CLI).map_err(|e| {
+        format!(
+            "Tidak bisa menulis {EMBEDDED_CLI_NAME} ke data/tools: {e}\nPastikan folder aplikasi bisa ditulis."
+        )
+    })?;
+    if !file_matches_embedded(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Salinan tailscale.exe hasil ekstrak tidak cocok dengan hash bawaan.".to_string());
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp, &target) {
+        // A previous copy can be locked by a still-running status probe.
+        if file_matches_embedded(&target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(target);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "Tidak bisa memasang tailscale.exe di data/tools: {rename_err}"
+        ));
+    }
+    Ok(target)
+}
+
+fn installed_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        out.push(PathBuf::from(&pf).join("Tailscale").join("tailscale.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        out.push(PathBuf::from(&pf86).join("Tailscale").join("tailscale.exe"));
+    }
+    out
+}
+
+fn path_candidates() -> [&'static str; 2] {
+    ["tailscale.exe", "tailscale"]
+}
+
+fn cli_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+async fn probe_works(bin: &Path) -> bool {
+    let mut cmd = cli_command(bin);
+    cmd.arg("version");
+    matches!(
+        tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await,
+        Ok(Ok(out)) if out.status.success()
+    )
+}
+
+fn is_usable_absolute(bin: &Path) -> bool {
+    bin.is_file()
+}
+
+/// Prefers the embedded CLI unpacked under `data/tools/`, then an installed
+/// Tailscale CLI. Never probes a binary without a timeout.
+async fn find_binary(tools_dir: &Path) -> Option<PathBuf> {
+    if let Ok(embedded) = ensure_embedded(tools_dir) {
+        if is_usable_absolute(&embedded) {
+            return Some(embedded);
+        }
+    }
+    for cand in installed_candidates() {
+        if is_usable_absolute(&cand) {
+            return Some(cand);
+        }
+    }
+    for name in path_candidates() {
+        let bin = Path::new(name);
+        if probe_works(bin).await {
+            return Some(bin.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Runs `tailscale status --json` and returns every peer sorted with online
+/// devices first. Fails with an actionable message when the CLI is missing or
+/// the backend is not running.
+pub async fn list_devices(tools_dir: &Path) -> Result<Vec<TailscaleDevice>, String> {
+    let bin = find_binary(tools_dir).await.ok_or_else(|| {
+        "Tailscale CLI tidak ditemukan dan tidak bisa diekstrak ke data/tools. Pasang Tailscale untuk Windows, login, lalu muat ulang daftar perangkat."
+            .to_string()
+    })?;
+    let mut cmd = cli_command(&bin);
+    cmd.args(["status", "--json"]);
+    let output = tokio::time::timeout(STATUS_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            "Tailscale tidak menjawab dalam 12 detik. Pastikan layanan Tailscale berjalan lalu coba lagi."
+                .to_string()
+        })?
+        .map_err(|e| format!("Gagal menjalankan tailscale: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "Tailscale tidak berjalan atau belum login{}. Jalankan Tailscale lalu coba lagi.",
+            if err.is_empty() { String::new() } else { format!(": {err}") }
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_status(&raw, &output.status.to_string())
+}
+
+fn parse_status(raw: &str, _status_note: &str) -> Result<Vec<TailscaleDevice>, String> {
+    let parsed: StatusJson =
+        serde_json::from_str(raw).map_err(|e| format!("Output tailscale status tidak bisa dibaca: {e}"))?;
+    if parsed.peer.is_empty()
+        && !parsed.backend_state.is_empty()
+        && parsed.backend_state != "Running"
+    {
+        return Err(format!(
+            "Tailscale backend berstatus {}. Jalankan dan login ke Tailscale terlebih dahulu.",
+            parsed.backend_state
+        ));
+    }
+    let mut devices: Vec<TailscaleDevice> = Vec::new();
+    for peer in parsed.peer.into_values() {
+        let Some(ip) = peer
+            .tailscale_ips
+            .iter()
+            .find(|s| s.parse::<IpAddr>().map(|a| a.is_ipv4()).unwrap_or(false))
+            .or_else(|| {
+                peer.tailscale_ips
+                    .iter()
+                    .find(|s| s.parse::<IpAddr>().is_ok())
+            })
+            .cloned()
+        else {
+            continue;
+        };
+        let hostname = if peer.host_name.is_empty() {
+            peer.dns_name
+                .trim_end_matches('.')
+                .split('.')
+                .next()
+                .unwrap_or("Perangkat")
+                .to_string()
+        } else {
+            peer.host_name
+        };
+        devices.push(TailscaleDevice {
+            hostname,
+            dns_name: peer.dns_name.trim_end_matches('.').to_string(),
+            ip,
+            online: peer.online,
+            last_seen: peer.last_seen,
+            os: peer.os,
+        });
+    }
+    devices.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.hostname.to_lowercase().cmp(&b.hostname.to_lowercase()))
+    });
+    if devices.is_empty() {
+        return Err(
+            "Tidak ada perangkat Tailscale di tailnet ini. Login ke Tailscale dengan akun yang sama, lalu muat ulang."
+                .to_string(),
+        );
+    }
+    Ok(devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SAMPLE: &str = r#"{
+      "BackendState": "Running",
+      "Self": {"HostName": "pc", "OS": "windows"},
+      "Peer": {
+        "key1": {"HostName": "iPhone-13", "DNSName": "iphone-13.tail123.ts.net.", "OS": "iOS",
+                 "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.101.102.103"], "Online": false, "LastSeen": "2026-12-01T00:00:00Z"},
+        "key2": {"HostName": "iPhone-15", "DNSName": "iphone-15.tail123.ts.net.", "OS": "iOS",
+                 "TailscaleIPs": ["100.101.102.104", "fd7a:115c:a1e0::2"], "Online": true, "LastSeen": "2026-12-30T00:00:00Z"},
+        "key3": {"HostName": "Windows-PC", "DNSName": "windows-pc.tail123.ts.net.", "OS": "windows",
+                 "TailscaleIPs": ["100.101.102.105"], "Online": true, "LastSeen": "2026-12-30T00:00:00Z"},
+        "key4": {"HostName": "linux-box", "DNSName": "linux-box.tail123.ts.net.", "OS": "linux",
+                 "TailscaleIPs": ["100.101.102.106"], "Online": true, "LastSeen": "2026-12-30T00:00:00Z"}
+      }
+    }"#;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-tailscale-{tag}-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn embedded_cli_has_expected_hash_and_pe_header() {
+        assert_eq!(EMBEDDED_CLI.len(), 17_864_696);
+        assert_eq!(sha256_hex(EMBEDDED_CLI), EMBEDDED_CLI_SHA256);
+        assert_eq!(&EMBEDDED_CLI[..2], b"MZ");
+    }
+
+    #[test]
+    fn extract_refreshes_missing_or_stale_copy() {
+        let dir = scratch("extract");
+        let target = ensure_embedded(&dir).unwrap();
+        assert_eq!(target, dir.join("tailscale.exe"));
+        assert!(file_matches_embedded(&target));
+        std::fs::write(&target, b"stale").unwrap();
+        let again = ensure_embedded(&dir).unwrap();
+        assert!(file_matches_embedded(&again));
+        assert!(!dir.join("tailscale.exe.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lists_every_peer_and_prefers_ipv4_online_first() {
+        let devices = parse_status(SAMPLE, "").unwrap();
+        assert_eq!(devices.len(), 4);
+        assert_eq!(devices[0].hostname, "iPhone-15");
+        assert!(devices[0].online);
+        assert_eq!(devices[0].ip, "100.101.102.104");
+        assert_eq!(devices[1].hostname, "linux-box");
+        assert_eq!(devices[2].hostname, "Windows-PC");
+        assert_eq!(devices[3].hostname, "iPhone-13");
+        assert_eq!(devices[3].dns_name, "iphone-13.tail123.ts.net");
+        assert_eq!(devices[3].ip, "100.101.102.103");
+        assert!(!devices[3].online);
+    }
+
+    #[test]
+    fn reports_when_tailnet_has_no_peers() {
+        let raw = r#"{"BackendState":"Running","Peer":{}}"#;
+        let err = parse_status(raw, "").unwrap_err();
+        assert!(err.contains("Tailscale"));
+    }
+
+    #[test]
+    fn reports_non_running_backend() {
+        let raw = r#"{"BackendState":"Stopped","Peer":{}}"#;
+        let err = parse_status(raw, "").unwrap_err();
+        assert!(err.contains("Stopped"));
+    }
+
+    #[test]
+    fn tolerates_missing_ipv4_peer() {
+        let raw = r#"{"BackendState":"Running","Peer":{"k":{"HostName":"iPhone","OS":"iOS","TailscaleIPs":["fd7a::1"],"Online":true}}}"#;
+        let devices = parse_status(raw, "").unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].ip, "fd7a::1");
+    }
+}

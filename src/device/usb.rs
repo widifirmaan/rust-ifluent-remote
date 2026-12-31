@@ -1,0 +1,614 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use idevice::lockdown::LockdownClient;
+use idevice::pairing_file::PairingFile;
+use idevice::remote_pairing::{RemotePairingLockdownService, RpPairingFile};
+use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
+use idevice::{IdeviceError, IdeviceService};
+use serde::Serialize;
+
+use super::Session;
+
+pub const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
+const PENDING_POLL: Duration = Duration::from_millis(450);
+const DEVICE_POLL: Duration = Duration::from_millis(700);
+const LOCKDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+const PAIR_ONCE_TIMEOUT: Duration = Duration::from_secs(12);
+const SAVE_RECORD_TIMEOUT: Duration = Duration::from_secs(6);
+const RP_SERVICE_TIMEOUT: Duration = Duration::from_secs(12);
+const RP_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const USB_CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsbDevice {
+    pub udid: String,
+    pub name: String,
+}
+
+/// Device facts read over USB lockdown before the wizard verifies readiness.
+#[derive(Debug, Clone)]
+pub struct DeviceState {
+    pub product_version: Option<String>,
+    pub developer_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairedInfo {
+    pub udid: String,
+    pub device_name: String,
+    pub product_type: String,
+    pub product_version: Option<String>,
+    pub developer_mode: Option<bool>,
+    pub pair_record: Vec<u8>,
+    pub rp_pairing: Vec<u8>,
+}
+
+/// Guidance derived from the values read off the device before media work.
+/// Stream and Indigo HID need iOS 27+ with Developer Mode on (LOOP.md).
+pub fn pairing_warnings(developer_mode: Option<bool>, product_version: Option<&str>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match developer_mode {
+        Some(false) => warnings.push(
+            "Developer Mode belum aktif. Di iPhone: Settings > Privacy & Security > Developer Mode, nyalakan lalu restart iPhone, dan periksa toggle UI Automation / remote control di Settings > Developer.".to_string(),
+        ),
+        None => warnings.push(
+            "Status Developer Mode tidak terbaca. Pastikan Developer Mode aktif dan toggle UI Automation / remote control di Settings > Developer sudah menyala.".to_string(),
+        ),
+        Some(true) => {}
+    }
+    let major = product_version
+        .and_then(|v| v.split('.').next())
+        .and_then(|m| m.parse::<u32>().ok());
+    match major {
+        Some(m) if m < 27 => warnings.push(format!(
+            "iOS {} terdeteksi. Stream layar dan input CoreDevice membutuhkan iOS 27 atau lebih baru.",
+            product_version.unwrap_or("?")
+        )),
+        None => warnings.push(
+            "Versi iOS tidak terbaca. Stream layar dan input CoreDevice membutuhkan iOS 27 atau lebih baru.".to_string(),
+        ),
+        Some(_) => {}
+    }
+    warnings
+}
+
+fn usbmux_error(e: IdeviceError) -> String {
+    format!(
+        "Layanan Apple Mobile Device (usbmuxd) tidak bisa dihubungi: {e}. Pasang \"Apple Devices\" dari Microsoft Store, lalu sambungkan iPhone dengan kabel USB."
+    )
+}
+
+struct LockdownInfo {
+    name: String,
+    product_type: String,
+    product_version: Option<String>,
+    developer_mode: Option<bool>,
+}
+
+fn value_string(v: Option<plist::Value>) -> Option<String> {
+    v.and_then(|v| v.as_string().map(str::to_string))
+}
+
+async fn lockdown_info(
+    provider: &idevice::provider::UsbmuxdProvider,
+    pair_record: Option<&[u8]>,
+) -> Option<LockdownInfo> {
+    let mut lockdown = LockdownClient::connect(provider).await.ok()?;
+    // DeviceName is readable before pairing, but DeveloperModeStatus in the
+    // com.apple.security.mac.amfi domain only answers inside a trusted
+    // lockdown session. pymobiledevice3 always runs StartSession first
+    // (lockdown.py::validate_pairing -> _handle_autopair).
+    if let Some(bytes) = pair_record {
+        match PairingFile::from_bytes(bytes) {
+            Ok(pairing) => {
+                if let Err(e) = lockdown.start_session(&pairing).await {
+                    tracing::warn!("lockdown StartSession gagal: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("pair record tidak bisa diparse: {e}"),
+        }
+    }
+    let name = value_string(lockdown.get_value(Some("DeviceName"), None).await.ok())
+        .unwrap_or_else(|| "iPhone".to_string());
+    let product_type =
+        value_string(lockdown.get_value(Some("ProductType"), None).await.ok()).unwrap_or_default();
+    let product_version = value_string(lockdown.get_value(Some("ProductVersion"), None).await.ok());
+    let developer_mode = match lockdown
+        .get_value(
+            Some("DeveloperModeStatus"),
+            Some("com.apple.security.mac.amfi"),
+        )
+        .await
+    {
+        Ok(v) => v.as_boolean(),
+        Err(e) => {
+            tracing::warn!("DeveloperModeStatus tidak terbaca: {e}");
+            None
+        }
+    };
+    Some(LockdownInfo {
+        name,
+        product_type,
+        product_version,
+        developer_mode,
+    })
+}
+
+fn pick_device(devices: Vec<UsbmuxdDevice>, udid: Option<&str>) -> Option<UsbmuxdDevice> {
+    let mut usb: Vec<UsbmuxdDevice> = devices
+        .into_iter()
+        .filter(|d| matches!(d.connection_type, Connection::Usb))
+        .collect();
+    match udid {
+        Some(u) => usb.iter().position(|d| d.udid == u).map(|i| usb.swap_remove(i)),
+        None => usb.into_iter().next(),
+    }
+}
+
+/// One usbmuxd query for the wanted USB device. `Err` only for a usbmuxd
+/// failure; an absent/other device is `Ok(None)`.
+async fn find_usb_device(udid: Option<&str>) -> Result<Option<UsbmuxdDevice>, String> {
+    let mut mux = tokio::time::timeout(LOCKDOWN_TIMEOUT, UsbmuxdConnection::default())
+        .await
+        .map_err(|_| "usbmuxd tidak menjawab. Pastikan layanan Apple Mobile Device berjalan.".to_string())?
+        .map_err(usbmux_error)?;
+    let devices = tokio::time::timeout(LOCKDOWN_TIMEOUT, mux.get_devices())
+        .await
+        .map_err(|_| "Daftar perangkat USB timeout.".to_string())?
+        .map_err(|e| format!("Gagal membaca daftar perangkat USB: {e}"))?;
+    Ok(pick_device(devices, udid))
+}
+
+async fn read_buid() -> String {
+    let Ok(Ok(mut mux)) = tokio::time::timeout(LOCKDOWN_TIMEOUT, UsbmuxdConnection::default()).await
+    else {
+        return String::new();
+    };
+    match tokio::time::timeout(LOCKDOWN_TIMEOUT, mux.get_buid()).await {
+        Ok(Ok(buid)) => buid,
+        _ => String::new(),
+    }
+}
+
+/// True when the paired iPhone is attached over USB right now. Any usbmuxd
+/// failure (service absent, device unplugged) reads as "not attached".
+pub async fn usb_present(udid: &str) -> bool {
+    matches!(find_usb_device(Some(udid)).await, Ok(Some(_)))
+}
+
+/// Reads the Developer Mode toggle and iOS version from the paired iPhone over
+/// USB lockdown. The device must be unlocked; `developer_mode == None` when
+/// iOS did not expose the toggle.
+pub async fn device_state(udid: &str, pair_record: &[u8]) -> Result<DeviceState, String> {
+    let device = find_usb_device(Some(udid)).await?.ok_or_else(|| {
+        "iPhone tidak terdeteksi lewat kabel USB. Sambungkan kabel, buka kunci layar iPhone, lalu periksa lagi."
+            .to_string()
+    })?;
+    let provider = device.to_provider(UsbmuxdAddr::default(), "ifluent-remote");
+    let info = tokio::time::timeout(
+        LOCKDOWN_TIMEOUT,
+        lockdown_info(&provider, Some(pair_record)),
+    )
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        "Status iPhone tidak bisa dibaca. Buka kunci layar iPhone lalu periksa lagi.".to_string()
+    })?;
+    Ok(DeviceState {
+        product_version: info.product_version,
+        developer_mode: info.developer_mode,
+    })
+}
+
+/// Lists iPhones currently attached over USB. Requires usbmuxd.
+pub async fn list_usb_devices() -> Result<Vec<UsbDevice>, String> {
+    let mut mux = tokio::time::timeout(LOCKDOWN_TIMEOUT, UsbmuxdConnection::default())
+        .await
+        .map_err(|_| "usbmuxd tidak menjawab. Pastikan layanan Apple Mobile Device berjalan.".to_string())?
+        .map_err(usbmux_error)?;
+    let devices = mux
+        .get_devices()
+        .await
+        .map_err(|e| format!("Gagal membaca daftar perangkat USB: {e}"))?;
+    let mut out = Vec::new();
+    for dev in devices {
+        if !matches!(dev.connection_type, Connection::Usb) {
+            continue;
+        }
+        let provider = dev.to_provider(UsbmuxdAddr::default(), "ifluent-remote");
+        let name = match tokio::time::timeout(
+            Duration::from_millis(1200),
+            lockdown_info(&provider, None),
+        )
+        .await
+        {
+            Ok(Some(info)) => info.name,
+            _ => "iPhone".to_string(),
+        };
+        out.push(UsbDevice {
+            udid: dev.udid.clone(),
+            name,
+        });
+    }
+    Ok(out)
+}
+
+fn sleep_or_cancel(cancel: &AtomicBool, total: Duration) -> Result<(), String> {
+    let mut waited = Duration::ZERO;
+    while waited < total {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Pemasangan dibatalkan.".to_string());
+        }
+        let step = Duration::from_millis(90).min(total - waited);
+        std::thread::sleep(step);
+        waited += step;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Pemasangan dibatalkan.".to_string());
+    }
+    Ok(())
+}
+
+async fn pause(cancel: &Arc<AtomicBool>, total: Duration) -> Result<(), String> {
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || sleep_or_cancel(&cancel, total))
+        .await
+        .map_err(|e| format!("Tugas jeda pairing gagal: {e}"))?
+}
+
+fn pair_timeout_message(saw_device: bool) -> String {
+    if saw_device {
+        "Waktu pemasangan habis (3 menit). Pastikan layar iPhone terbuka, terkunci sudah dibuka, dan dialog Trust ditekan.".to_string()
+    } else {
+        "Waktu pemasangan habis (3 menit) dan iPhone tidak terdeteksi lewat USB. Sambungkan kabel, buka kunci iPhone, lalu coba lagi.".to_string()
+    }
+}
+
+fn remote_pairing_service_error(e: &IdeviceError) -> String {
+    match e {
+        IdeviceError::ServiceNotFound
+        | IdeviceError::DeveloperModeNotEnabled
+        | IdeviceError::ImageNotMounted => {
+            "Layanan Remote Pairing belum aktif. Di iPhone: Settings > Privacy & Security > Developer Mode, nyalakan lalu restart iPhone, buka kunci layar, dan sambungkan ulang kabel USB.".to_string()
+        }
+        other => format!("Layanan remotepairingdeviced tidak tersedia: {other}"),
+    }
+}
+
+/// Full USB pairing: lockdown pair (with Trust prompt), usbmuxd record save,
+/// device info read, then RPPairing over the `remotepairingdeviced` lockdown
+/// service. Returns the records the vault stores.
+///
+/// The whole flow tolerates real-world interruptions until `PAIR_TIMEOUT` or
+/// cancellation: cable unplug/replug, device locked, Trust accepted later or
+/// denied once, and transient lockdown drops. Every blocking step is bounded.
+pub async fn pair<F>(
+    host_id: &str,
+    sending_host: &str,
+    udid: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    progress: F,
+) -> Result<PairedInfo, String>
+where
+    F: Fn(&str, &str) + Send + Sync,
+{
+    progress("connecting", "Mencari iPhone lewat kabel USB...");
+    let deadline = Instant::now() + PAIR_TIMEOUT;
+    let mut saw_device = false;
+    let mut announced_waiting = false;
+    let mut announced_unlock = false;
+
+    let (device, pair_file) = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Pemasangan dibatalkan.".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(pair_timeout_message(saw_device));
+        }
+        let device = match find_usb_device(udid).await? {
+            Some(d) => d,
+            None => {
+                if saw_device || !announced_waiting {
+                    announced_waiting = true;
+                    progress(
+                        "connecting",
+                        if udid.is_some() {
+                            "Menunggu iPhone yang dipilih tersambung lewat USB..."
+                        } else {
+                            "Tidak ada iPhone terdeteksi lewat USB. Sambungkan kabel dan buka kunci iPhone..."
+                        },
+                    );
+                }
+                pause(&cancel, DEVICE_POLL).await?;
+                continue;
+            }
+        };
+        saw_device = true;
+        let provider = device.to_provider(UsbmuxdAddr::default(), "ifluent-remote");
+        let buid = read_buid().await;
+
+        let mut lockdown = match tokio::time::timeout(LOCKDOWN_TIMEOUT, LockdownClient::connect(&provider)).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                // Cable pulled, device rebooted or lockdown dropped: re-discover and retry.
+                tracing::debug!("lockdown connect gagal saat pairing: {e}");
+                paused_after_drop(&cancel, &progress, &mut announced_waiting).await?;
+                continue;
+            }
+            Err(_) => {
+                tracing::debug!("lockdown connect timeout saat pairing");
+                paused_after_drop(&cancel, &progress, &mut announced_waiting).await?;
+                continue;
+            }
+        };
+
+        if !announced_waiting {
+            announced_waiting = true;
+        }
+        progress(
+            "waiting_trust",
+            "Di iPhone: tekan \"Trust\" / \"Percayai\" pada dialog yang muncul, lalu masukkan kode sandi bila diminta.",
+        );
+        let outcome = tokio::time::timeout(
+            PAIR_ONCE_TIMEOUT,
+            lockdown.pair_once(host_id, buid, Some(sending_host)),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(pf)) => break (device, pf),
+            Ok(Err(IdeviceError::PairingDialogResponsePending)) => {
+                announced_unlock = false;
+                pause(&cancel, PENDING_POLL).await?;
+            }
+            Ok(Err(IdeviceError::UserDeniedPairing)) => {
+                announced_unlock = false;
+                progress(
+                    "waiting_trust",
+                    "Trust ditolak atau dialog tertutup. Di iPhone: buka kunci layar, lalu tekan \"Trust\".",
+                );
+                pause(&cancel, Duration::from_millis(900)).await?;
+            }
+            Ok(Err(IdeviceError::PasswordProtected)) | Ok(Err(IdeviceError::DeviceLocked)) => {
+                if !announced_unlock {
+                    announced_unlock = true;
+                    progress(
+                        "waiting_unlock",
+                        "iPhone terkunci. Buka kunci layar iPhone, lalu tekan \"Trust\" dan masukkan kode sandi.",
+                    );
+                }
+                pause(&cancel, Duration::from_millis(900)).await?;
+            }
+            Ok(Err(e)) => {
+                // USB reset mid-pair: start over from device discovery.
+                tracing::debug!("pair_once gagal: {e}");
+                paused_after_drop(&cancel, &progress, &mut announced_waiting).await?;
+            }
+            Err(_) => {
+                // pair_once hung (device UI away); bounded retry.
+                tracing::debug!("pair_once timeout");
+                pause(&cancel, PENDING_POLL).await?;
+            }
+        }
+    };
+
+    let record = pair_file
+        .serialize()
+        .map_err(|e| format!("Gagal menyimpan pair record: {e}"))?;
+    progress("saving", "Menyimpan pair record di usbmuxd dan data/ ...");
+    let saved = save_record_until(&device.udid, record.clone(), &cancel, deadline).await?;
+    if !saved {
+        tracing::warn!("pair record tidak tersimpan di usbmuxd; record di data/ tetap dipakai untuk koneksi jaringan");
+    }
+
+    let info = tokio::time::timeout(
+        LOCKDOWN_TIMEOUT,
+        lockdown_info(&provider_of(&device), Some(&record)),
+    )
+    .await
+    .unwrap_or_default();
+    let (device_name, product_type, product_version, developer_mode) = match info {
+        Some(i) => (i.name, i.product_type, i.product_version, i.developer_mode),
+        None => ("iPhone".to_string(), String::new(), None, None),
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Pemasangan dibatalkan.".to_string());
+    }
+    progress("remote_pairing", "Menyiapkan Remote Pairing (RPPairing) lewat USB...");
+    let service = match tokio::time::timeout(
+        RP_SERVICE_TIMEOUT,
+        RemotePairingLockdownService::connect(&provider_of(&device)),
+    )
+    .await
+    {
+        Ok(Ok(service)) => service,
+        Ok(Err(e)) => return Err(remote_pairing_service_error(&e)),
+        Err(_) => {
+            return Err(
+                "Layanan Remote Pairing tidak menjawab. Buka kunci iPhone, cabut dan sambungkan ulang kabel, lalu coba lagi."
+                    .to_string(),
+            )
+        }
+    };
+    let mut rpc = service
+        .into_client(sending_host)
+        .map_err(|e| format!("Gagal membuka kanal RPPairing: {e}"))?;
+    let mut rpf = RpPairingFile::generate(sending_host);
+    match tokio::time::timeout(
+        RP_CONNECT_TIMEOUT,
+        rpc.connect(&mut rpf, async || "000000".to_string()),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("RPPairing lewat USB gagal: {e}")),
+        Err(_) => {
+            return Err(
+                "RPPairing tidak menjawab dalam 25 detik. Buka kunci iPhone, pastikan Developer Mode aktif, lalu pasangkan ulang."
+                    .to_string(),
+            )
+        }
+    }
+
+    Ok(PairedInfo {
+        udid: device.udid,
+        device_name,
+        product_type,
+        product_version,
+        developer_mode,
+        pair_record: record,
+        rp_pairing: rpf.to_bytes(),
+    })
+}
+
+fn provider_of(device: &UsbmuxdDevice) -> idevice::provider::UsbmuxdProvider {
+    device.to_provider(UsbmuxdAddr::default(), "ifluent-remote")
+}
+
+async fn paused_after_drop<F>(
+    cancel: &Arc<AtomicBool>,
+    progress: &F,
+    announced_waiting: &mut bool,
+) -> Result<(), String>
+where
+    F: Fn(&str, &str) + Send + Sync,
+{
+    *announced_waiting = true;
+    progress(
+        "connecting",
+        "Koneksi USB terputus. Sambungkan kembali kabel iPhone dan jangan cabut sampai selesai...",
+    );
+    pause(cancel, Duration::from_millis(800)).await
+}
+
+/// Saves the pair record to usbmuxd, retrying through a cable blip or a
+/// briefly busy daemon until the deadline. Returns whether it was saved.
+async fn save_record_until(
+    udid: &str,
+    record: Vec<u8>,
+    cancel: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let mut last_err = String::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Pemasangan dibatalkan.".to_string());
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("save_pair_record menyerah: {last_err}");
+            return Ok(false);
+        }
+        let attempt = async {
+            let mut mux = UsbmuxdConnection::default().await.map_err(|e| e.to_string())?;
+            mux.save_pair_record(udid, record.clone())
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match tokio::time::timeout(SAVE_RECORD_TIMEOUT, attempt).await {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = "timeout".to_string(),
+        }
+        pause(cancel, Duration::from_millis(600)).await?;
+    }
+}
+
+/// Opens a CoreDevice tunnel over the USB usbmuxd transport and performs the
+/// RSD handshake through it.
+pub async fn connect(udid: &str) -> Result<Session, String> {
+    use idevice::core_device_proxy::CoreDeviceProxy;
+    use idevice::rsd::RsdHandshake;
+
+    let device = find_usb_device(Some(udid))
+        .await?
+        .ok_or_else(|| "iPhone tidak terhubung lewat kabel USB.".to_string())?;
+    let provider = device.to_provider(UsbmuxdAddr::default(), "ifluent-remote");
+    let proxy = tokio::time::timeout(USB_CONNECT_TIMEOUT, CoreDeviceProxy::connect(&provider))
+        .await
+        .map_err(|_| "CoreDeviceProxy lewat USB timeout.".to_string())?
+        .map_err(|e| format!("CoreDeviceProxy gagal: {e}"))?;
+    let rsd_port = proxy.tunnel_info().server_rsd_port;
+    let adapter = proxy
+        .create_software_tunnel()
+        .map_err(|e| format!("Tunnel USB gagal dibuat: {e}"))?;
+    let mut handle: idevice::tcp::handle::AdapterHandle = adapter.to_async_handle();
+    let rsd_stream = tokio::time::timeout(USB_CONNECT_TIMEOUT, handle.connect(rsd_port))
+        .await
+        .map_err(|_| "Koneksi RSD lewat USB timeout.".to_string())?
+        .map_err(|e| format!("RSD connect (USB) gagal: {e}"))?;
+    let handshake = tokio::time::timeout(USB_CONNECT_TIMEOUT, RsdHandshake::new(rsd_stream))
+        .await
+        .map_err(|_| "RSD handshake lewat USB timeout.".to_string())?
+        .map_err(|e| format!("RSD handshake (USB) gagal: {e}"))?;
+    Ok(Session {
+        adapter: handle,
+        handshake,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(udid: &str, connection_type: Connection) -> UsbmuxdDevice {
+        UsbmuxdDevice {
+            connection_type,
+            udid: udid.to_string(),
+            device_id: 1,
+        }
+    }
+
+    #[test]
+    fn pick_device_filters_usb_and_matches_udid() {
+        let devices = vec![
+            dev("net-only", Connection::Network("127.0.0.1".parse().unwrap())),
+            dev("wanted", Connection::Usb),
+            dev("other", Connection::Usb),
+        ];
+        assert_eq!(pick_device(devices.clone(), Some("wanted")).unwrap().udid, "wanted");
+        assert!(pick_device(devices.clone(), Some("net-only")).is_none());
+        assert!(pick_device(devices, None).is_some());
+    }
+
+    #[test]
+    fn warns_for_disabled_developer_mode_and_old_ios() {
+        let w = pairing_warnings(Some(false), Some("26.4.1"));
+        assert_eq!(w.len(), 2);
+        assert!(w[0].contains("Developer Mode"));
+        assert!(w[1].contains("iOS 26.4.1"));
+    }
+
+    #[test]
+    fn silent_for_ios_27_with_developer_mode() {
+        assert!(pairing_warnings(Some(true), Some("27.0")).is_empty());
+        assert!(pairing_warnings(Some(true), Some("27.2.1")).is_empty());
+    }
+
+    #[test]
+    fn warns_when_values_unreadable() {
+        let w = pairing_warnings(None, None);
+        assert_eq!(w.len(), 2);
+        assert!(w[0].contains("tidak terbaca"));
+        assert!(w[1].contains("27"));
+    }
+
+    #[test]
+    fn missing_rp_service_maps_to_guidance() {
+        assert!(remote_pairing_service_error(&IdeviceError::ServiceNotFound).contains("Developer Mode"));
+        assert!(remote_pairing_service_error(&IdeviceError::DeveloperModeNotEnabled).contains("Developer Mode"));
+        assert!(remote_pairing_service_error(&IdeviceError::ImageNotMounted).contains("Developer Mode"));
+        assert!(remote_pairing_service_error(&IdeviceError::Timeout).contains("remotepairingdeviced"));
+    }
+
+    #[test]
+    fn cancel_interrupts_sleep() {
+        let cancel = AtomicBool::new(true);
+        let err = sleep_or_cancel(&cancel, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("dibatalkan"));
+        let cancel = AtomicBool::new(false);
+        sleep_or_cancel(&cancel, Duration::from_millis(10)).unwrap();
+    }
+}

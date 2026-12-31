@@ -1,0 +1,1744 @@
+//! Application engine: wizard flow, connection supervisor, media lifecycle,
+//! HID input queue, unlock, clipboard toggle and cable detection.
+//!
+//! Everything here is driven by `Command` values from the UI and reports back
+//! through the `Emit` callback. The engine never touches windowing APIs.
+
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rand::RngExt as _;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
+
+use crate::clipboard::{self, ClipboardEvent, ClipboardHandle, ClipboardSignal};
+use crate::config::{valid_idle_seconds, ConfigStore};
+use crate::device::{
+    ddi, network, tailscale, usb, ConnectError, ConnectFailure, Session, Transport,
+};
+use crate::display::{self, MediaEvent, MediaHandle};
+use crate::input::{self, Hid};
+use crate::vault::{encode_b64, Vault};
+use crate::video::VideoBus;
+
+pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+
+const CABLE_POLL_EVERY_TICKS: u32 = 2;
+const HID_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+const HID_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+const KEEP_AWAKE_PULSE: Duration = Duration::from_secs(12);
+const KEEP_AWAKE_HOLD: Duration = Duration::from_secs(30);
+const HID_KEEP_AWAKE_RETRY: Duration = Duration::from_secs(5);
+
+/// Deadline of the temporary screen keep-awake window. Only an in-flight
+/// clipboard transfer extends it; it expires on its own if the transfer task
+/// disappears, so the iPhone's Auto-Lock is never disabled permanently.
+#[derive(Default)]
+struct SyncAwake {
+    until: Option<Instant>,
+}
+
+impl SyncAwake {
+    fn extend(&mut self, now: Instant) {
+        self.until = Some(now + KEEP_AWAKE_HOLD);
+    }
+
+    fn clear(&mut self) {
+        self.until = None;
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+}
+
+fn awake_active(awake: &Arc<Mutex<SyncAwake>>, now: Instant) -> bool {
+    awake.lock().map(|guard| guard.active(now)).unwrap_or(false)
+}
+
+/// UI → engine commands. The renderer sends one `Command` per user action.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum Command {
+    Ready,
+    ListUsb,
+    PairUsb {
+        #[serde(default)]
+        udid: Option<String>,
+    },
+    CancelPair,
+    PrepareDevice,
+    ListTailscale,
+    FinishWizard {
+        #[serde(default)]
+        tailscale_host: String,
+        #[serde(default)]
+        tailscale_name: String,
+        #[serde(default)]
+        tailscale_ip: String,
+        #[serde(default)]
+        pin: String,
+        #[serde(default)]
+        password: String,
+    },
+    Connect,
+    Disconnect,
+    Pause,
+    Resume,
+    RemotePointer {
+        action: String,
+        x: f64,
+        y: f64,
+    },
+    RemoteKey {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RemoteButton {
+        name: String,
+    },
+    RemoteUnlock,
+    ClipboardToggle {
+        enabled: bool,
+    },
+    ClipboardCancel,
+    SetIdleSeconds {
+        seconds: u64,
+    },
+    CableChoice {
+        action: String,
+    },
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairPurpose {
+    Wizard,
+    Repair,
+}
+
+enum Internal {
+    ConnectDone {
+        transport: Transport,
+        result: Result<Session, ConnectError>,
+    },
+    PairDone {
+        purpose: PairPurpose,
+        result: Result<usb::PairedInfo, String>,
+    },
+    WizardPrepareDone {
+        epoch: u64,
+        result: Result<(), ConnectError>,
+    },
+    UsbList(Result<Vec<usb::UsbDevice>, String>),
+    TailscaleList(Result<Vec<tailscale::TailscaleDevice>, String>),
+    Notice {
+        kind: &'static str,
+        message: String,
+    },
+}
+
+enum HidJob {
+    Pointer { action: String, x: f64, y: f64 },
+    Text(String),
+    KeyName(String),
+    Button(String),
+    Unlock { secret: String },
+}
+
+struct HidHandle {
+    tx: UnboundedSender<HidJob>,
+    task: JoinHandle<()>,
+}
+
+/// Pairing material needed to open a fresh tunnel on the same transport after
+/// installing the Developer Disk Image.
+#[derive(Clone)]
+struct ReconnectCtx {
+    udid: String,
+    host_id: String,
+    rp: Vec<u8>,
+    tailscale_ip: Option<IpAddr>,
+}
+
+impl ReconnectCtx {
+    async fn reconnect(&self, transport: Transport) -> Result<Session, ConnectError> {
+        match transport {
+            Transport::Usb => usb::connect(&self.udid)
+                .await
+                .map_err(ConnectError::transient),
+            Transport::Wifi => network::connect_wifi(&self.host_id, &self.rp).await,
+            Transport::Tailscale => {
+                let ip = self.tailscale_ip.ok_or_else(|| {
+                    ConnectError::transient("Tailscale belum dipilih di wizard.")
+                })?;
+                network::connect_tailscale(ip, 0, &self.host_id, &self.rp).await
+            }
+        }
+    }
+}
+
+struct Active {
+    session: Session,
+    hid: Option<HidHandle>,
+    media: Option<MediaHandle>,
+    clipboard: Option<ClipboardHandle>,
+    awake: Arc<Mutex<SyncAwake>>,
+    last_activity: Instant,
+    idle_seconds: u64,
+    transport: Transport,
+}
+
+enum State {
+    Idle,
+    Connecting { task: JoinHandle<()> },
+    Active(Box<Active>),
+}
+
+pub struct Engine {
+    config: Arc<ConfigStore>,
+    vault: Arc<Vault>,
+    video: VideoBus,
+    emit: Emit,
+    sending_host: String,
+    state: State,
+    rotation: Arc<AtomicI32>,
+    media_tx: UnboundedSender<MediaEvent>,
+    media_rx: Option<UnboundedReceiver<MediaEvent>>,
+    clip_evt_tx: UnboundedSender<ClipboardEvent>,
+    clip_evt_rx: Option<UnboundedReceiver<ClipboardEvent>>,
+    clip_sig_tx: UnboundedSender<ClipboardSignal>,
+    clip_sig_rx: Option<UnboundedReceiver<ClipboardSignal>>,
+    /// Incremented for every live session; clipboard signals from an older
+    /// session are ignored.
+    session_generation: u64,
+    internal_tx: UnboundedSender<Internal>,
+    internal_rx: Option<UnboundedReceiver<Internal>>,
+    reconnect_at: Option<Instant>,
+    backoff_attempt: u32,
+    pair_running: bool,
+    pair_cancel: Arc<AtomicBool>,
+    prepare_running: bool,
+    prepare_epoch: u64,
+    wizard_ready: bool,
+    wizard_paired: bool,
+    cable_present: bool,
+    cable_modal_open: bool,
+    ready: bool,
+}
+
+impl Engine {
+    /// Builds the engine, the command sender the UI keeps, and the command
+    /// receiver to hand to [`Engine::run`] on the tokio runtime.
+    pub fn new(
+        config: Arc<ConfigStore>,
+        vault: Arc<Vault>,
+        video: VideoBus,
+        emit: Emit,
+        sending_host: String,
+    ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        let (media_tx, media_rx) = mpsc::unbounded_channel();
+        let (clip_evt_tx, clip_evt_rx) = mpsc::unbounded_channel();
+        let (clip_sig_tx, clip_sig_rx) = mpsc::unbounded_channel();
+        let engine = Self {
+            config,
+            vault,
+            video,
+            emit,
+            sending_host,
+            state: State::Idle,
+            rotation: Arc::new(AtomicI32::new(0)),
+            media_tx,
+            media_rx: Some(media_rx),
+            clip_evt_tx,
+            clip_evt_rx: Some(clip_evt_rx),
+            clip_sig_tx,
+            clip_sig_rx: Some(clip_sig_rx),
+            session_generation: 0,
+            internal_tx,
+            internal_rx: Some(internal_rx),
+            reconnect_at: None,
+            backoff_attempt: 0,
+            pair_running: false,
+            pair_cancel: Arc::new(AtomicBool::new(false)),
+            prepare_running: false,
+            prepare_epoch: 0,
+            wizard_ready: false,
+            wizard_paired: false,
+            cable_present: false,
+            cable_modal_open: false,
+            ready: false,
+        };
+        (engine, cmd_tx, cmd_rx)
+    }
+
+    fn emit(&self, name: &str, payload: Value) {
+        (self.emit)(name, payload);
+    }
+
+    fn notice(&self, kind: &'static str, message: impl Into<String>) {
+        self.emit("notice", json!({ "kind": kind, "message": message.into() }));
+    }
+
+    pub async fn run(mut self, mut cmd_rx: UnboundedReceiver<Command>) {
+        let mut internal_rx = self.internal_rx.take().expect("internal receiver");
+        let mut media_rx = self.media_rx.take().expect("media receiver");
+        let mut clip_rx = self.clip_evt_rx.take().expect("clipboard receiver");
+        let mut clip_sig_rx = self.clip_sig_rx.take().expect("clipboard signal receiver");
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        let mut cable_counter: u32 = 0;
+
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(c) => {
+                            if self.handle_command(c).await {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                internal = internal_rx.recv() => {
+                    if let Some(ev) = internal {
+                        self.handle_internal(ev).await;
+                    }
+                }
+                media = media_rx.recv() => {
+                    if let Some(ev) = media {
+                        self.handle_media(ev).await;
+                    }
+                }
+                clip = clip_rx.recv() => {
+                    if let Some(ev) = clip {
+                        self.forward_clipboard_event(ev);
+                    }
+                }
+                signal = clip_sig_rx.recv() => {
+                    if let Some(signal) = signal {
+                        self.handle_clipboard_signal(signal).await;
+                    }
+                }
+                _ = ticker.tick() => {
+                    self.tick().await;
+                    cable_counter = cable_counter.wrapping_add(1);
+                    if cable_counter >= CABLE_POLL_EVERY_TICKS {
+                        cable_counter = 0;
+                        self.poll_cable().await;
+                    }
+                }
+            }
+        }
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        match state {
+            State::Connecting { task } => task.abort(),
+            State::Active(active) => teardown(*active).await,
+            State::Idle => {}
+        }
+        self.reconnect_at = None;
+        self.emit("exit", json!({}));
+    }
+
+    async fn handle_command(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Ready => {
+                self.ready = true;
+                self.on_ready();
+            }
+            Command::ListUsb => self.spawn_usb_list(),
+            Command::PairUsb { udid } => {
+                self.start_pair(PairPurpose::Wizard, udid.filter(|u| !u.is_empty()));
+            }
+            Command::CancelPair => {
+                self.pair_cancel.store(true, Ordering::Relaxed);
+            }
+            Command::PrepareDevice => self.start_wizard_prepare(),
+            Command::ListTailscale => self.spawn_tailscale_list(),
+            Command::FinishWizard {
+                tailscale_host,
+                tailscale_name,
+                tailscale_ip,
+                pin,
+                password,
+            } => {
+                self.finish_wizard(tailscale_host, tailscale_name, tailscale_ip, pin, password)
+                    .await
+            }
+            Command::Connect => self.manual_connect(),
+            Command::Disconnect => self.disconnect("Diputuskan oleh pengguna.").await,
+            Command::Pause => self.stop_media("paused".to_string()).await,
+            Command::Resume => {
+                self.resume().await;
+            }
+            Command::RemotePointer { action, x, y } => {
+                self.send_hid(HidJob::Pointer { action, x, y });
+            }
+            Command::RemoteKey { text, name } => {
+                if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+                    self.send_hid(HidJob::KeyName(name));
+                } else if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    self.send_hid(HidJob::Text(text));
+                }
+            }
+            Command::RemoteButton { name } => self.send_hid(HidJob::Button(name)),
+            Command::RemoteUnlock => self.unlock().await,
+            Command::ClipboardToggle { enabled } => self.set_clipboard(enabled),
+            Command::ClipboardCancel => self.cancel_clipboard(),
+            Command::SetIdleSeconds { seconds } => self.set_idle_seconds(seconds),
+            Command::CableChoice { action } => self.cable_choice(&action).await,
+            Command::Quit => return true,
+        }
+        false
+    }
+
+    fn on_ready(&mut self) {
+        let settings = self.config.get();
+        let secrets = self.vault.load().unwrap_or_default();
+        let has_pairing = secrets.rp_pairing().is_some();
+        // Pairing records or the device identity gone while the wizard was
+        // marked done: the device must be paired again, fall back to wizard.
+        if settings.wizard_done && (!has_pairing || settings.udid.is_empty()) {
+            let _ = self.config.update(|s| s.wizard_done = false);
+        }
+        self.emit_init();
+        let settings = self.config.get();
+        if settings.wizard_done && has_pairing && matches!(self.state, State::Idle) {
+            self.begin_connect();
+        }
+    }
+
+    fn emit_init(&self) {
+        let secrets = self.vault.load().unwrap_or_default();
+        let has_pairing = secrets.rp_pairing().is_some();
+        let has_unlock = secrets.unlock_secret().is_some();
+        let settings = self.config.get();
+        let wizard_done = settings.wizard_done && has_pairing && !settings.udid.is_empty();
+        let (connected, media_running, transport) = match &self.state {
+            State::Active(a) => (true, a.media.is_some(), Some(a.transport)),
+            _ => (false, false, None),
+        };
+        self.emit(
+            "init_state",
+            json!({
+                "wizardDone": wizard_done,
+                "hasPairing": has_pairing,
+                "hasUnlock": has_unlock,
+                "settings": self.settings_json(),
+                "buttons": input::buttons_for(&settings.product_type),
+                "connected": connected,
+                "mediaRunning": media_running,
+                "transport": transport,
+                "idleSeconds": settings.idle_seconds,
+            }),
+        );
+    }
+
+    fn settings_json(&self) -> Value {
+        let s = self.config.get();
+        json!({
+            "deviceName": s.device_name,
+            "productType": s.product_type,
+            "udid": s.udid,
+            "tailscaleHost": s.tailscale_host,
+            "tailscaleName": s.tailscale_name,
+            "tailscaleIp": s.tailscale_ip,
+            "clipboardSync": s.clipboard_sync,
+            "idleSeconds": s.idle_seconds,
+        })
+    }
+
+    // ---- wizard / pairing ------------------------------------------------
+
+    fn spawn_usb_list(&self) {
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = usb::list_usb_devices().await;
+            let _ = internal.send(Internal::UsbList(result));
+        });
+    }
+
+    fn spawn_tailscale_list(&self) {
+        let internal = self.internal_tx.clone();
+        let tools = self.config.paths().tools.clone();
+        tokio::spawn(async move {
+            let result = tailscale::list_devices(&tools).await;
+            let _ = internal.send(Internal::TailscaleList(result));
+        });
+    }
+
+    fn start_pair(&mut self, purpose: PairPurpose, udid: Option<String>) {
+        if self.pair_running {
+            self.notice("info", "Pemasangan sedang berlangsung. Tunggu atau batalkan dulu.");
+            return;
+        }
+        self.pair_running = true;
+        if purpose == PairPurpose::Wizard {
+            // A fresh pairing invalidates any earlier readiness check: the
+            // wizard must run the Developer Mode / DDI gate again.
+            self.wizard_paired = true;
+            self.wizard_ready = false;
+        }
+        self.pair_cancel.store(false, Ordering::Relaxed);
+        let host_id = self.config.get().host_id;
+        let sending_host = self.sending_host.clone();
+        let cancel = self.pair_cancel.clone();
+        let internal = self.internal_tx.clone();
+        let emit = self.emit.clone();
+        tokio::spawn(async move {
+            let progress = move |stage: &str, message: &str| {
+                emit("pair_progress", json!({ "stage": stage, "message": message }));
+            };
+            let result = usb::pair(&host_id, &sending_host, udid.as_deref(), cancel, progress).await;
+            let _ = internal.send(Internal::PairDone { purpose, result });
+        });
+    }
+
+    /// Runs the wizard's readiness gate: Developer Mode must be on, the DDI is
+    /// installed from the embedded assets, and a fresh USB tunnel must
+    /// advertise every CoreDevice service. The wizard cannot finish until this
+    /// succeeds.
+    fn start_wizard_prepare(&mut self) {
+        if self.prepare_running {
+            return;
+        }
+        let Some(secrets) = self.vault.load().ok() else {
+            self.emit(
+                "wizard_prepare_error",
+                json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
+            );
+            return;
+        };
+        let (Some(rp), Some(pair_record)) = (secrets.rp_pairing(), secrets.pair_record()) else {
+            self.emit(
+                "wizard_prepare_error",
+                json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
+            );
+            return;
+        };
+        let settings = self.config.get();
+        if settings.udid.is_empty() {
+            self.emit(
+                "wizard_prepare_error",
+                json!({ "message": "Belum ada iPhone yang dipasangkan. Pasangkan lewat USB dulu." }),
+            );
+            return;
+        }
+        self.prepare_running = true;
+        self.wizard_ready = false;
+        self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+        let epoch = self.prepare_epoch;
+        let udid = settings.udid;
+        let host_id = settings.host_id;
+        let ddi_root = self.config.paths().ddi.clone();
+        let pair_record = pair_record.clone();
+        let internal = self.internal_tx.clone();
+        let emit = self.emit.clone();
+        tokio::spawn(async move {
+            let progress: Progress = Arc::new({
+                let emit = emit.clone();
+                move |message: &str| {
+                    emit(
+                        "wizard_prepare_progress",
+                        json!({ "message": message }),
+                    );
+                }
+            });
+            let result = prepare_wizard_device(
+                &udid,
+                &host_id,
+                &rp,
+                &pair_record,
+                &ddi_root,
+                &progress,
+            )
+            .await;
+            let _ = internal.send(Internal::WizardPrepareDone { epoch, result });
+        });
+    }
+
+    fn save_pairing(&self, info: &usb::PairedInfo) {
+        let mut secrets = self.vault.load().unwrap_or_default();
+        secrets.pair_record_b64 = encode_b64(&info.pair_record);
+        secrets.rp_pairing_b64 = encode_b64(&info.rp_pairing);
+        if let Err(e) = self.vault.save(&secrets) {
+            self.notice("error", format!("Gagal menyimpan pairing ke data/: {e}"));
+        }
+        if let Err(e) = self.config.update(|s| {
+            s.udid = info.udid.clone();
+            s.device_name = info.device_name.clone();
+            s.product_type = info.product_type.clone();
+        }) {
+            self.notice("error", format!("Gagal menyimpan pengaturan: {e}"));
+        }
+    }
+
+    async fn finish_wizard(
+        &mut self,
+        tailscale_host: String,
+        tailscale_name: String,
+        tailscale_ip: String,
+        pin: String,
+        password: String,
+    ) {
+        let pin = pin.trim().to_string();
+        if !pin.is_empty()
+            && (pin.len() < 4 || pin.len() > 8 || !pin.chars().all(|c| c.is_ascii_digit()))
+        {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "pin", "message": "PIN harus 4–8 digit angka." }),
+            );
+            return;
+        }
+        if pin.is_empty() && password.is_empty() {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "password", "message": "Isi minimal PIN atau password untuk auto unlock." }),
+            );
+            return;
+        }
+        let tailscale_ip = tailscale_ip.trim().to_string();
+        if !tailscale_ip.is_empty() && tailscale_ip.parse::<IpAddr>().is_err() {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "tailscaleIp", "message": "Alamat IP Tailscale tidak valid." }),
+            );
+            return;
+        }
+        let mut secrets = match self.vault.load() {
+            Ok(s) => s,
+            Err(e) => {
+                self.emit(
+                    "wizard_error",
+                    json!({ "field": "pin", "message": format!("data/secrets.enc tidak bisa dibaca: {e}. Pairing ulang untuk memulihkan.") }),
+                );
+                return;
+            }
+        };
+        if secrets.rp_pairing().is_none() {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "pairing", "message": "Pairing iPhone lewat USB dulu sebelum menyelesaikan wizard." }),
+            );
+            return;
+        }
+        // The readiness gate is mandatory on first run and after every fresh
+        // pairing. Once the wizard is done, the settings shortcuts may change
+        // Tailscale / PIN / password without re-running the USB check.
+        if (self.wizard_paired || !self.config.get().wizard_done) && !self.wizard_ready {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "readiness", "message": "Selesaikan langkah Developer Mode: tekan \"Periksa & siapkan iPhone\" sampai semua layanan remote siap." }),
+            );
+            return;
+        }
+        secrets.pin = pin;
+        secrets.password = password;
+        if let Err(e) = self.vault.save(&secrets) {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "pin", "message": format!("Gagal menyimpan data/ terenkripsi: {e}") }),
+            );
+            return;
+        }
+        if let Err(e) = self.config.update(|s| {
+            s.tailscale_host = tailscale_host.trim().to_string();
+            s.tailscale_name = tailscale_name.trim().to_string();
+            s.tailscale_ip = tailscale_ip;
+            s.wizard_done = true;
+        }) {
+            self.emit(
+                "wizard_error",
+                json!({ "field": "pin", "message": format!("Gagal menyimpan pengaturan: {e}") }),
+            );
+            return;
+        }
+        self.wizard_paired = false;
+        self.wizard_ready = false;
+        let buttons = input::buttons_for(&self.config.get().product_type);
+        self.emit("wizard_done", json!({ "settings": self.settings_json(), "buttons": buttons }));
+        // A wizard run can finish while an older session is still live (pairing
+        // re-run from the cable modal). Tear it down so the fresh pairing
+        // records are what the next tunnel authenticates with.
+        if !matches!(self.state, State::Idle) {
+            self.disconnect("Wizard selesai. Menyambung ulang dengan pairing baru...").await;
+        }
+        self.backoff_attempt = 0;
+        self.begin_connect();
+    }
+
+    // ---- connect / reconnect / teardown ----------------------------------
+
+    fn begin_connect(&mut self) {
+        if !matches!(self.state, State::Idle) {
+            return;
+        }
+        let settings = self.config.get();
+        let Some(rp) = self.vault.load().ok().and_then(|s| s.rp_pairing()) else {
+            self.emit(
+                "connection_error",
+                json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
+            );
+            return;
+        };
+        if settings.udid.is_empty() {
+            let _ = self.config.update(|s| s.wizard_done = false);
+            self.emit_init();
+            self.emit(
+                "connection_error",
+                json!({ "message": "Belum ada iPhone yang dipasangkan. Jalankan wizard pairing lewat USB." }),
+            );
+            return;
+        }
+        let tailscale_ip: Option<IpAddr> = settings.tailscale_ip.parse().ok();
+        let ctx = ReconnectCtx {
+            udid: settings.udid,
+            host_id: settings.host_id,
+            rp,
+            tailscale_ip,
+        };
+        let ddi_root = self.config.paths().ddi.clone();
+        let internal = self.internal_tx.clone();
+        let emit = self.emit.clone();
+        self.reconnect_at = None;
+        self.emit(
+            "status",
+            json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone..." }),
+        );
+        let task = tokio::spawn(async move {
+            emit(
+                "status",
+                json!({ "phase": "wifi", "message": "Mencari iPhone di Wi-Fi lokal..." }),
+            );
+            let progress = status_progress(emit.clone());
+            let wifi = network::connect_wifi(&ctx.host_id, &ctx.rp).await;
+            let (transport, result) = match wifi {
+                Ok(session) => {
+                    let result = prepare_session(
+                        session,
+                        Transport::Wifi,
+                        &ctx,
+                        &ddi_root,
+                        &progress,
+                    )
+                    .await;
+                    (Transport::Wifi, result)
+                }
+                Err(wifi_err) => match ctx.tailscale_ip {
+                    Some(ip) => {
+                        emit(
+                            "status",
+                            json!({ "phase": "tailscale", "message": format!("Wi-Fi tidak menjawab; mencoba Tailscale {ip}...") }),
+                        );
+                        match network::connect_tailscale(ip, 0, &ctx.host_id, &ctx.rp).await {
+                            Ok(session) => {
+                                let result = prepare_session(
+                                    session,
+                                    Transport::Tailscale,
+                                    &ctx,
+                                    &ddi_root,
+                                    &progress,
+                                )
+                                .await;
+                                (Transport::Tailscale, result)
+                            }
+                            Err(ts_err) => {
+                                let kind = if wifi_err.kind == ConnectFailure::PairingRejected
+                                    || ts_err.kind == ConnectFailure::PairingRejected
+                                {
+                                    ConnectFailure::PairingRejected
+                                } else {
+                                    ConnectFailure::Transient
+                                };
+                                (
+                                    Transport::Tailscale,
+                                    Err(ConnectError {
+                                        kind,
+                                        message: format!("Wi-Fi: {wifi_err} | Tailscale: {ts_err}"),
+                                    }),
+                                )
+                            }
+                        }
+                    }
+                    None => (
+                        Transport::Wifi,
+                        Err(ConnectError {
+                            kind: wifi_err.kind,
+                            message: format!(
+                                "Wi-Fi: {wifi_err} | Tailscale belum dipilih di wizard, fallback tidak tersedia."
+                            ),
+                        }),
+                    ),
+                },
+            };
+            let _ = internal.send(Internal::ConnectDone { transport, result });
+        });
+        self.state = State::Connecting { task };
+    }
+
+    fn schedule_reconnect(&mut self) {
+        if !self.config.get().wizard_done {
+            return;
+        }
+        if !matches!(self.state, State::Idle) {
+            return;
+        }
+        self.backoff_attempt = self.backoff_attempt.saturating_add(1);
+        let shift = (self.backoff_attempt - 1).min(4);
+        let base_ms = (1000u64 << shift).min(10_000);
+        let jitter = rand::rng().random_range(0..600u64);
+        let delay = Duration::from_millis(base_ms + jitter);
+        self.reconnect_at = Some(Instant::now() + delay);
+        self.emit(
+            "status",
+            json!({
+                "phase": "reconnecting",
+                "message": format!("Mencoba lagi dalam {:.1} detik...", delay.as_secs_f32()),
+            }),
+        );
+    }
+
+    fn manual_connect(&mut self) {
+        if !matches!(self.state, State::Idle) {
+            return;
+        }
+        let settings = self.config.get();
+        if !settings.wizard_done || self.vault.load().ok().and_then(|s| s.rp_pairing()).is_none() {
+            self.on_ready();
+            return;
+        }
+        self.backoff_attempt = 0;
+        self.reconnect_at = None;
+        self.begin_connect();
+    }
+
+    async fn disconnect(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.reconnect_at = None;
+        self.backoff_attempt = 0;
+        self.cable_modal_open = false;
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        match state {
+            State::Connecting { task } => task.abort(),
+            State::Active(active) => teardown(*active).await,
+            State::Idle => {}
+        }
+        self.drain_media_events();
+        self.emit("media_state", json!({ "running": false, "reason": "disconnected" }));
+        self.emit("disconnected", json!({ "reason": reason }));
+        self.emit("status", json!({ "phase": "idle", "message": "Tidak terhubung." }));
+    }
+
+    async fn start_active(&mut self, session: Session, transport: Transport) -> Result<(), String> {
+        let media = display::start(
+            &session,
+            self.video.clone(),
+            self.rotation.clone(),
+            self.media_tx.clone(),
+        )
+        .await
+        .map_err(|e| format!("Stream layar gagal dimulai: {e}"))?;
+        self.drain_media_events();
+        let settings = self.config.get();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        let generation = self.session_generation;
+        let clipboard = if settings.clipboard_sync {
+            Some(clipboard::start(
+                session.clone(),
+                self.config.paths().clipboard.clone(),
+                self.clip_evt_tx.clone(),
+                generation,
+                self.clip_sig_tx.clone(),
+            ))
+        } else {
+            None
+        };
+        let mut active = Active {
+            hid: None,
+            media: Some(media),
+            clipboard,
+            awake: Arc::new(Mutex::new(SyncAwake::default())),
+            last_activity: Instant::now(),
+            idle_seconds: settings.idle_seconds,
+            transport,
+            session,
+        };
+        self.spawn_hid(&mut active);
+        let name = if settings.device_name.is_empty() {
+            "iPhone".to_string()
+        } else {
+            settings.device_name
+        };
+        self.emit("connected", json!({ "transport": transport, "deviceName": name }));
+        self.emit(
+            "status",
+            json!({ "phase": "connected", "message": format!("Terhubung lewat {}", transport.label()), "transport": transport }),
+        );
+        self.emit("media_state", json!({ "running": true, "reason": "active" }));
+        self.state = State::Active(Box::new(active));
+        self.backoff_attempt = 0;
+        Ok(())
+    }
+
+    fn spawn_hid(&self, active: &mut Active) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(hid_worker(
+            active.session.clone(),
+            rx,
+            self.internal_tx.clone(),
+            active.awake.clone(),
+        ));
+        active.hid = Some(HidHandle { tx, task });
+    }
+
+    fn drain_media_events(&mut self) {
+        if let Some(rx) = self.media_rx.as_mut() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    // ---- media -----------------------------------------------------------
+
+    async fn handle_media(&mut self, event: MediaEvent) {
+        match event {
+            MediaEvent::Stalled => {
+                let active_media = matches!(&self.state, State::Active(a) if a.media.is_some());
+                if !active_media {
+                    return;
+                }
+                self.emit(
+                    "connection_error",
+                    json!({ "message": "Stream layar berhenti mengirim data (stall). Menyambung ulang..." }),
+                );
+                self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
+                let state = std::mem::replace(&mut self.state, State::Idle);
+                if let State::Active(active) = state {
+                    teardown(*active).await;
+                }
+                self.drain_media_events();
+                self.schedule_reconnect();
+            }
+        }
+    }
+
+    async fn stop_media(&mut self, reason: String) {
+        let media = {
+            let State::Active(active) = &mut self.state else {
+                return;
+            };
+            let Some(media) = active.media.take() else {
+                return;
+            };
+            if let Some(HidHandle { tx, mut task }) = active.hid.take() {
+                drop(tx);
+                if tokio::time::timeout(HID_JOIN_TIMEOUT, &mut task).await.is_err() {
+                    task.abort();
+                }
+            }
+            media
+        };
+        media.stop().await;
+        self.drain_media_events();
+        self.emit("media_state", json!({ "running": false, "reason": reason }));
+        tracing::debug!("media stream dihentikan: {reason}");
+    }
+
+    /// Starts the media stream again on the live tunnel. Returns whether a
+    /// stream is running afterwards.
+    async fn resume(&mut self) -> bool {
+        let active = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Active(a) => a,
+            other => {
+                self.state = other;
+                return false;
+            }
+        };
+        if active.media.is_some() {
+            self.state = State::Active(active);
+            return true;
+        }
+        let started = display::start(
+            &active.session,
+            self.video.clone(),
+            self.rotation.clone(),
+            self.media_tx.clone(),
+        )
+        .await;
+        match started {
+            Ok(media) => {
+                self.drain_media_events();
+                let mut active = active;
+                active.media = Some(media);
+                active.last_activity = Instant::now();
+                self.spawn_hid(&mut active);
+                self.emit("media_state", json!({ "running": true, "reason": "resumed" }));
+                self.emit(
+                    "status",
+                    json!({ "phase": "connected", "message": format!("Terhubung lewat {}", active.transport.label()), "transport": active.transport }),
+                );
+                self.state = State::Active(active);
+                true
+            }
+            Err(e) => {
+                self.emit(
+                    "connection_error",
+                    json!({ "message": format!("Stream layar gagal dimulai ulang: {e}") }),
+                );
+                self.emit("media_state", json!({ "running": false, "reason": "error", "message": e }));
+                teardown(*active).await;
+                self.drain_media_events();
+                self.schedule_reconnect();
+                false
+            }
+        }
+    }
+
+    async fn tick(&mut self) {
+        if let Some(at) = self.reconnect_at {
+            if Instant::now() >= at {
+                self.reconnect_at = None;
+                if matches!(self.state, State::Idle) {
+                    self.begin_connect();
+                }
+            }
+        }
+        if let State::Active(a) = &mut self.state {
+            // A running clipboard transfer keeps the stream (and therefore the
+            // HID auth gate the keep-awake pulses need) alive.
+            if awake_active(&a.awake, Instant::now()) {
+                a.last_activity = Instant::now();
+            }
+        }
+        let idle = match &self.state {
+            // 0 means the stream stays on until the user pauses or disconnects.
+            State::Active(a) if a.media.is_some() && a.idle_seconds > 0 => {
+                a.last_activity.elapsed() >= Duration::from_secs(a.idle_seconds)
+            }
+            _ => false,
+        };
+        if idle {
+            self.stop_media("idle".to_string()).await;
+        }
+    }
+
+    fn send_hid(&mut self, job: HidJob) {
+        let emit = self.emit.clone();
+        if let State::Active(active) = &mut self.state {
+            active.last_activity = Instant::now();
+            if let Some(hid) = &active.hid {
+                if hid.tx.send(job).is_err() {
+                    emit(
+                        "notice",
+                        json!({ "kind": "error", "message": "Antrean input terputus. Tekan Lanjutkan atau sambung ulang." }),
+                    );
+                }
+            } else {
+                emit(
+                    "notice",
+                    json!({ "kind": "info", "message": "Stream sedang dijeda. Tekan Lanjutkan untuk mengaktifkan input." }),
+                );
+            }
+        } else {
+            emit(
+                "notice",
+                json!({ "kind": "info", "message": "Belum terhubung ke iPhone." }),
+            );
+        }
+    }
+
+    async fn unlock(&mut self) {
+        let secret = self
+            .vault
+            .load()
+            .ok()
+            .and_then(|s| s.unlock_secret().map(str::to_string));
+        let Some(secret) = secret else {
+            self.notice(
+                "error",
+                "Belum ada PIN/password tersimpan untuk auto unlock. Pairing ulang lewat USB untuk mengaturnya.",
+            );
+            return;
+        };
+        if !matches!(self.state, State::Active(_)) {
+            self.notice("info", "Belum terhubung ke iPhone.");
+            return;
+        }
+        let needs_resume = matches!(&self.state, State::Active(a) if a.media.is_none());
+        if needs_resume && !self.resume().await {
+            // resume() already reported the failure and scheduled a reconnect;
+            // HID is auth-gated on a live media stream, so unlocking now would
+            // only fail against a dead session.
+            return;
+        }
+        self.send_hid(HidJob::Unlock { secret });
+    }
+
+    fn set_idle_seconds(&mut self, seconds: u64) {
+        if !valid_idle_seconds(seconds) {
+            return;
+        }
+        if let Err(e) = self.config.update(|s| s.idle_seconds = seconds) {
+            self.notice("error", format!("Gagal menyimpan pengaturan timeout layar: {e}"));
+            return;
+        }
+        if let State::Active(active) = &mut self.state {
+            active.idle_seconds = seconds;
+            // A new timeout starts counting from the change, not from the last
+            // input under the old value.
+            active.last_activity = Instant::now();
+        }
+        tracing::debug!("idle timeout set to {seconds} s");
+        self.emit("idle_timeout", json!({ "seconds": seconds }));
+    }
+
+    fn set_clipboard(&mut self, enabled: bool) {
+        if let Err(e) = self.config.update(|s| s.clipboard_sync = enabled) {
+            self.notice("error", format!("Gagal menyimpan pengaturan clipboard: {e}"));
+            return;
+        }
+        if let State::Active(active) = &mut self.state {
+            if enabled && active.clipboard.is_none() {
+                let generation = self.session_generation;
+                active.clipboard = Some(clipboard::start(
+                    active.session.clone(),
+                    self.config.paths().clipboard.clone(),
+                    self.clip_evt_tx.clone(),
+                    generation,
+                    self.clip_sig_tx.clone(),
+                ));
+            } else if !enabled {
+                if let Some(handle) = active.clipboard.take() {
+                    tokio::spawn(async move {
+                        handle.stop().await;
+                    });
+                }
+            }
+        }
+        self.emit("clipboard_state", json!({ "enabled": enabled }));
+    }
+
+    fn cancel_clipboard(&self) {
+        if let State::Active(active) = &self.state {
+            if let Some(handle) = &active.clipboard {
+                handle.cancel();
+            }
+        }
+    }
+
+    fn forward_clipboard_event(&mut self, event: ClipboardEvent) {
+        if let State::Active(active) = &self.state {
+            if let Ok(mut awake) = active.awake.lock() {
+                match &event {
+                    ClipboardEvent::Progress { phase, .. }
+                        if !matches!(*phase, "done" | "cancelled") =>
+                    {
+                        awake.extend(Instant::now());
+                    }
+                    _ => awake.clear(),
+                }
+            }
+        }
+        self.emit("clipboard", serde_json::to_value(event).unwrap_or(Value::Null));
+    }
+
+    async fn handle_clipboard_signal(&mut self, signal: ClipboardSignal) {
+        let ClipboardSignal::SessionLost { generation } = signal;
+        if generation != self.session_generation || !matches!(self.state, State::Active(_)) {
+            return;
+        }
+        tracing::warn!("clipboard reported a dead tunnel; reconnecting");
+        self.emit(
+            "connection_error",
+            json!({ "message": "Tunnel ke iPhone terputus. Menyambung ulang..." }),
+        );
+        self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        if let State::Active(active) = state {
+            teardown(*active).await;
+        }
+        self.drain_media_events();
+        self.schedule_reconnect();
+    }
+
+    // ---- cable -----------------------------------------------------------
+
+    async fn poll_cable(&mut self) {
+        let settings = self.config.get();
+        if settings.udid.is_empty() || !settings.wizard_done {
+            return;
+        }
+        let transport = match &self.state {
+            State::Active(a) => Some(a.transport),
+            _ => None,
+        };
+        if transport == Some(Transport::Usb) {
+            // The live tunnel already runs over the cable.
+            self.cable_present = true;
+            return;
+        }
+        let present = usb::usb_present(&settings.udid).await;
+        if present && !self.cable_present {
+            self.cable_present = true;
+            self.cable_modal_open = true;
+            self.emit(
+                "cable_detected",
+                json!({ "udid": settings.udid, "name": settings.device_name }),
+            );
+        } else if !present {
+            self.cable_present = false;
+            if self.cable_modal_open {
+                self.cable_modal_open = false;
+                self.emit("cable_gone", json!({}));
+            }
+        }
+    }
+
+    async fn cable_choice(&mut self, action: &str) {
+        match action {
+            "usb" => {
+                self.cable_modal_open = false;
+                let settings = self.config.get();
+                if settings.udid.is_empty() {
+                    self.notice("error", "Belum ada iPhone yang dipasangkan.");
+                    return;
+                }
+                let Some(rp) = self.vault.load().ok().and_then(|s| s.rp_pairing()) else {
+                    self.notice(
+                        "error",
+                        "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB.",
+                    );
+                    return;
+                };
+                self.reconnect_at = None;
+                let state = std::mem::replace(&mut self.state, State::Idle);
+                match state {
+                    State::Connecting { task } => task.abort(),
+                    State::Active(active) => teardown(*active).await,
+                    State::Idle => {}
+                }
+                self.drain_media_events();
+                self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
+                self.emit(
+                    "status",
+                    json!({ "phase": "connecting", "message": "Menghubungkan lewat kabel USB..." }),
+                );
+                let tailscale_ip = settings.tailscale_ip.parse().ok();
+                let ctx = ReconnectCtx {
+                    udid: settings.udid,
+                    host_id: settings.host_id,
+                    rp,
+                    tailscale_ip,
+                };
+                let ddi_root = self.config.paths().ddi.clone();
+                let internal = self.internal_tx.clone();
+                let emit = self.emit.clone();
+                let task = tokio::spawn(async move {
+                    let progress = status_progress(emit.clone());
+                    let result = match usb::connect(&ctx.udid).await {
+                        Ok(session) => {
+                            prepare_session(session, Transport::Usb, &ctx, &ddi_root, &progress)
+                                .await
+                        }
+                        Err(e) => Err(ConnectError::transient(format!(
+                            "Koneksi lewat kabel gagal: {e}"
+                        ))),
+                    };
+                    let _ = internal.send(Internal::ConnectDone {
+                        transport: Transport::Usb,
+                        result,
+                    });
+                });
+                self.state = State::Connecting { task };
+            }
+            "repair" => {
+                self.cable_modal_open = false;
+                let udid = self.config.get().udid;
+                self.start_pair(PairPurpose::Repair, Some(udid).filter(|u| !u.is_empty()));
+            }
+            _ => {}
+        }
+    }
+
+    // ---- internal task results -------------------------------------------
+
+    async fn handle_internal(&mut self, event: Internal) {
+        match event {
+            Internal::ConnectDone { transport, result } => match result {
+                Ok(session) => {
+                    self.reconnect_at = None;
+                    match self.start_active(session, transport).await {
+                        Ok(()) => {}
+                        Err(e) => {
+                            tracing::warn!("sesi aktif gagal dimulai lewat {}: {e}", transport.label());
+                            self.emit("connection_error", json!({ "message": e }));
+                            self.emit("media_state", json!({ "running": false, "reason": "error" }));
+                            self.state = State::Idle;
+                            self.schedule_reconnect();
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("koneksi gagal: {}", e.message);
+                    self.state = State::Idle;
+                    self.emit("connection_error", json!({ "message": e.message }));
+                    match e.kind {
+                        ConnectFailure::Transient => self.schedule_reconnect(),
+                        ConnectFailure::PairingRejected => {
+                            // The device does not accept the stored pairing
+                            // records; backoff retries would loop forever.
+                            self.reconnect_at = None;
+                            self.backoff_attempt = 0;
+                            self.emit(
+                                "status",
+                                json!({ "phase": "idle", "message": "Pairing ditolak iPhone. Pasangkan ulang lewat USB (colokkan kabel lalu pilih Pairing ulang)." }),
+                            );
+                            self.emit(
+                                "media_state",
+                                json!({ "running": false, "reason": "disconnected" }),
+                            );
+                        }
+                        ConnectFailure::NotReady => {
+                            // Developer Mode / DDI / iOS state cannot change by
+                            // retrying on a timer; wait for the user.
+                            self.reconnect_at = None;
+                            self.backoff_attempt = 0;
+                            self.emit(
+                                "status",
+                                json!({ "phase": "idle", "message": "iPhone belum siap untuk remote. Aktifkan Developer Mode di iPhone lalu tekan Hubungkan." }),
+                            );
+                            self.emit(
+                                "media_state",
+                                json!({ "running": false, "reason": "disconnected" }),
+                            );
+                        }
+                    }
+                }
+            },
+            Internal::PairDone { purpose, result } => {
+                self.pair_running = false;
+                match result {
+                    Ok(info) => {
+                        self.save_pairing(&info);
+                        let warnings =
+                            usb::pairing_warnings(info.developer_mode, info.product_version.as_deref());
+                        self.emit(
+                            "pair_done",
+                            json!({
+                                "purpose": match purpose { PairPurpose::Wizard => "wizard", PairPurpose::Repair => "repair" },
+                                "udid": info.udid,
+                                "deviceName": info.device_name,
+                                "productType": info.product_type,
+                                "developerMode": info.developer_mode,
+                                "productVersion": info.product_version,
+                                "warnings": warnings,
+                            }),
+                        );
+                        if purpose == PairPurpose::Repair {
+                            self.cable_present = true;
+                            self.reconnect_at = None;
+                            let state = std::mem::replace(&mut self.state, State::Idle);
+                            if let State::Active(active) = state {
+                                self.drain_media_events();
+                                teardown(*active).await;
+                                self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
+                                self.emit("disconnected", json!({ "reason": "Pairing ulang selesai. Menyambung ulang..." }));
+                            }
+                            self.backoff_attempt = 0;
+                            self.begin_connect();
+                        } else {
+                            self.start_wizard_prepare();
+                        }
+                    }
+                    Err(e) => {
+                        self.emit("pair_error", json!({ "message": e }));
+                    }
+                }
+            }
+            Internal::WizardPrepareDone { epoch, result } => {
+                if epoch != self.prepare_epoch {
+                    return;
+                }
+                self.prepare_running = false;
+                match result {
+                    Ok(()) => {
+                        self.wizard_ready = true;
+                        self.emit("wizard_ready", json!({}));
+                    }
+                    Err(e) => {
+                        self.wizard_ready = false;
+                        self.emit("wizard_prepare_error", json!({ "message": e.message }));
+                    }
+                }
+            }
+            Internal::UsbList(result) => match result {
+                Ok(devices) => self.emit("usb_list", json!({ "devices": devices })),
+                Err(e) => self.emit("usb_error", json!({ "message": e })),
+            },
+            Internal::TailscaleList(result) => match result {
+                Ok(devices) => self.emit("tailscale_list", json!({ "devices": devices })),
+                Err(e) => self.emit("tailscale_error", json!({ "message": e })),
+            },
+            Internal::Notice { kind, message } => self.notice(kind, message),
+        }
+    }
+}
+
+fn not_ready_message(missing: &[&str], reason: &str) -> String {
+    format!(
+        "iPhone terhubung, tetapi layanan remote belum aktif: {reason}\n\nDi iPhone: Settings > Privacy & Security > Developer Mode, nyalakan, restart iPhone, buka kunci layar, lalu tekan Hubungkan.\n\nLayanan yang belum tersedia: {}",
+        missing.join(", ")
+    )
+}
+
+/// Progress sink for connection attempts: the status bar behind the wizard.
+fn status_progress(emit: Emit) -> Progress {
+    Arc::new(move |message: &str| {
+        emit(
+            "status",
+            json!({ "phase": "connecting", "message": message }),
+        );
+    })
+}
+
+/// Wizard readiness gate, run over USB after pairing and whenever the user
+/// presses "Periksa & siapkan iPhone": Developer Mode must be on, the DDI must
+/// install from the embedded assets, and a fresh tunnel must advertise every
+/// CoreDevice service.
+async fn prepare_wizard_device(
+    udid: &str,
+    host_id: &str,
+    rp: &[u8],
+    pair_record: &[u8],
+    ddi_root: &Path,
+    progress: &Progress,
+) -> Result<(), ConnectError> {
+    progress("Memeriksa status Developer Mode di iPhone...");
+    let state = usb::device_state(udid, pair_record)
+        .await
+        .map_err(ConnectError::transient)?;
+    let major = state
+        .product_version
+        .as_deref()
+        .and_then(|v| v.split('.').next())
+        .and_then(|m| m.parse::<u32>().ok());
+    if major.is_some_and(|m| m < 27) {
+        return Err(ConnectError::not_ready(format!(
+            "iOS {} belum didukung. Stream layar dan input membutuhkan iOS 27 atau lebih baru.",
+            state.product_version.as_deref().unwrap_or("?")
+        )));
+    }
+    match state.developer_mode {
+        Some(true) => {}
+        Some(false) => {
+            return Err(ConnectError::not_ready(
+                "Developer Mode masih nonaktif di iPhone. Di iPhone: Settings > Privacy & Security > Developer Mode, nyalakan, tekan Restart, lalu setelah iPhone menyala buka kunci layar dan tekan Turn On."
+                    .to_string(),
+            ))
+        }
+        None => {
+            return Err(ConnectError::not_ready(
+                "Status Developer Mode tidak terbaca. Buka kunci layar iPhone lalu tekan \"Periksa & siapkan iPhone\"."
+                    .to_string(),
+            ))
+        }
+    }
+    progress("Menyambung ke iPhone lewat kabel USB...");
+    let session = usb::connect(udid).await.map_err(|e| {
+        ConnectError::transient(format!(
+            "Koneksi USB ke iPhone gagal: {e}. Pastikan layar terbuka dan kabel terpasang, lalu periksa lagi."
+        ))
+    })?;
+    let ctx = ReconnectCtx {
+        udid: udid.to_string(),
+        host_id: host_id.to_string(),
+        rp: rp.to_vec(),
+        tailscale_ip: None,
+    };
+    prepare_session(session, Transport::Usb, &ctx, ddi_root, progress).await?;
+    progress("Semua layanan remote siap.");
+    Ok(())
+}
+
+/// Makes sure the tunnel advertises the CoreDevice services. If the Developer
+/// Disk Image is missing or installed but unmounted, it is installed through
+/// `cryptexd` and the tunnel is reopened, because `remotepairingd` only
+/// advertises those services on a fresh RSD handshake after the DDI is mounted.
+async fn prepare_session(
+    session: Session,
+    transport: Transport,
+    ctx: &ReconnectCtx,
+    ddi_root: &Path,
+    progress: &Progress,
+) -> Result<Session, ConnectError> {
+    let missing = session.missing_core_services();
+    if missing.is_empty() {
+        return Ok(session);
+    }
+    tracing::warn!("layanan CoreDevice tidak diiklankan: {}", missing.join(", "));
+    if !ddi::available(&session) {
+        return Err(ConnectError::not_ready(not_ready_message(
+            &missing,
+            "Developer Mode belum aktif atau iOS di bawah 27.",
+        )));
+    }
+    progress("Menyiapkan Developer Disk Image di iPhone...");
+    ensure_ddi(session.clone(), ddi_root.to_path_buf(), false, progress.clone())
+        .await
+        .map_err(|e| {
+            ConnectError::not_ready(not_ready_message(
+                &missing,
+                &format!("Developer Disk Image gagal dipasang: {e}"),
+            ))
+        })?;
+    drop(session);
+    progress("Menyambung ulang setelah Developer Disk Image terpasang...");
+    let session = ctx.reconnect(transport).await?;
+    let missing = session.missing_core_services();
+    if missing.is_empty() {
+        return Ok(session);
+    }
+    tracing::warn!(
+        "layanan CoreDevice tetap belum diiklankan setelah DDI dipasang: {}",
+        missing.join(", ")
+    );
+    if !ddi::available(&session) {
+        return Err(ConnectError::not_ready(not_ready_message(
+            &missing,
+            "cryptexd tidak diiklankan setelah pemasangan ulang.",
+        )));
+    }
+    // Installed but not mounted (e.g. after an image-mounter unmount): replace
+    // it once before giving up. Reference: cryptexd auto_install_ddi.
+    progress("Memasang ulang Developer Disk Image yang tidak termuat...");
+    ensure_ddi(session.clone(), ddi_root.to_path_buf(), true, progress.clone())
+        .await
+        .map_err(|e| {
+            ConnectError::not_ready(not_ready_message(
+                &missing,
+                &format!("Developer Disk Image gagal dipasang ulang: {e}"),
+            ))
+        })?;
+    drop(session);
+    progress("Menyambung ulang setelah pemasangan ulang Developer Disk Image...");
+    let session = ctx.reconnect(transport).await?;
+    let missing = session.missing_core_services();
+    if missing.is_empty() {
+        return Ok(session);
+    }
+    Err(ConnectError::not_ready(not_ready_message(
+        &missing,
+        "layanan CoreDevice tetap tidak muncul setelah Developer Disk Image dipasang ulang. Coba restart iPhone.",
+    )))
+}
+
+/// Runs `ddi::ensure` on its own current-thread runtime. `idevice 0.1.69`'s
+/// cryptexd futures are not provably `Send` (an RPITIT `connect_rsd` over a
+/// boxed stream), so they cannot be awaited directly from a `tokio::spawn`ed
+/// task on the shared runtime.
+async fn ensure_ddi(
+    session: Session,
+    ddi_root: PathBuf,
+    replace: bool,
+    progress: Progress,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("runtime DDI gagal dibuat: {e}"))?;
+        runtime.block_on(ddi::ensure(&session, &ddi_root, replace, progress.as_ref()))
+    })
+    .await
+    .map_err(|e| format!("tugas pemasangan DDI gagal: {e}"))?
+}
+
+async fn teardown(active: Active) {
+    if let Some(clip) = active.clipboard {
+        clip.stop().await;
+    }
+    if let Some(HidHandle { tx, mut task }) = active.hid {
+        drop(tx);
+        if tokio::time::timeout(HID_JOIN_TIMEOUT, &mut task).await.is_err() {
+            task.abort();
+        }
+    }
+    if let Some(media) = active.media {
+        media.stop().await;
+    }
+}
+
+async fn hid_worker(
+    session: Session,
+    mut rx: UnboundedReceiver<HidJob>,
+    internal: UnboundedSender<Internal>,
+    awake: Arc<Mutex<SyncAwake>>,
+) {
+    let mut hid: Option<Hid> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut last_pulse: Option<Instant> = None;
+    let mut pulse_tick = tokio::time::interval(Duration::from_secs(1));
+    pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pulse_tick.tick().await;
+    loop {
+        let job = tokio::select! {
+            job = rx.recv() => match job {
+                Some(job) => job,
+                None => break,
+            },
+            _ = pulse_tick.tick() => {
+                let now = Instant::now();
+                if !awake_active(&awake, now) {
+                    last_pulse = None;
+                    continue;
+                }
+                if last_pulse.is_some_and(|at| now.duration_since(at) < KEEP_AWAKE_PULSE) {
+                    continue;
+                }
+                if hid.is_none() {
+                    if retry_at.is_some_and(|at| now < at) {
+                        continue;
+                    }
+                    // Keep-awake is best effort: if the Indigo gate is closed
+                    // (stream paused, device locked) retry quietly without
+                    // spamming the UI like an explicit user input would.
+                    match Hid::connect(&session).await {
+                        Ok(h) => {
+                            hid = Some(h);
+                            retry_at = None;
+                        }
+                        Err(_) => {
+                            retry_at = Some(now + HID_KEEP_AWAKE_RETRY);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(h) = hid.as_mut() {
+                    if h.keep_awake_pulse().await.is_ok() {
+                        tracing::debug!("keep-awake pulse sent during clipboard sync");
+                        last_pulse = Some(Instant::now());
+                    } else {
+                        hid = None;
+                        retry_at = Some(Instant::now() + HID_KEEP_AWAKE_RETRY);
+                        last_pulse = None;
+                    }
+                }
+                continue;
+            }
+        };
+        if hid.is_none() {
+            // While the Indigo stream is down, drop queued input for one
+            // cooldown window instead of hammering connect and spamming the UI.
+            if retry_at.is_some_and(|at| Instant::now() < at) {
+                continue;
+            }
+            match Hid::connect(&session).await {
+                Ok(h) => {
+                    hid = Some(h);
+                    retry_at = None;
+                }
+                Err(e) => {
+                    retry_at = Some(Instant::now() + HID_RECONNECT_BACKOFF);
+                    let _ = internal.send(Internal::Notice { kind: "error", message: e });
+                    continue;
+                }
+            }
+        }
+        let Some(h) = hid.as_mut() else { continue };
+        let result: Result<Option<String>, String> = match job {
+            HidJob::Pointer { action, x, y } => h.pointer(&action, x, y).await.map(|_| None),
+            HidJob::Text(text) => match h.type_text(&text).await {
+                Ok(report) => {
+                    if report.skipped > 0 {
+                        Ok(Some(format!(
+                            "{} karakter diketik, {} karakter non-ASCII dilewati (keyboard US).",
+                            report.typed, report.skipped
+                        )))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(e) => Err(e),
+            },
+            HidJob::KeyName(name) => h.press_named_key(&name).await.map(|_| None),
+            HidJob::Button(name) => h.press_button(&name).await.map(|_| None),
+            HidJob::Unlock { secret } => h.unlock(&secret).await.map(Some),
+        };
+        match result {
+            Ok(Some(message)) => {
+                let _ = internal.send(Internal::Notice { kind: "success", message });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // Drop the Indigo connection so the next job reconnects; the
+                // device auth-gates HID on the live media stream.
+                hid = None;
+                let _ = internal.send(Internal::Notice { kind: "error", message: e });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_json_uses_cmd_tag_and_camel_fields() {
+        let c: Command = serde_json::from_str(r#"{"cmd":"finish_wizard","tailscaleHost":"h","pin":"1234"}"#).unwrap();
+        match c {
+            Command::FinishWizard {
+                tailscale_host,
+                pin,
+                password,
+                tailscale_ip,
+                tailscale_name,
+            } => {
+                assert_eq!(tailscale_host, "h");
+                assert_eq!(pin, "1234");
+                assert!(password.is_empty());
+                assert!(tailscale_ip.is_empty());
+                assert!(tailscale_name.is_empty());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let c: Command = serde_json::from_str(r#"{"cmd":"remote_pointer","action":"down","x":0.5,"y":0.25}"#).unwrap();
+        assert!(matches!(c, Command::RemotePointer { action, .. } if action == "down"));
+        let c: Command = serde_json::from_str(r#"{"cmd":"remote_key","name":"backspace"}"#).unwrap();
+        assert!(matches!(c, Command::RemoteKey { text: None, name: Some(n) } if n == "backspace"));
+        let c: Command = serde_json::from_str(r#"{"cmd":"pair_usb"}"#).unwrap();
+        assert!(matches!(c, Command::PairUsb { udid: None }));
+        let c: Command =
+            serde_json::from_str(r#"{"cmd":"set_idle_seconds","seconds":120}"#).unwrap();
+        assert!(matches!(c, Command::SetIdleSeconds { seconds: 120 }));
+    }
+
+    #[test]
+    fn sync_awake_extends_only_while_a_transfer_runs_and_expires_on_its_own() {
+        let t0 = Instant::now();
+        let mut awake = SyncAwake::default();
+        assert!(!awake.active(t0));
+        awake.extend(t0);
+        assert!(awake.active(t0 + Duration::from_secs(29)));
+        assert!(!awake.active(t0 + KEEP_AWAKE_HOLD));
+        // A progress event arriving later keeps the window sliding.
+        awake.extend(t0 + Duration::from_secs(10));
+        assert!(awake.active(t0 + Duration::from_secs(39)));
+        // An abandoned transfer stops keeping the phone awake after the hold.
+        assert!(!awake.active(t0 + Duration::from_secs(40)));
+        awake.clear();
+        assert!(!awake.active(t0));
+    }
+}

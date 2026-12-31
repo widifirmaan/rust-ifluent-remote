@@ -1,0 +1,593 @@
+//! HID input, hardware buttons, display geometry and lock state.
+//!
+//! Protocol references:
+//! - Indigo HID events: idevice `services/core_device/hid.rs`,
+//!   pymobiledevice3 `remote/core_device/hid_service.py`.
+//! - Key map: idevice `tools/src/hid.rs` (`ascii_to_usage`, `parse_key`).
+//! - Buttons: idevice `tools/src/hid.rs`, pymobiledevice3 `cli/developer/core_device.py`,
+//!   agent-iphone `agent-iphone-protocol/src/hid_keys.rs`.
+//! - Display info/rotation and lock state: pymobiledevice3
+//!   `remote/core_device/device_info.py`.
+
+use idevice::core_device::hid::{
+    ButtonState, DigitizerEdge, DigitizerEventType, DigitizerTarget, IndigoHidClient,
+};
+use idevice::core_device::CoreDeviceServiceClient;
+use idevice::ReadWrite;
+use serde::Serialize;
+
+use crate::device::Session;
+
+pub const DEVICE_INFO_SERVICE: &str = "com.apple.coredevice.deviceinfo";
+const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
+
+const KEY_LEFT_SHIFT: u64 = 0xE1;
+const KEY_RETURN: u64 = 0x28;
+const KEY_GAP_MS: u64 = 12;
+const HOME_USAGE_PAGE: u64 = 0x0C;
+const HOME_USAGE_CODE: u64 = 0x40;
+/// Wake press and click timings from agent-iphone `unlock.rs`:
+/// `WAKE_PRESS_MS = 300` (wakes the display), `WAKE_SETTLE = 1200 ms`, then the
+/// 150 ms Home click raises the authentication sheet on the lit lock screen.
+const UNLOCK_WAKE_MS: u64 = 300;
+const UNLOCK_WAKE_SETTLE_MS: u64 = 1200;
+const UNLOCK_CLICK_MS: u64 = 150;
+const UNLOCK_PROMPT_SETTLE_MS: u64 = 800;
+/// Non-intrusive keep-awake pulse: Consumer page usage 0x00 resets
+/// SpringBoard's backlight idle timer without touching Auto-Lock or injecting
+/// input (agent-iphone `hid_keys.rs` `INDIGO_KEEP_AWAKE_USAGE_*`).
+const KEEP_AWAKE_USAGE_PAGE: u64 = 0x0C;
+const KEEP_AWAKE_USAGE_CODE: u64 = 0x00;
+
+/// Supported hardware buttons. Every entry is a HID Consumer page usage that
+/// iOS's Indigo HID backend accepts (`idevice` `IndigoHidClient::send_button`
+/// forwards arbitrary `usagePage`/`usageCode` values). Brightness uses the
+/// USB HID Usage Tables Consumer page: 0x6F Brightness Increment and
+/// 0x70 Brightness Decrement.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ButtonDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub symbol: &'static str,
+    #[serde(skip)]
+    pub usage_page: u64,
+    #[serde(skip)]
+    pub usage_code: u64,
+    #[serde(skip)]
+    pub hold_ms: u64,
+}
+
+/// Hold times: Home 150 ms (agent-iphone), Lock 250 ms (go-ios
+/// `ios/hid/button.go`; 400 ms registered as a long press on the physical
+/// iPhone 15 and opened Siri), Siri 1200 ms (long press),
+/// idevice/pymobiledevice3 for the rest, and agent-iphone for the newer
+/// Action/Camera buttons.
+/// Mute uses 0x0C:0xE2 (idevice + pymobiledevice3 agree; agent-iphone lists
+/// 0x0B:0x2E for the telephony page). Brightness increment/decrement are the
+/// standard Consumer page usages 0x6F/0x70; a press steps the level once and
+/// repeated presses are sent as separate Indigo button down/up pairs.
+pub const BUTTONS: &[ButtonDef] = &[
+    ButtonDef { id: "home", label: "Home", symbol: "house", usage_page: 0x0C, usage_code: 0x40, hold_ms: 150 },
+    ButtonDef { id: "lock", label: "Side / Lock", symbol: "lock", usage_page: 0x0C, usage_code: 0x30, hold_ms: 250 },
+    ButtonDef { id: "volume_up", label: "Volume +", symbol: "speaker.plus", usage_page: 0x0C, usage_code: 0xE9, hold_ms: 80 },
+    ButtonDef { id: "volume_down", label: "Volume −", symbol: "speaker.minus", usage_page: 0x0C, usage_code: 0xEA, hold_ms: 80 },
+    ButtonDef { id: "mute", label: "Mute", symbol: "speaker.slash", usage_page: 0x0C, usage_code: 0xE2, hold_ms: 80 },
+    ButtonDef { id: "brightness_up", label: "Brightness +", symbol: "sun.max", usage_page: 0x0C, usage_code: 0x6F, hold_ms: 80 },
+    ButtonDef { id: "brightness_down", label: "Brightness −", symbol: "sun.min", usage_page: 0x0C, usage_code: 0x70, hold_ms: 80 },
+    ButtonDef { id: "siri", label: "Siri", symbol: "waveform", usage_page: 0x0C, usage_code: 0xCF, hold_ms: 1200 },
+    ButtonDef { id: "action", label: "Action", symbol: "button.programmable", usage_page: 0x0B, usage_code: 0x2D, hold_ms: 120 },
+    ButtonDef { id: "camera", label: "Camera Control", symbol: "camera", usage_page: 0xFF00, usage_code: 0x66, hold_ms: 100 },
+];
+
+pub fn button(id: &str) -> Option<&'static ButtonDef> {
+    BUTTONS.iter().find(|b| b.id == id)
+}
+
+/// `(major, minor)` from an Apple product string such as `iPhone16,2`.
+fn iphone_model(product_type: &str) -> Option<(u32, u32)> {
+    let rest = product_type.trim().strip_prefix("iPhone")?;
+    let (major, minor) = rest.split_once(',')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Whether the model physically has the given button.
+///
+/// Action Button: iPhone 15 Pro / Pro Max (`iPhone16,1`, `iPhone16,2`) and
+/// every iPhone 16 or newer (`iPhone17,x` and up, including 16e/17e).
+/// Camera Control: iPhone 16 / 17 / 18 models except the entry models
+/// iPhone 16e (`iPhone17,5`) and iPhone 17e (`iPhone18,5`), whose External
+/// Buttons list (Apple tech specs) has no Camera Control. Models without the
+/// hardware are hidden from the rail instead of sending HID usages the phone
+/// ignores.
+pub fn supports_button(product_type: &str, id: &str) -> bool {
+    let model = iphone_model(product_type);
+    match id {
+        "action" => model.is_some_and(|(major, minor)| major >= 17 || (major == 16 && minor <= 2)),
+        "camera" => {
+            model.is_some_and(|(major, _)| major >= 17)
+                && !matches!(product_type.trim(), "iPhone17,5" | "iPhone18,5")
+        }
+        _ => true,
+    }
+}
+
+/// Hardware buttons present on the paired model, in rail order.
+pub fn buttons_for(product_type: &str) -> Vec<&'static ButtonDef> {
+    BUTTONS
+        .iter()
+        .filter(|b| supports_button(product_type, b.id))
+        .collect()
+}
+
+/// Display geometry from `getdisplayinfo`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct DisplayInfo {
+    pub display_id: i64,
+    pub width: u32,
+    pub height: u32,
+    pub rotation: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DisplayCandidate {
+    id: i64,
+    width: u32,
+    height: u32,
+    rotation: i32,
+    external: bool,
+    active: bool,
+    lit: bool,
+    primary: bool,
+}
+
+fn value_i64(v: &plist::Value) -> Option<i64> {
+    v.as_signed_integer().or_else(|| v.as_unsigned_integer().and_then(|n| i64::try_from(n).ok()))
+}
+
+/// Rotation degrees to turn native-orientation frames upright
+/// (`pymobiledevice3` `_ORIENTATION_DEGREES`).
+pub fn rotation_degrees(orientation: &str) -> i32 {
+    match orientation {
+        "rot90" => 90,
+        "rot180" => 180,
+        "rot270" => -90,
+        _ => 0,
+    }
+}
+
+fn parse_display(value: &plist::Value) -> Option<DisplayInfo> {
+    let displays = value.as_dictionary()?.get("displays")?.as_array()?;
+    let mut candidates: Vec<DisplayCandidate> = Vec::new();
+    for entry in displays {
+        let Some(d) = entry.as_dictionary() else { continue };
+        let Some(id) = d.get("displayId").and_then(value_i64) else { continue };
+        let size = d
+            .get("currentMode")
+            .and_then(|m| m.as_dictionary())
+            .and_then(|m| m.get("size"))
+            .and_then(|s| s.as_array());
+        let (width, height) = match size {
+            Some(arr) if arr.len() >= 2 => {
+                let w = arr[0].as_real().unwrap_or(0.0).round();
+                let h = arr[1].as_real().unwrap_or(0.0).round();
+                if w > 0.0 && h > 0.0 {
+                    (w as u32, h as u32)
+                } else {
+                    (0, 0)
+                }
+            }
+            _ => (0, 0),
+        };
+        let orientation = d
+            .get("currentOrientation")
+            .and_then(|o| o.as_string())
+            .unwrap_or("rot0");
+        let external = d.get("external").and_then(|v| v.as_boolean()).unwrap_or(false);
+        let active = d.get("active").and_then(|v| v.as_boolean()).unwrap_or(false);
+        let backlight = d
+            .get("backlightState")
+            .and_then(|v| v.as_string())
+            .unwrap_or("off");
+        let primary = d.get("primary").and_then(|v| v.as_boolean()).unwrap_or(false);
+        candidates.push(DisplayCandidate {
+            id,
+            width,
+            height,
+            rotation: rotation_degrees(orientation),
+            external,
+            active,
+            lit: backlight != "off",
+            primary,
+        });
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Active built-in panel, else built-in with lit backlight, else primary,
+    // else the first entry (pymobiledevice3 `select_display`).
+    let picked = candidates
+        .iter()
+        .find(|c| !c.external && c.active)
+        .or_else(|| candidates.iter().find(|c| !c.external && c.lit))
+        .or_else(|| candidates.iter().find(|c| c.primary))
+        .or_else(|| candidates.first())?;
+    Some(DisplayInfo {
+        display_id: picked.id,
+        width: picked.width,
+        height: picked.height,
+        rotation: picked.rotation,
+    })
+}
+
+async fn device_info_client(session: &Session) -> Result<CoreDeviceServiceClient<idevice::tcp::handle::StreamHandle>, String> {
+    let port = session
+        .service_port(DEVICE_INFO_SERVICE)
+        .ok_or_else(|| format!("Layanan {DEVICE_INFO_SERVICE} tidak diiklankan iPhone."))?;
+    let mut adapter = session.adapter.clone();
+    let stream = adapter
+        .connect(port)
+        .await
+        .map_err(|e| format!("Koneksi deviceinfo gagal: {e}"))?;
+    CoreDeviceServiceClient::new(stream)
+        .await
+        .map_err(|e| format!("Handshake deviceinfo gagal: {e}"))
+}
+
+pub async fn query_display_info(session: &Session) -> Result<DisplayInfo, String> {
+    let mut client = device_info_client(session).await?;
+    let value = client
+        .invoke_with_plist(FEATURE_GET_DISPLAY_INFO, plist::Dictionary::new())
+        .await
+        .map_err(|e| format!("getdisplayinfo gagal: {e}"))?;
+    parse_display(&value).ok_or_else(|| "getdisplayinfo tidak memuat display aktif.".to_string())
+}
+
+/// US-layout ASCII to HID Keyboard/Keypad usage + Shift flag.
+pub fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
+    Some(match c {
+        'a'..='z' => (0x04 + (c as u64 - 'a' as u64), false),
+        'A'..='Z' => (0x04 + (c as u64 - 'A' as u64), true),
+        '1'..='9' => (0x1E + (c as u64 - '1' as u64), false),
+        '0' => (0x27, false),
+        '\n' => (0x28, false),
+        '\t' => (0x2B, false),
+        ' ' => (0x2C, false),
+        '!' => (0x1E, true),
+        '@' => (0x1F, true),
+        '#' => (0x20, true),
+        '$' => (0x21, true),
+        '%' => (0x22, true),
+        '^' => (0x23, true),
+        '&' => (0x24, true),
+        '*' => (0x25, true),
+        '(' => (0x26, true),
+        ')' => (0x27, true),
+        '-' => (0x2D, false),
+        '_' => (0x2D, true),
+        '=' => (0x2E, false),
+        '+' => (0x2E, true),
+        '[' => (0x2F, false),
+        '{' => (0x2F, true),
+        ']' => (0x30, false),
+        '}' => (0x30, true),
+        '\\' => (0x31, false),
+        '|' => (0x31, true),
+        ';' => (0x33, false),
+        ':' => (0x33, true),
+        '\'' => (0x34, false),
+        '"' => (0x34, true),
+        '`' => (0x35, false),
+        '~' => (0x35, true),
+        ',' => (0x36, false),
+        '<' => (0x36, true),
+        '.' => (0x37, false),
+        '>' => (0x37, true),
+        '/' => (0x38, false),
+        '?' => (0x38, true),
+        _ => return None,
+    })
+}
+
+/// Named key or hexadecimal/decimal HID keyboard usage.
+pub fn parse_key(name: &str) -> Option<u64> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "return" | "enter" => Some(0x28),
+        "esc" | "escape" => Some(0x29),
+        "backspace" => Some(0x2A),
+        "delete" | "del" => Some(0x4C),
+        "tab" => Some(0x2B),
+        "space" => Some(0x2C),
+        "right" => Some(0x4F),
+        "left" => Some(0x50),
+        "down" => Some(0x51),
+        "up" => Some(0x52),
+        "home" => Some(0x4A),
+        "end" => Some(0x4D),
+        "pageup" => Some(0x4B),
+        "pagedown" => Some(0x4E),
+        other => {
+            let raw = other.strip_prefix("0x").unwrap_or(other);
+            u64::from_str_radix(raw, 16).ok().filter(|u| *u <= 0xFF)
+        }
+    }
+}
+
+/// Outcome of a typed string: how many characters were sent and skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeReport {
+    pub typed: usize,
+    pub skipped: usize,
+}
+
+/// Live Indigo HID connection plus touch-state bookkeeping.
+pub struct Hid {
+    client: IndigoHidClient<Box<dyn ReadWrite>>,
+    touching: Option<(f64, f64)>,
+}
+
+const INDIGO_SERVICE: &str = "com.apple.coredevice.hid.indigo";
+
+impl Hid {
+    pub async fn connect(session: &Session) -> Result<Self, String> {
+        let port = session
+            .service_port(INDIGO_SERVICE)
+            .ok_or_else(|| format!("Layanan {INDIGO_SERVICE} tidak diiklankan iPhone."))?;
+        let mut adapter = session.adapter.clone();
+        let stream = adapter
+            .connect(port)
+            .await
+            .map_err(|e| format!("Koneksi HID Indigo gagal: {e}"))?;
+        let boxed: Box<dyn ReadWrite> = Box::new(stream);
+        let client = <IndigoHidClient<Box<dyn ReadWrite>> as idevice::RsdService>::from_stream(
+            boxed,
+        )
+        .await
+        .map_err(|e| format!("Layanan HID Indigo tidak tersedia: {e}"))?;
+        Ok(Self { client, touching: None })
+    }
+
+    async fn key(&mut self, usage: u64, shift: bool) -> Result<(), String> {
+        if shift {
+            self.client
+                .send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down)
+                .await
+                .map_err(|e| format!("Shift down gagal: {e}"))?;
+        }
+        self.client
+            .send_keyboard(usage, ButtonState::Down)
+            .await
+            .map_err(|e| format!("Tombol down gagal: {e}"))?;
+        tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
+        self.client
+            .send_keyboard(usage, ButtonState::Up)
+            .await
+            .map_err(|e| format!("Tombol up gagal: {e}"))?;
+        if shift {
+            self.client
+                .send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up)
+                .await
+                .map_err(|e| format!("Shift up gagal: {e}"))?;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
+        Ok(())
+    }
+
+    pub async fn type_text(&mut self, text: &str) -> Result<TypeReport, String> {
+        let mut report = TypeReport { typed: 0, skipped: 0 };
+        for ch in text.chars() {
+            match ascii_to_usage(ch) {
+                Some((usage, shift)) => {
+                    self.key(usage, shift).await?;
+                    report.typed += 1;
+                }
+                None => report.skipped += 1,
+            }
+        }
+        Ok(report)
+    }
+
+    pub async fn press_named_key(&mut self, name: &str) -> Result<(), String> {
+        let usage = parse_key(name).ok_or_else(|| format!("Tombol keyboard tidak dikenal: {name}"))?;
+        self.key(usage, false).await
+    }
+
+    pub async fn press_button(&mut self, id: &str) -> Result<(), String> {
+        let def = button(id).ok_or_else(|| format!("Tombol hardware tidak didukung: {id}"))?;
+        self.client
+            .send_button(def.usage_page, def.usage_code, ButtonState::Down)
+            .await
+            .map_err(|e| format!("Tombol {} down gagal: {e}", def.label))?;
+        tokio::time::sleep(std::time::Duration::from_millis(def.hold_ms)).await;
+        self.client
+            .send_button(def.usage_page, def.usage_code, ButtonState::Up)
+            .await
+            .map_err(|e| format!("Tombol {} up gagal: {e}", def.label))
+    }
+
+    /// One keep-awake pulse for the duration of an active clipboard sync.
+    pub async fn keep_awake_pulse(&mut self) -> Result<(), String> {
+        self.client
+            .send_button(KEEP_AWAKE_USAGE_PAGE, KEEP_AWAKE_USAGE_CODE, ButtonState::Down)
+            .await
+            .map_err(|e| format!("Keep-awake down gagal: {e}"))?;
+        self.client
+            .send_button(KEEP_AWAKE_USAGE_PAGE, KEEP_AWAKE_USAGE_CODE, ButtonState::Up)
+            .await
+            .map_err(|e| format!("Keep-awake up gagal: {e}"))
+    }
+
+    async fn digitizer(&mut self, x: f64, y: f64, event: DigitizerEventType) -> Result<(), String> {
+        let x = x.clamp(0.0, 1.0);
+        let y = y.clamp(0.0, 1.0);
+        self.client
+            .send_digitizer((x, y), None, event, DigitizerEdge::None, DigitizerTarget::MainScreen)
+            .await
+            .map_err(|e| format!("Event sentuh gagal: {e}"))
+    }
+
+    /// `action` is `down`, `move`, or `up`; x/y are normalized 0..1 in the
+    /// device buffer's orientation.
+    pub async fn pointer(&mut self, action: &str, x: f64, y: f64) -> Result<(), String> {
+        match action {
+            "down" => {
+                if let Some((px, py)) = self.touching.take() {
+                    let _ = self.digitizer(px, py, DigitizerEventType::End).await;
+                }
+                self.digitizer(x, y, DigitizerEventType::Start).await?;
+                self.touching = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+                Ok(())
+            }
+            "move" => {
+                if self.touching.is_none() {
+                    return Ok(());
+                }
+                self.touching = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+                self.digitizer(x, y, DigitizerEventType::Position).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                Ok(())
+            }
+            "up" => {
+                if self.touching.take().is_none() {
+                    return Ok(());
+                }
+                self.digitizer(x, y, DigitizerEventType::End).await
+            }
+            other => Err(format!("Aksi pointer tidak dikenal: {other}")),
+        }
+    }
+
+    async fn home_press(&mut self, hold_ms: u64) -> Result<(), String> {
+        self.client
+            .send_button(HOME_USAGE_PAGE, HOME_USAGE_CODE, ButtonState::Down)
+            .await
+            .map_err(|e| format!("Home down gagal: {e}"))?;
+        tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+        self.client
+            .send_button(HOME_USAGE_PAGE, HOME_USAGE_CODE, ButtonState::Up)
+            .await
+            .map_err(|e| format!("Home up gagal: {e}"))
+    }
+
+    /// Wake the display with a long Home press, click Home on the lit lock
+    /// screen to raise the authentication sheet (agent-iphone `unlock.rs`),
+    /// then type the password/PIN and Return without touching the screen.
+    /// Media stream must already be active (HID auth gate).
+    pub async fn unlock(&mut self, secret: &str) -> Result<String, String> {
+        self.home_press(UNLOCK_WAKE_MS).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(UNLOCK_WAKE_SETTLE_MS)).await;
+        self.home_press(UNLOCK_CLICK_MS).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(UNLOCK_PROMPT_SETTLE_MS)).await;
+        if secret.is_empty() {
+            return Ok("Layar dibangunkan. Tidak ada PIN/password tersimpan untuk membuka kunci.".to_string());
+        }
+        let report = self.type_text(secret).await?;
+        self.key(KEY_RETURN, false).await?;
+        if report.skipped > 0 {
+            return Ok(format!(
+                "Kunci dikirim ({} karakter, {} karakter non-ASCII dilewati). Periksa layar iPhone.",
+                report.typed, report.skipped
+            ));
+        }
+        Ok(format!("Kunci dikirim ({} karakter) lalu Return. Periksa layar iPhone.", report.typed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keymap_covers_letters_digits_and_shifted_symbols() {
+        assert_eq!(ascii_to_usage('a'), Some((0x04, false)));
+        assert_eq!(ascii_to_usage('z'), Some((0x1D, false)));
+        assert_eq!(ascii_to_usage('A'), Some((0x04, true)));
+        assert_eq!(ascii_to_usage('1'), Some((0x1E, false)));
+        assert_eq!(ascii_to_usage('0'), Some((0x27, false)));
+        assert_eq!(ascii_to_usage('?'), Some((0x38, true)));
+        assert_eq!(ascii_to_usage('\n'), Some((0x28, false)));
+        assert_eq!(ascii_to_usage('é'), None);
+        assert_eq!(ascii_to_usage('€'), None);
+    }
+
+    #[test]
+    fn named_keys_and_hex_usages_parse() {
+        assert_eq!(parse_key("return"), Some(0x28));
+        assert_eq!(parse_key("BackSpace"), Some(0x2A));
+        assert_eq!(parse_key("0x52"), Some(0x52));
+        assert_eq!(parse_key("nope"), None);
+        assert_eq!(parse_key("0x100"), None);
+    }
+
+    #[test]
+    fn buttons_are_unique_and_have_hold_times() {
+        let mut ids: Vec<&str> = BUTTONS.iter().map(|b| b.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), BUTTONS.len());
+        assert!(BUTTONS.iter().all(|b| b.hold_ms >= 50));
+        assert!(button("home").is_some());
+        let up = button("brightness_up").unwrap();
+        let down = button("brightness_down").unwrap();
+        assert_eq!((up.usage_page, up.usage_code), (0x0C, 0x6F));
+        assert_eq!((down.usage_page, down.usage_code), (0x0C, 0x70));
+        assert_eq!(button("home").unwrap().usage_code, 0x40);
+        assert_eq!(button("lock").unwrap().usage_code, 0x30);
+        assert_eq!(button("lock").unwrap().hold_ms, 250);
+        assert_eq!(button("volume_up").unwrap().usage_code, 0xE9);
+        assert_eq!(button("volume_down").unwrap().usage_code, 0xEA);
+        assert_eq!(button("mute").unwrap().usage_code, 0xE2);
+        assert_eq!(button("siri").unwrap().usage_code, 0xCF);
+        assert_eq!(button("action").unwrap().usage_code, 0x2D);
+        assert_eq!(button("camera").unwrap().usage_code, 0x66);
+        assert!(button("brightness").is_none());
+    }
+
+    #[test]
+    fn hardware_buttons_follow_model_capabilities() {
+        let ids = |p: &str| -> Vec<&'static str> { buttons_for(p).into_iter().map(|b| b.id).collect() };
+        assert!(!ids("iPhone15,5").contains(&"action"));
+        assert!(!ids("iPhone15,5").contains(&"camera"));
+        assert!(ids("iPhone15,5").contains(&"siri"));
+        assert!(ids("iPhone16,1").contains(&"action"));
+        assert!(!ids("iPhone16,1").contains(&"camera"));
+        assert!(ids("iPhone16,2").contains(&"action"));
+        assert!(ids("iPhone17,1").contains(&"action"));
+        assert!(ids("iPhone17,1").contains(&"camera"));
+        assert!(ids("iPhone17,5").contains(&"action"));
+        assert!(!ids("iPhone17,5").contains(&"camera"));
+        assert!(ids("iPhone18,5").contains(&"action"));
+        assert!(!ids("iPhone18,5").contains(&"camera"));
+        assert!(ids("iPhone18,4").contains(&"camera"));
+        assert!(!ids("").contains(&"action"));
+        assert!(!ids("iPad13,1").contains(&"camera"));
+        assert_eq!(buttons_for("iPhone15,5").len(), BUTTONS.len() - 2);
+        assert_eq!(ids("iPhone16e"), ids(""));
+        assert_eq!(buttons_for("iPhone17,5").len(), BUTTONS.len() - 1);
+        assert_eq!(buttons_for("iPhone17,1").len(), BUTTONS.len());
+    }
+
+    #[test]
+    fn rotation_matches_reference_map() {
+        assert_eq!(rotation_degrees("rot0"), 0);
+        assert_eq!(rotation_degrees("rot90"), 90);
+        assert_eq!(rotation_degrees("rot180"), 180);
+        assert_eq!(rotation_degrees("rot270"), -90);
+        assert_eq!(rotation_degrees("weird"), 0);
+    }
+
+    #[test]
+    fn display_selection_prefers_active_builtin_then_primary() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>displays</key><array>
+<dict><key>displayId</key><integer>3</integer><key>external</key><true/><key>active</key><true/><key>currentMode</key><dict><key>size</key><array><integer>1920</integer><integer>1080</integer></array></dict><key>currentOrientation</key><string>rot0</string></dict>
+<dict><key>displayId</key><integer>1</integer><key>external</key><false/><key>active</key><false/><key>primary</key><true/><key>currentMode</key><dict><key>size</key><array><real>1179.0</real><real>2556.0</real></array></dict><key>currentOrientation</key><string>rot90</string></dict>
+</array></dict></plist>"#;
+        let value = plist::Value::from_reader_xml(xml.as_bytes()).unwrap();
+        let info = parse_display(&value).unwrap();
+        assert_eq!(info.display_id, 1);
+        assert_eq!(info.width, 1179);
+        assert_eq!(info.height, 2556);
+        assert_eq!(info.rotation, 90);
+    }
+}

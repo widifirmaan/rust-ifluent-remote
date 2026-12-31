@@ -1,0 +1,52 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod clipboard;
+mod config;
+mod device;
+mod display;
+mod files;
+mod hevc;
+mod input;
+mod logging;
+mod pasteboard;
+mod paths;
+mod swdecode;
+mod ui;
+mod vault;
+mod video;
+mod win;
+
+use config::ConfigStore;
+use paths::AppPaths;
+use vault::Vault;
+use video::VideoBus;
+
+fn main() {
+    if let Err(message) = bootstrap() {
+        win::message_box_error("iFluent Remote", &message);
+        std::process::exit(1);
+    }
+}
+
+fn bootstrap() -> Result<(), String> {
+    let paths = AppPaths::init()?;
+    // Child processes (shell helpers, IDE tools) inherit TEMP/TMP; point
+    // both at data/tmp before anything spawns so scratch stays inside data/.
+    std::env::set_var("TEMP", &paths.tmp);
+    std::env::set_var("TMP", &paths.tmp);
+    logging::init(&paths.log_file())?;
+    tracing::info!("iFluent Remote starting from {}", paths.exe_dir.display());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("ifluent")
+        .build()
+        .map_err(|e| format!("Gagal membuat runtime async: {e}"))?;
+
+    let video = VideoBus::new();
+    let vault = Vault::open(paths.clone())?;
+    let config = ConfigStore::open(paths.clone())?;
+
+    ui::run(paths, runtime, video, config, std::sync::Arc::new(vault));
+}
