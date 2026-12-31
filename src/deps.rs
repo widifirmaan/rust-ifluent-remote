@@ -14,28 +14,52 @@
 //!   CLI talks to (`Tailscale.Tailscale`). Login still requires the user; an
 //!   unattended install cannot join a tailnet.
 //!
-//! Both packages are installed once at launch through winget when missing. A
-//! failure (no winget, declined UAC, offline PC) is logged and never blocks the
-//! app; the next launch retries automatically because detection is stateless.
+//! Both packages are installed once at launch through winget when missing.
+//! winget is launched elevated (`runas`) so Windows shows the UAC prompt; if
+//! the prompt is declined the install is retried every `UAC_RETRY_DELAY`
+//! until it is approved, the prerequisite becomes ready, or the app exits.
+//! Other failures (no winget, offline PC, winget non-zero exit) are logged and
+//! never block the app; the next launch retries automatically because
+//! detection is stateless.
 
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
 };
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const USBMUXD_PORT: u16 = 27015;
 const USBMUXD_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-const SERVICE_POLL_STEP: Duration = Duration::from_millis(250);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 const POST_INSTALL_ATTEMPTS: u32 = 10;
 const POST_INSTALL_WAIT: Duration = Duration::from_secs(1);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Pause between UAC prompts after the user pressed "No"; continuous retry
+/// would otherwise stack consent dialogs faster than they can be dismissed.
+const UAC_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Log the first declined prompt and then at most once every this many
+/// retries so a long refusal streak does not flood the log file.
+const UAC_LOG_EVERY: u32 = 15;
+
+/// Failure modes of one elevated winget attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    /// The user dismissed the UAC prompt (ShellExecuteExW `ERROR_CANCELLED`).
+    /// The caller prompts again forever until the install is approved.
+    UacDeclined,
+    /// Any other launch error, timeout, or non-zero winget exit code.
+    Failed(String),
+}
 
 const APPLE_SERVICE: &str = "Apple Mobile Device Service";
 const TAILSCALE_SERVICE: &str = "Tailscale";
@@ -94,6 +118,66 @@ pub fn install_args(prereq: Prereq) -> Vec<String> {
         "--accept-source-agreements".into(),
         "--disable-interactivity".into(),
     ]
+}
+
+/// Quotes one argument using the `CommandLineToArgvW` rules: backslashes
+/// before a quote are doubled, and a trailing backslash run is doubled so the
+/// closing quote is not escaped.
+pub fn quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".into();
+    }
+    if !arg.contains([' ', '\t', '"']) {
+        return arg.into();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Single `lpParameters` string passed to elevated winget.
+pub fn build_parameters(prereq: Prereq) -> String {
+    install_args(prereq)
+        .iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Maps the `GetLastError()` returned when `ShellExecuteExW` fails.
+pub fn classify_shell_error(code: u32) -> InstallError {
+    if code == ERROR_CANCELLED {
+        InstallError::UacDeclined
+    } else {
+        InstallError::Failed(format!("ShellExecuteExW gagal (kode {code})"))
+    }
+}
+
+/// Maps winget's process exit code (`None` means still running/unknown).
+pub fn classify_exit_code(code: Option<u32>) -> Result<(), InstallError> {
+    match code {
+        Some(0) => Ok(()),
+        Some(c) => Err(InstallError::Failed(format!("winget keluar dengan status {c}"))),
+        None => Err(InstallError::Failed("kode keluar winget tidak tersedia".into())),
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -162,46 +246,67 @@ pub fn winget_executable() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn wait_for_exit(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::ExitStatus, String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(SERVICE_POLL_STEP),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("winget tidak selesai dalam {} detik", timeout.as_secs()));
-            }
-            Err(e) => return Err(format!("gagal menunggu winget: {e}")),
+/// Launches `winget install` elevated through `ShellExecuteExW` (`runas`, so
+/// Windows shows the UAC consent dialog on the secure desktop), waits up to
+/// `INSTALL_TIMEOUT` for it to exit, and checks its exit code. A declined UAC
+/// prompt surfaces as `InstallError::UacDeclined`; callers retry it.
+pub fn install_elevated(prereq: Prereq, winget: &Path) -> Result<(), InstallError> {
+    let verb = wide("runas");
+    let file = wide(&winget.to_string_lossy());
+    let params = wide(&build_parameters(prereq));
+    // SAFETY: SHELLEXECUTEINFOW is zero-initialized, cbSize is set, and all
+    // string pointers reference live NUL-terminated buffers for the call.
+    // hProcess (when non-null) is closed on every path below.
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.hwnd = std::ptr::null_mut();
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        if ShellExecuteExW(&mut info) == 0 {
+            let code = GetLastError();
+            return Err(classify_shell_error(code));
         }
-    }
-}
-
-/// Installs one missing prerequisite through winget and waits, bounded, for it
-/// to exit. The return value is only an exit-status check; callers verify
-/// readiness separately because a fresh install may take time to start.
-pub fn install(prereq: Prereq, winget: &PathBuf) -> Result<(), String> {
-    let mut child = Command::new(winget)
-        .args(install_args(prereq))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("gagal menjalankan winget untuk {}: {e}", prereq.label()))?;
-    let status = wait_for_exit(&mut child, INSTALL_TIMEOUT)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "winget keluar dengan status {} saat memasang {}",
-            status.code().map_or_else(|| "?".into(), |c| c.to_string()),
-            prereq.label()
-        ))
+        if info.hProcess.is_null() {
+            return Err(InstallError::Failed(format!(
+                "proses winget untuk {} tidak mengembalikan handle",
+                prereq.label()
+            )));
+        }
+        let wait = WaitForSingleObject(info.hProcess, INSTALL_TIMEOUT.as_millis() as u32);
+        if wait == WAIT_TIMEOUT {
+            CloseHandle(info.hProcess);
+            return Err(InstallError::Failed(format!(
+                "winget untuk {} tidak selesai dalam {} detik",
+                prereq.label(),
+                INSTALL_TIMEOUT.as_secs()
+            )));
+        }
+        if wait != WAIT_OBJECT_0 {
+            CloseHandle(info.hProcess);
+            return Err(InstallError::Failed(format!(
+                "menunggu winget untuk {} gagal (kode tunggu {wait})",
+                prereq.label()
+            )));
+        }
+        let mut exit_code: u32 = 0;
+        let got = GetExitCodeProcess(info.hProcess, &mut exit_code);
+        CloseHandle(info.hProcess);
+        if got == 0 {
+            return Err(InstallError::Failed(format!(
+                "kode keluar winget untuk {} tidak bisa dibaca",
+                prereq.label()
+            )));
+        }
+        classify_exit_code(Some(exit_code)).map_err(|e| match e {
+            InstallError::Failed(message) => {
+                InstallError::Failed(format!("{message} saat memasang {}", prereq.label()))
+            }
+            InstallError::UacDeclined => InstallError::UacDeclined,
+        })
     }
 }
 
@@ -231,8 +336,36 @@ pub fn ensure_dependencies() -> Vec<String> {
     };
     let mut failed = Vec::new();
     for prereq in missing {
-        tracing::info!("memasang dependensi {} lewat winget...", prereq.label());
-        match install(prereq, &winget) {
+        if prereq_ready(prereq) {
+            continue;
+        }
+        tracing::info!(
+            "memasang dependensi {} lewat winget (minta izin UAC)...",
+            prereq.label()
+        );
+        let mut declined_attempts: u32 = 0;
+        let installed = loop {
+            if prereq_ready(prereq) {
+                break Ok(());
+            }
+            match install_elevated(prereq, &winget) {
+                Ok(()) => break Ok(()),
+                Err(InstallError::UacDeclined) => {
+                    if declined_attempts.is_multiple_of(UAC_LOG_EVERY) {
+                        tracing::info!(
+                            "izin UAC ditolak untuk {}; menanyakan lagi tiap {} detik (percobaan {})",
+                            prereq.label(),
+                            UAC_RETRY_DELAY.as_secs(),
+                            declined_attempts + 1
+                        );
+                    }
+                    declined_attempts = declined_attempts.saturating_add(1);
+                    std::thread::sleep(UAC_RETRY_DELAY);
+                }
+                Err(InstallError::Failed(message)) => break Err(message),
+            }
+        };
+        match installed {
             Ok(()) => {
                 let mut ready = false;
                 for _ in 0..POST_INSTALL_ATTEMPTS {
@@ -251,8 +384,8 @@ pub fn ensure_dependencies() -> Vec<String> {
                     );
                 }
             }
-            Err(e) => {
-                tracing::warn!("pemasangan dependensi gagal: {e}");
+            Err(message) => {
+                tracing::warn!("pemasangan dependensi {} gagal: {message}", prereq.label());
                 failed.push(prereq.label().to_string());
             }
         }
@@ -306,5 +439,50 @@ mod tests {
             assert!(args.contains(&"--accept-source-agreements".to_string()));
             assert!(args.contains(&"--disable-interactivity".to_string()));
         }
+    }
+
+    #[test]
+    fn quoting_follows_windows_command_line_rules() {
+        assert_eq!(quote_arg("plain"), "plain");
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(quote_arg("C:\\Program Files\\App"), "\"C:\\Program Files\\App\"");
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_arg("C:\\dir with space\\"), "\"C:\\dir with space\\\\\"");
+        assert_eq!(quote_arg("a\\\\\"b"), "\"a\\\\\\\\\\\"b\"");
+    }
+
+    #[test]
+    fn parameters_keep_every_winget_flag() {
+        for prereq in [Prereq::AppleUsbmux, Prereq::Tailscale] {
+            let params = build_parameters(prereq);
+            let tokens: Vec<&str> = params.split(' ').collect();
+            let expected = install_args(prereq);
+            assert_eq!(tokens.len(), expected.len());
+            for (got, want) in tokens.iter().zip(expected.iter()) {
+                assert_eq!(got.trim_matches('"'), want);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_uac_is_classified_for_retry() {
+        assert_eq!(classify_shell_error(ERROR_CANCELLED), InstallError::UacDeclined);
+        assert!(matches!(
+            classify_shell_error(5),
+            InstallError::Failed(_)
+        ));
+        assert_eq!(UAC_RETRY_DELAY, Duration::from_secs(2));
+        assert_eq!(UAC_LOG_EVERY, 15);
+    }
+
+    #[test]
+    fn exit_codes_only_zero_is_success() {
+        assert_eq!(classify_exit_code(Some(0)), Ok(()));
+        assert!(matches!(classify_exit_code(Some(1)), Err(InstallError::Failed(_))));
+        assert!(matches!(
+            classify_exit_code(Some(0x8A15_0001)),
+            Err(InstallError::Failed(_))
+        ));
+        assert!(matches!(classify_exit_code(None), Err(InstallError::Failed(_))));
     }
 }
