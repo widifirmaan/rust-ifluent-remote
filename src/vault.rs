@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::Mutex;
 
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -88,7 +89,7 @@ impl std::error::Error for VaultError {}
 
 pub struct Vault {
     paths: AppPaths,
-    key: [u8; KEY_LEN],
+    key: Mutex<[u8; KEY_LEN]>,
 }
 
 impl Vault {
@@ -114,7 +115,31 @@ impl Vault {
                 .map_err(|e| format!("Cannot create {}: {e}", key_path.display()))?;
             key
         };
-        Ok(Self { paths, key })
+        Ok(Self {
+            paths,
+            key: Mutex::new(key),
+        })
+    }
+
+    /// Generates a fresh encryption key and removes `secrets.enc`. Called
+    /// after a re-pair wipe so old pairing records and unlock credentials can
+    /// never be read again, even if a stale ciphertext file reappears.
+    pub fn reset(&self) -> Result<(), String> {
+        let mut key = [0u8; KEY_LEN];
+        rand::rng().fill_bytes(&mut key);
+        let key_path = self.paths.key_file();
+        self.paths
+            .write_atomic(&key_path, &key)
+            .map_err(|e| format!("Cannot write {}: {e}", key_path.display()))?;
+        *self.key.lock().unwrap() = key;
+        match fs::remove_file(self.paths.secrets_file()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "Cannot remove {}: {e}",
+                self.paths.secrets_file().display()
+            )),
+        }
     }
 
     pub fn load(&self) -> Result<Secrets, VaultError> {
@@ -127,7 +152,8 @@ impl Vault {
             return Err(VaultError::Corrupt);
         }
         let nonce = XNonce::from_slice(&raw[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
-        let cipher = XChaCha20Poly1305::new((&self.key).into());
+        let key = *self.key.lock().unwrap();
+        let cipher = XChaCha20Poly1305::new((&key).into());
         let plain = cipher
             .decrypt(nonce, &raw[MAGIC.len() + NONCE_LEN..])
             .map_err(|_| VaultError::Crypto)?;
@@ -139,7 +165,8 @@ impl Vault {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
-        let cipher = XChaCha20Poly1305::new((&self.key).into());
+        let key = *self.key.lock().unwrap();
+        let cipher = XChaCha20Poly1305::new((&key).into());
         let sealed = cipher.encrypt(nonce, plain.as_ref()).map_err(|_| VaultError::Crypto)?;
         let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
         out.extend_from_slice(MAGIC);
@@ -218,6 +245,23 @@ mod tests {
         raw[last] ^= 0x40;
         fs::write(paths.secrets_file(), &raw).unwrap();
         assert!(matches!(vault.load(), Err(VaultError::Crypto)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_replaces_key_and_removes_secrets() {
+        let dir = scratch("reset");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths.clone()).unwrap();
+        vault.save(&sample()).unwrap();
+        let old_key = fs::read(paths.key_file()).unwrap();
+        vault.reset().unwrap();
+        assert!(!paths.secrets_file().exists());
+        assert_ne!(fs::read(paths.key_file()).unwrap(), old_key);
+        assert_eq!(vault.load().unwrap().unlock_secret(), None);
+        drop(vault);
+        let reopened = Vault::open(paths).unwrap();
+        assert_eq!(reopened.load().unwrap().rp_pairing(), None);
         let _ = fs::remove_dir_all(dir);
     }
 

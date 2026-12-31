@@ -99,6 +99,20 @@ impl ConfigStore {
         Ok(self.get())
     }
 
+    /// Restores defaults with a brand-new host identity and writes them to
+    /// `settings.json`. Used by re-pair after `data/` has been wiped.
+    pub fn reset(&self) -> Result<Settings, String> {
+        {
+            let mut guard = self.inner.lock().unwrap();
+            *guard = Settings {
+                host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+                ..Settings::default()
+            };
+        }
+        self.persist()?;
+        Ok(self.get())
+    }
+
     fn persist(&self) -> Result<(), String> {
         let settings = self.get();
         let mut raw = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
@@ -158,6 +172,36 @@ mod tests {
         assert_eq!(s.udid, "00008110-0011223344556677");
         assert!(s.wizard_done);
         assert!(!s.clipboard_sync);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_replaces_identity_and_clears_pairing_fields() {
+        let dir = scratch("reset");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let store = ConfigStore::open(paths.clone()).unwrap();
+        let old_host = store.get().host_id;
+        store
+            .update(|s| {
+                s.udid = "00008110-0011223344556677".into();
+                s.device_name = "iPhone".into();
+                s.wizard_done = true;
+                s.tailscale_ip = "100.64.0.2".into();
+                s.idle_seconds = 0;
+                s.clipboard_sync = false;
+            })
+            .unwrap();
+        let fresh = store.reset().unwrap();
+        assert_eq!(fresh.host_id.len(), 36);
+        assert_ne!(fresh.host_id, old_host);
+        assert!(fresh.udid.is_empty());
+        assert!(!fresh.wizard_done);
+        assert_eq!(fresh.idle_seconds, DEFAULT_IDLE_SECONDS);
+        assert!(fresh.clipboard_sync);
+        drop(store);
+        let reopened = ConfigStore::open(paths).unwrap();
+        assert_eq!(reopened.get().host_id, fresh.host_id);
+        assert!(reopened.get().udid.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

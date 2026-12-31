@@ -38,13 +38,21 @@ impl AppPaths {
             ddi: data.join("ddi"),
             data,
         };
+        paths.create_dirs()?;
+        paths.probe_writable()?;
+        Ok(paths)
+    }
+
+    /// Recreates the fixed directory tree under `data/`. Used at startup and
+    /// after a re-pair wipe; safe to call when the directories already exist.
+    pub fn create_dirs(&self) -> Result<(), String> {
         for dir in [
-            &paths.data,
-            &paths.logs,
-            &paths.clipboard,
-            &paths.tmp,
-            &paths.tools,
-            &paths.ddi,
+            &self.data,
+            &self.logs,
+            &self.clipboard,
+            &self.tmp,
+            &self.tools,
+            &self.ddi,
         ] {
             fs::create_dir_all(dir).map_err(|e| {
                 format!(
@@ -53,8 +61,44 @@ impl AppPaths {
                 )
             })?;
         }
-        paths.probe_writable()?;
-        Ok(paths)
+        Ok(())
+    }
+
+    /// Removes every file and folder under `data/` (settings, pairing secrets,
+    /// key, clipboard scratch, logs, cached tools and DDI) and rebuilds the
+    /// empty directory tree. The caller must close the open log handle first;
+    /// on Windows an open file cannot be unlinked.
+    pub fn wipe_data(&self) -> Result<(), String> {
+        let mut first_error: Option<String> = None;
+        if self.data.is_dir() {
+            let entries = fs::read_dir(&self.data)
+                .map_err(|e| format!("Cannot list {}: {e}", self.data.display()))?;
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        first_error.get_or_insert(format!("Cannot read data entry: {e}"));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let result = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if let Err(e) = result {
+                    first_error.get_or_insert(format!("Cannot remove {}: {e}", path.display()));
+                }
+            }
+        }
+        // Recreate the tree even after a partial failure so the app can keep
+        // logging and persist a fresh settings/key pair instead of dying.
+        self.create_dirs()?;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn probe_writable(&self) -> Result<(), String> {
@@ -147,6 +191,28 @@ mod tests {
         assert!(paths.tools.is_dir());
         assert!(paths.ddi.is_dir());
         assert!(fs::read_dir(&paths.tmp).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wipe_data_removes_files_and_recreates_the_tree() {
+        let dir = scratch("wipe");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        fs::write(paths.settings_file(), b"{}").unwrap();
+        fs::write(paths.key_file(), b"key").unwrap();
+        fs::write(paths.clipboard.join("tmp.bin"), b"clip").unwrap();
+        fs::create_dir_all(paths.tools.join("nested")).unwrap();
+        fs::write(paths.tools.join("nested").join("tool.exe"), b"x").unwrap();
+        fs::write(dir.join("keep.txt"), b"outside").unwrap();
+        paths.wipe_data().unwrap();
+        assert!(!paths.settings_file().exists());
+        assert!(!paths.key_file().exists());
+        assert!(!paths.clipboard.join("tmp.bin").exists());
+        assert!(!paths.tools.join("nested").exists());
+        for d in [&paths.data, &paths.logs, &paths.clipboard, &paths.tmp, &paths.tools, &paths.ddi] {
+            assert!(d.is_dir());
+        }
+        assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"outside");
         let _ = fs::remove_dir_all(dir);
     }
 

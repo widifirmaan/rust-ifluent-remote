@@ -24,6 +24,7 @@ use crate::device::{
 };
 use crate::display::{self, MediaEvent, MediaHandle};
 use crate::input::{self, Hid};
+use crate::logging;
 use crate::vault::{encode_b64, Vault};
 use crate::video::VideoBus;
 
@@ -1279,11 +1280,61 @@ impl Engine {
             }
             "repair" => {
                 self.cable_modal_open = false;
-                let udid = self.config.get().udid;
-                self.start_pair(PairPurpose::Repair, Some(udid).filter(|u| !u.is_empty()));
+                self.wipe_and_restart_wizard().await;
             }
             _ => {}
         }
+    }
+
+    /// Re-pair from the cable modal: stop the live session cleanly, delete
+    /// everything under `data/` (old pairing, secrets, key, clipboard scratch,
+    /// logs, cached tools and DDI), generate a fresh host identity/key, and
+    /// reopen the wizard at step 1. The next pairing runs against a clean
+    /// slate instead of mixing old and new pairing records.
+    async fn wipe_and_restart_wizard(&mut self) {
+        self.pair_cancel.store(true, Ordering::Relaxed);
+        self.pair_running = false;
+        self.prepare_running = false;
+        self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+        self.wizard_paired = false;
+        self.wizard_ready = false;
+        self.cable_modal_open = false;
+        self.cable_present = false;
+        self.reconnect_at = None;
+        self.backoff_attempt = 0;
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        match state {
+            State::Connecting { task } => task.abort(),
+            State::Active(active) => teardown(*active).await,
+            State::Idle => {}
+        }
+        self.drain_media_events();
+        self.emit("media_state", json!({ "running": false, "reason": "disconnected" }));
+        self.emit(
+            "disconnected",
+            json!({ "reason": "Data pairing dihapus. Jalankan wizard ulang lewat USB." }),
+        );
+
+        logging::detach();
+        let wipe = self.config.paths().wipe_data();
+        if let Err(e) = &wipe {
+            tracing::error!("wipe data gagal sebagian: {e}");
+            self.notice("error", format!("Gagal menghapus sebagian data/: {e}"));
+        }
+        if let Err(e) = self.config.reset() {
+            self.notice("error", format!("Gagal membuat pengaturan baru: {e}"));
+        }
+        if let Err(e) = self.vault.reset() {
+            self.notice("error", format!("Gagal membuat kunci enkripsi baru: {e}"));
+        }
+        tracing::info!("data pairing dihapus; wizard dimulai ulang");
+        self.emit(
+            "status",
+            json!({ "phase": "idle", "message": "Data pairing dihapus. Pasangkan ulang iPhone lewat USB." }),
+        );
+        // `init_state` carries wizardDone=false/hasPairing=false; the UI opens
+        // the wizard at step 1 and starts a fresh USB scan from that event.
+        self.emit_init();
     }
 
     // ---- internal task results -------------------------------------------

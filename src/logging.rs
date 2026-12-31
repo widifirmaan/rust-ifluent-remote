@@ -1,18 +1,18 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing_subscriber::fmt::writer::{MakeWriter, MakeWriterExt};
 
-/// File-only logger. No secrets are ever passed to tracing.
+static LOG_SINK: OnceLock<SharedFile> = OnceLock::new();
+
+/// File-only logger. No secrets are ever passed to tracing. The file handle is
+/// dropped by [`detach`] during a re-pair wipe and reopened lazily on the next
+/// log line, so Windows can delete `data/logs` with the rest of `data/`.
 pub fn init(log_file: &Path) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file)
-        .map_err(|e| format!("Cannot open {}: {e}", log_file.display()))?;
-    let shared = SharedFile(Arc::new(Mutex::new(file)));
+    let shared = SharedFile::open(log_file)?;
+    let _ = LOG_SINK.set(shared.clone());
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,idevice=warn"));
     tracing_subscriber::fmt()
@@ -24,19 +24,75 @@ pub fn init(log_file: &Path) -> Result<(), String> {
         .map_err(|e| format!("logger already initialised: {e}"))
 }
 
+/// Closes the log file without shutting down the subscriber. Safe to call
+/// before deleting `data/`; subsequent writes reopen the file lazily.
+pub fn detach() {
+    if let Some(sink) = LOG_SINK.get() {
+        sink.detach();
+    }
+}
+
+struct Sink {
+    path: PathBuf,
+    file: Option<File>,
+}
+
 #[derive(Clone)]
-struct SharedFile(Arc<Mutex<File>>);
+struct SharedFile(Arc<Mutex<Sink>>);
+
+impl SharedFile {
+    fn open(path: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        Ok(Self(Arc::new(Mutex::new(Sink {
+            path: path.to_path_buf(),
+            file: Some(file),
+        }))))
+    }
+
+    fn detach(&self) {
+        if let Ok(mut sink) = self.0.lock() {
+            sink.file.take();
+        }
+    }
+
+    fn reopen(sink: &mut Sink) {
+        if sink.file.is_some() {
+            return;
+        }
+        if let Some(parent) = sink.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        sink.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&sink.path)
+            .ok();
+    }
+}
 
 impl Write for SharedFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self.0.lock() {
-            Ok(mut f) => f.write(buf),
+            Ok(mut sink) => {
+                Self::reopen(&mut sink);
+                match sink.file.as_mut() {
+                    Some(file) => file.write(buf),
+                    None => Ok(buf.len()),
+                }
+            }
             Err(_) => Ok(buf.len()),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self.0.lock() {
-            Ok(mut f) => f.flush(),
+            Ok(mut sink) => match sink.file.as_mut() {
+                Some(file) => file.flush(),
+                None => Ok(()),
+            },
             Err(_) => Ok(()),
         }
     }

@@ -1320,7 +1320,40 @@ impl UiState {
         cmds
     }
 
+    /// Clears every transient wizard/pairing/cable field. `init_state` fires at
+    /// startup and after a re-pair wipe, so no half-finished pairing state from
+    /// the previous `data/` may leak into the fresh wizard.
+    fn reset_wizard_session(&mut self) {
+        self.wizard_ready = false;
+        self.developer_mode = None;
+        self.prepare_running = false;
+        self.prepare_error.clear();
+        self.prepare_msg.clear();
+        self.wizard_scroll = 0.0;
+        self.pair_running = false;
+        self.pair_cancelled = false;
+        self.pair_purpose = None;
+        self.pair_progress = None;
+        self.pair_error = None;
+        self.usb_scan_pending = false;
+        self.next_usb_scan = None;
+        self.ts_scan_pending = false;
+        self.next_ts_scan = None;
+        self.ts_touched = false;
+        self.selected_ts = None;
+        self.ts_ip.clear();
+        self.ts_error = None;
+        self.cred_error = None;
+        self.wizard_pin.clear();
+        self.wizard_password.clear();
+        self.focus = FocusField::None;
+        self.cable_modal_open = false;
+        self.reset_repair_ui();
+        self.repair_hide_at = None;
+    }
+
     fn on_init_state(&mut self, ev: &Value, now: Instant) -> Vec<Command> {
+        self.reset_wizard_session();
         self.wizard_done = ev.get("wizardDone").and_then(Value::as_bool).unwrap_or(false);
         self.has_pairing = ev.get("hasPairing").and_then(Value::as_bool).unwrap_or(false);
         self.has_unlock = ev.get("hasUnlock").and_then(Value::as_bool).unwrap_or(false);
@@ -1351,11 +1384,6 @@ impl UiState {
         };
         self.media_message.clear();
         self.clipboard_enabled = self.settings.clipboard_sync;
-        self.wizard_ready = false;
-        self.developer_mode = None;
-        self.prepare_running = false;
-        self.prepare_error.clear();
-        self.prepare_msg.clear();
         if !self.wizard_done {
             self.open_wizard_at(1, now)
         } else {
