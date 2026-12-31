@@ -675,26 +675,10 @@ impl Renderer {
                 "iPhone terhubung lewat kabel",
                 &state.cable_lead,
             );
-            if state.repair_active {
-                b.gap(20.0);
-                let p = state.repair_progress.clone().unwrap_or(ProgressBox {
-                    stage: "Memasangkan ulang…".into(),
-                    message: String::new(),
-                });
-                b.status(&p, Some(("Batal", HitAction::RepairCancel)));
-            }
-            if let Some(e) = &state.repair_error {
-                b.gap(20.0);
-                b.banner(e, false);
-            }
-            if let Some(d) = &state.repair_done {
-                b.gap(20.0);
-                b.banner(d, true);
-            }
             b.gap(22.0);
-            b.pill("Lanjut via kabel", HitAction::CableUsb, !state.cable_busy, false, 84.0, 28.0);
+            b.pill("Lanjut via kabel", HitAction::CableUsb, true, false, 84.0, 28.0);
             b.gap(22.0);
-            b.pill("Re-pair", HitAction::CableRepair, !state.cable_busy, true, 84.0, 28.0);
+            b.pill("Re-pair", HitAction::CableRepair, true, true, 84.0, 28.0);
             b.finish()
         };
         let pad_x = 54.0;

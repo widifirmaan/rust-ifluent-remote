@@ -88,7 +88,6 @@ pub enum HitAction {
     ClipCancel,
     CableUsb,
     CableRepair,
-    RepairCancel,
     Resize(ResizeDir),
 }
 

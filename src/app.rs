@@ -132,19 +132,13 @@ pub enum Command {
     Quit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PairPurpose {
-    Wizard,
-    Repair,
-}
-
 enum Internal {
     ConnectDone {
         transport: Transport,
         result: Result<Session, ConnectError>,
     },
     PairDone {
-        purpose: PairPurpose,
+        epoch: u64,
         result: Result<usb::PairedInfo, String>,
     },
     WizardPrepareDone {
@@ -246,6 +240,13 @@ pub struct Engine {
     reconnect_at: Option<Instant>,
     backoff_attempt: u32,
     pair_running: bool,
+    /// Bumped whenever a pairing starts or is discarded by a re-pair wipe.
+    /// `PairDone` from an older epoch is dropped instead of saving stale
+    /// pairing records into a cleaned `data/`.
+    pair_epoch: u64,
+    /// Cancel flag owned by the pairing task of the current epoch. A new
+    /// pairing gets a fresh flag so a late cancel from the previous wizard
+    /// cannot cancel it.
     pair_cancel: Arc<AtomicBool>,
     prepare_running: bool,
     prepare_epoch: u64,
@@ -291,6 +292,7 @@ impl Engine {
             reconnect_at: None,
             backoff_attempt: 0,
             pair_running: false,
+            pair_epoch: 0,
             pair_cancel: Arc::new(AtomicBool::new(false)),
             prepare_running: false,
             prepare_epoch: 0,
@@ -381,7 +383,7 @@ impl Engine {
             }
             Command::ListUsb => self.spawn_usb_list(),
             Command::PairUsb { udid } => {
-                self.start_pair(PairPurpose::Wizard, udid.filter(|u| !u.is_empty()));
+                self.start_pair(udid.filter(|u| !u.is_empty()));
             }
             Command::CancelPair => {
                 self.pair_cancel.store(true, Ordering::Relaxed);
@@ -509,22 +511,26 @@ impl Engine {
         });
     }
 
-    fn start_pair(&mut self, purpose: PairPurpose, udid: Option<String>) {
+    fn start_pair(&mut self, udid: Option<String>) {
         if self.pair_running {
             self.notice("info", "Pemasangan sedang berlangsung. Tunggu atau batalkan dulu.");
             return;
         }
         self.pair_running = true;
-        if purpose == PairPurpose::Wizard {
-            // A fresh pairing invalidates any earlier readiness check: the
-            // wizard must run the Developer Mode / DDI gate again.
-            self.wizard_paired = true;
-            self.wizard_ready = false;
-        }
-        self.pair_cancel.store(false, Ordering::Relaxed);
+        // A fresh pairing invalidates any earlier readiness check or pairing
+        // task: the wizard must run the Developer Mode / DDI gate again, and a
+        // late `WizardPrepareDone` must not mark the new pairing ready.
+        self.wizard_paired = true;
+        self.wizard_ready = false;
+        self.prepare_running = false;
+        self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+
+        self.pair_epoch = self.pair_epoch.wrapping_add(1);
+        let pair_epoch = self.pair_epoch;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pair_cancel = cancel.clone();
         let host_id = self.config.get().host_id;
         let sending_host = self.sending_host.clone();
-        let cancel = self.pair_cancel.clone();
         let internal = self.internal_tx.clone();
         let emit = self.emit.clone();
         tokio::spawn(async move {
@@ -532,7 +538,10 @@ impl Engine {
                 emit("pair_progress", json!({ "stage": stage, "message": message }));
             };
             let result = usb::pair(&host_id, &sending_host, udid.as_deref(), cancel, progress).await;
-            let _ = internal.send(Internal::PairDone { purpose, result });
+            let _ = internal.send(Internal::PairDone {
+                epoch: pair_epoch,
+                result,
+            });
         });
     }
 
@@ -675,6 +684,8 @@ impl Engine {
             );
             return;
         }
+        let was_done = self.config.get().wizard_done;
+        let freshly_paired = self.wizard_paired;
         secrets.pin = pin;
         secrets.password = password;
         if let Err(e) = self.vault.save(&secrets) {
@@ -700,9 +711,14 @@ impl Engine {
         self.wizard_ready = false;
         let buttons = input::buttons_for(&self.config.get().product_type);
         self.emit("wizard_done", json!({ "settings": self.settings_json(), "buttons": buttons }));
-        // A wizard run can finish while an older session is still live (pairing
-        // re-run from the cable modal). Tear it down so the fresh pairing
-        // records are what the next tunnel authenticates with.
+        // Editing Tailscale / PIN / password from settings keeps the live
+        // session untouched: the pairing records did not change. Fresh
+        // onboarding or a new pairing tears down the old session so the next
+        // tunnel authenticates with the new records.
+        let active = matches!(self.state, State::Active(_));
+        if finish_keeps_active(was_done, freshly_paired, active) {
+            return;
+        }
         if !matches!(self.state, State::Idle) {
             self.disconnect("Wizard selesai. Menyambung ulang dengan pairing baru...").await;
         }
@@ -1316,22 +1332,34 @@ impl Engine {
         }
         let transport = match &self.state {
             State::Active(a) => Some(a.transport),
-            _ => None,
+            // Never pop the cable prompt over an in-flight connection: the
+            // connect task is already choosing USB first when the cable is
+            // attached, and prompting here would leave the modal covering a
+            // live USB session once the transport settles.
+            State::Connecting { .. } => return,
+            State::Idle => None,
         };
         if transport == Some(Transport::Usb) {
-            // The live tunnel already runs over the cable.
+            // The live tunnel already runs over the cable. Dismiss a prompt
+            // opened before the transport settled.
             self.cable_present = true;
+            if self.cable_modal_open {
+                self.cable_modal_open = false;
+                self.emit("cable_gone", json!({}));
+            }
             return;
         }
         let present = usb::usb_present(&settings.udid).await;
-        if present && !self.cable_present {
+        if present {
+            if !self.cable_present && !self.cable_modal_open {
+                self.cable_modal_open = true;
+                self.emit(
+                    "cable_detected",
+                    json!({ "udid": settings.udid, "name": settings.device_name }),
+                );
+            }
             self.cable_present = true;
-            self.cable_modal_open = true;
-            self.emit(
-                "cable_detected",
-                json!({ "udid": settings.udid, "name": settings.device_name }),
-            );
-        } else if !present {
+        } else {
             self.cable_present = false;
             if self.cable_modal_open {
                 self.cable_modal_open = false;
@@ -1411,7 +1439,11 @@ impl Engine {
     /// reopen the wizard at step 1. The next pairing runs against a clean
     /// slate instead of mixing old and new pairing records.
     async fn wipe_and_restart_wizard(&mut self) {
+        // Bump both epochs first: any in-flight pairing or readiness check is
+        // now stale and its completion is dropped instead of repopulating the
+        // freshly wiped data/.
         self.pair_cancel.store(true, Ordering::Relaxed);
+        self.pair_epoch = self.pair_epoch.wrapping_add(1);
         self.pair_running = false;
         self.prepare_running = false;
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
@@ -1511,8 +1543,20 @@ impl Engine {
                     }
                 }
             },
-            Internal::PairDone { purpose, result } => {
+            Internal::PairDone { epoch, result } => {
+                if epoch != self.pair_epoch {
+                    // Result from a pairing discarded by a re-pair wipe or
+                    // superseded by a newer pairing; never touch data/ or the
+                    // current wizard state.
+                    return;
+                }
                 self.pair_running = false;
+                if self.pair_cancel.load(Ordering::Relaxed) {
+                    // The user cancelled while the pairing completed. Drop the
+                    // result instead of saving records for a closed wizard.
+                    self.emit("pair_error", json!({ "message": "Pemasangan dibatalkan." }));
+                    return;
+                }
                 match result {
                     Ok(info) => {
                         self.save_pairing(&info);
@@ -1521,7 +1565,7 @@ impl Engine {
                         self.emit(
                             "pair_done",
                             json!({
-                                "purpose": match purpose { PairPurpose::Wizard => "wizard", PairPurpose::Repair => "repair" },
+                                "purpose": "wizard",
                                 "udid": info.udid,
                                 "deviceName": info.device_name,
                                 "productType": info.product_type,
@@ -1530,21 +1574,7 @@ impl Engine {
                                 "warnings": warnings,
                             }),
                         );
-                        if purpose == PairPurpose::Repair {
-                            self.cable_present = true;
-                            self.reconnect_at = None;
-                            let state = std::mem::replace(&mut self.state, State::Idle);
-                            if let State::Active(active) = state {
-                                self.drain_media_events();
-                                teardown(*active).await;
-                                self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
-                                self.emit("disconnected", json!({ "reason": "Pairing ulang selesai. Menyambung ulang..." }));
-                            }
-                            self.backoff_attempt = 0;
-                            self.begin_connect();
-                        } else {
-                            self.start_wizard_prepare();
-                        }
+                        self.start_wizard_prepare();
                     }
                     Err(e) => {
                         self.emit("pair_error", json!({ "message": e }));
@@ -1598,6 +1628,13 @@ fn emit_upload(emit: &Emit, phase: &str, done: u64, total: u64, name: &str) {
             "name": name,
         }),
     );
+}
+
+/// Finishing the wizard from the settings shortcuts only edits Tailscale /
+/// PIN / password while a live session is already running; that session must
+/// survive. Fresh onboarding or a newly paired device needs a fresh connect.
+fn finish_keeps_active(was_done: bool, freshly_paired: bool, active: bool) -> bool {
+    was_done && !freshly_paired && active
 }
 
 /// Transport order for a fresh connection attempt. A paired iPhone on the
@@ -2149,5 +2186,243 @@ mod tests {
             error.message,
             "Kabel USB: kabel putus | Tailscale belum dipilih di wizard, fallback tidak tersedia."
         );
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-app-{tag}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    type Events = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn engine_with_recording(
+        dir: &Path,
+    ) -> (Engine, Events, Arc<ConfigStore>, Arc<Vault>) {
+        let paths = crate::paths::AppPaths::from_exe_dir(dir.to_path_buf()).unwrap();
+        let config = ConfigStore::open(paths.clone()).unwrap();
+        let vault = Arc::new(Vault::open(paths).unwrap());
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit: Emit = Arc::new(move |name, payload| {
+            sink.lock().unwrap().push((name.to_string(), payload));
+        });
+        let (engine, _cmd_tx, _cmd_rx) = Engine::new(
+            config.clone(),
+            vault.clone(),
+            VideoBus::new(),
+            emit,
+            "test-host".to_string(),
+        );
+        (engine, events, config, vault)
+    }
+
+    fn paired_info() -> usb::PairedInfo {
+        usb::PairedInfo {
+            udid: "00008120-0018748A0CC3601E".into(),
+            device_name: "Widew".into(),
+            product_type: "iPhone15,5".into(),
+            product_version: Some("27.2".into()),
+            developer_mode: Some(true),
+            pair_record: vec![1, 2, 3],
+            rp_pairing: vec![4, 5, 6],
+        }
+    }
+
+    #[test]
+    fn finish_keeps_active_only_for_settings_shortcuts_on_a_live_session() {
+        assert!(finish_keeps_active(true, false, true));
+        assert!(!finish_keeps_active(false, false, true));
+        assert!(!finish_keeps_active(true, true, true));
+        assert!(!finish_keeps_active(true, false, false));
+        assert!(!finish_keeps_active(true, true, false));
+        assert!(!finish_keeps_active(false, true, false));
+    }
+
+    #[tokio::test]
+    async fn stale_pair_done_is_dropped_without_saving_records() {
+        let dir = scratch("stale-pair");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        engine.pair_epoch = 3;
+        engine.pair_running = true;
+        engine
+            .handle_internal(Internal::PairDone {
+                epoch: 2,
+                result: Ok(paired_info()),
+            })
+            .await;
+        assert!(engine.pair_running, "stale result must not clear the live flag");
+        assert!(config.get().udid.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        assert!(events.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pair_done_reports_error_without_saving_records() {
+        let dir = scratch("cancelled-pair");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        engine.pair_epoch = 4;
+        engine.pair_running = true;
+        engine.pair_cancel = Arc::new(AtomicBool::new(true));
+        engine
+            .handle_internal(Internal::PairDone {
+                epoch: 4,
+                result: Ok(paired_info()),
+            })
+            .await;
+        assert!(!engine.pair_running);
+        assert!(config.get().udid.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        let ev = events.lock().unwrap();
+        assert!(ev
+            .iter()
+            .any(|(name, payload)| name == "pair_error"
+                && payload["message"] == "Pemasangan dibatalkan."));
+        assert!(!ev.iter().any(|(name, _)| name == "pair_done"));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_wizard_prepare_done_is_ignored() {
+        let dir = scratch("stale-prepare");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.prepare_epoch = 5;
+        engine.prepare_running = true;
+        engine
+            .handle_internal(Internal::WizardPrepareDone {
+                epoch: 4,
+                result: Ok(()),
+            })
+            .await;
+        assert!(engine.prepare_running);
+        assert!(!engine.wizard_ready);
+        assert!(events.lock().unwrap().is_empty());
+
+        engine
+            .handle_internal(Internal::WizardPrepareDone {
+                epoch: 4,
+                result: Err(ConnectError::transient("stale failure")),
+            })
+            .await;
+        assert!(engine.prepare_running);
+        assert!(events.lock().unwrap().is_empty());
+
+        engine
+            .handle_internal(Internal::WizardPrepareDone {
+                epoch: 5,
+                result: Ok(()),
+            })
+            .await;
+        assert!(!engine.prepare_running);
+        assert!(engine.wizard_ready);
+        assert_eq!(events.lock().unwrap().last().unwrap().0, "wizard_ready");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn start_pair_invalidates_prepare_state_and_uses_a_fresh_cancel_flag() {
+        let dir = scratch("start-pair");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        engine.wizard_ready = true;
+        engine.prepare_running = true;
+        engine.prepare_epoch = 4;
+        engine.start_pair(Some("U1".into()));
+        assert_eq!(engine.prepare_epoch, 5);
+        assert_eq!(engine.pair_epoch, 1);
+        assert!(!engine.wizard_ready);
+        assert!(!engine.prepare_running);
+        assert!(engine.wizard_paired);
+        assert!(engine.pair_running);
+        let first_cancel = engine.pair_cancel.clone();
+        assert!(!first_cancel.load(Ordering::Relaxed));
+
+        first_cancel.store(true, Ordering::Relaxed);
+        engine.pair_running = false;
+        engine.start_pair(Some("U1".into()));
+        assert_eq!(engine.pair_epoch, 2);
+        assert_eq!(engine.prepare_epoch, 6);
+        assert!(!engine.pair_cancel.load(Ordering::Relaxed));
+        assert_ne!(
+            Arc::as_ptr(&first_cancel),
+            Arc::as_ptr(&engine.pair_cancel)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wipe_and_restart_wizard_bumps_epochs_and_rejects_stale_pair_done() {
+        let dir = scratch("wipe");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        use crate::vault::Secrets;
+        config
+            .update(|s| {
+                s.udid = "OLD-UDID".into();
+                s.device_name = "Old Phone".into();
+                s.wizard_done = true;
+                s.tailscale_ip = "100.64.0.9".into();
+            })
+            .unwrap();
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        let old_host = config.get().host_id.clone();
+        let scratch_file = config.paths().clipboard.join("old.bin");
+        std::fs::write(&scratch_file, b"old").unwrap();
+
+        engine.pair_epoch = 7;
+        engine.prepare_epoch = 11;
+        engine.pair_running = true;
+        engine.wizard_paired = true;
+        engine.wizard_ready = true;
+        engine.prepare_running = true;
+
+        engine
+            .handle_command(Command::CableChoice {
+                action: "repair".into(),
+            })
+            .await;
+        assert_eq!(engine.pair_epoch, 8);
+        assert_eq!(engine.prepare_epoch, 12);
+        assert!(!engine.pair_running);
+        assert!(!engine.prepare_running);
+        assert!(!engine.wizard_paired);
+        assert!(!engine.wizard_ready);
+        assert!(!engine.cable_modal_open);
+        let fresh = config.get();
+        assert_ne!(fresh.host_id, old_host);
+        assert!(fresh.udid.is_empty());
+        assert!(!fresh.wizard_done);
+        assert!(fresh.tailscale_ip.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        assert!(!scratch_file.exists(), "data/ scratch files are wiped");
+        assert!(events.lock().unwrap().iter().any(|(name, payload)| {
+            name == "init_state"
+                && payload["wizardDone"] == false
+                && payload["hasPairing"] == false
+        }));
+
+        events.lock().unwrap().clear();
+        engine
+            .handle_internal(Internal::PairDone {
+                epoch: 7,
+                result: Ok(paired_info()),
+            })
+            .await;
+        assert!(config.get().udid.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        assert!(events.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

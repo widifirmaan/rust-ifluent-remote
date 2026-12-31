@@ -107,12 +107,6 @@ pub enum FocusField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Purpose {
-    Wizard,
-    Repair,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
     Warn,
@@ -229,15 +223,11 @@ pub struct UiState {
     pub focus: FocusField,
     pub focus_since: Instant,
 
-    pub pair_purpose: Option<Purpose>,
-    pub repair_active: bool,
+    /// Set when Finish was sent and no `wizard_done`/`wizard_error` came back
+    /// yet; blocks a double-click from sending a second FinishWizard.
+    pub finish_pending: bool,
     pub cable_modal_open: bool,
     pub cable_lead: String,
-    pub repair_progress: Option<ProgressBox>,
-    pub repair_error: Option<String>,
-    pub repair_done: Option<String>,
-    pub cable_busy: bool,
-    pub repair_hide_at: Option<Instant>,
 
     pub overlay_action: OverlayAction,
     pub clip: ClipCard,
@@ -309,15 +299,9 @@ impl Default for UiState {
             wizard_password: String::new(),
             focus: FocusField::None,
             focus_since: Instant::now(),
-            pair_purpose: None,
-            repair_active: false,
+            finish_pending: false,
             cable_modal_open: false,
             cable_lead: "Pilih mau memasangkan ulang atau melanjutkan remote lewat kabel.".into(),
-            repair_progress: None,
-            repair_error: None,
-            repair_done: None,
-            cable_busy: false,
-            repair_hide_at: None,
             overlay_action: OverlayAction::None,
             clip: ClipCard::default(),
             toasts: Vec::new(),
@@ -657,6 +641,7 @@ impl UiState {
 
     pub fn open_wizard_at(&mut self, step: u8, now: Instant) -> Vec<Command> {
         self.close_settings();
+        self.finish_pending = false;
         self.pair_error = None;
         self.pair_progress = None;
         self.cred_error = None;
@@ -682,7 +667,19 @@ impl UiState {
 
     pub fn close_wizard(&mut self) {
         self.wizard_open = false;
+        self.finish_pending = false;
         self.focus = FocusField::None;
+    }
+
+    /// Reserves the Finish action. Returns false while a previous
+    /// `FinishWizard` is still waiting for `wizard_done` / `wizard_error`, so
+    /// a double-click cannot tear down a connection twice.
+    pub fn begin_finish(&mut self) -> bool {
+        if self.finish_pending {
+            return false;
+        }
+        self.finish_pending = true;
+        true
     }
 
     /// Developer Mode instructions are only useful while the mode is off or
@@ -820,17 +817,6 @@ impl UiState {
             self.field_blink = now;
         }
         changed
-    }
-
-    // ---- cable modal -----------------------------------------------------
-
-    pub fn reset_repair_ui(&mut self) {
-        self.repair_active = false;
-        self.repair_progress = None;
-        self.repair_error = None;
-        self.repair_done = None;
-        self.cable_busy = false;
-        self.repair_hide_at = None;
     }
 
     // ---- clipboard -------------------------------------------------------
@@ -1056,29 +1042,13 @@ impl UiState {
                     msg.to_string()
                 };
                 self.usb_force_extras = true;
-                if self.pair_purpose == Some(Purpose::Repair) && self.repair_active {
-                    self.repair_active = false;
-                    self.repair_progress = None;
-                    self.repair_error = Some(if msg.is_empty() {
-                        "Gagal membaca USB.".into()
-                    } else {
-                        msg.to_string()
-                    });
-                    self.cable_busy = false;
-                }
             }
             "pair_progress" => {
-                let stage = str_field(ev, "stage");
-                let message = str_field(ev, "message");
-                let text = if stage.is_empty() { "Memproses…" } else { stage };
-                if self.pair_purpose == Some(Purpose::Wizard) {
+                if self.wizard_open {
+                    let stage = str_field(ev, "stage");
+                    let message = str_field(ev, "message");
+                    let text = if stage.is_empty() { "Memproses…" } else { stage };
                     self.pair_progress = Some(ProgressBox {
-                        stage: text.to_string(),
-                        message: message.to_string(),
-                    });
-                }
-                if self.pair_purpose == Some(Purpose::Repair) && self.repair_active {
-                    self.repair_progress = Some(ProgressBox {
                         stage: text.to_string(),
                         message: message.to_string(),
                     });
@@ -1086,25 +1056,31 @@ impl UiState {
             }
             "pair_done" => cmds = self.on_pair_done(ev, now),
             "wizard_prepare_progress" => {
-                self.prepare_running = true;
-                self.prepare_error.clear();
-                self.prepare_msg = str_field(ev, "message").to_string();
+                if self.wizard_open {
+                    self.prepare_running = true;
+                    self.prepare_error.clear();
+                    self.prepare_msg = str_field(ev, "message").to_string();
+                }
             }
             "wizard_ready" => {
-                self.wizard_ready = true;
-                self.developer_mode = Some(true);
-                self.prepare_running = false;
-                self.prepare_error.clear();
+                if self.wizard_open {
+                    self.wizard_ready = true;
+                    self.developer_mode = Some(true);
+                    self.prepare_running = false;
+                    self.prepare_error.clear();
+                }
             }
             "wizard_prepare_error" => {
-                self.wizard_ready = false;
-                self.prepare_running = false;
-                let msg = str_field(ev, "message");
-                self.prepare_error = if msg.is_empty() {
-                    "Pemeriksaan iPhone gagal.".into()
-                } else {
-                    msg.to_string()
-                };
+                if self.wizard_open {
+                    self.wizard_ready = false;
+                    self.prepare_running = false;
+                    let msg = str_field(ev, "message");
+                    self.prepare_error = if msg.is_empty() {
+                        "Pemeriksaan iPhone gagal.".into()
+                    } else {
+                        msg.to_string()
+                    };
+                }
             }
             "pair_error" => {
                 self.pair_running = false;
@@ -1114,27 +1090,15 @@ impl UiState {
                 } else {
                     msg.to_string()
                 };
-                if self.pair_purpose == Some(Purpose::Repair) && self.repair_active {
-                    self.repair_active = false;
-                    self.repair_progress = None;
-                    self.cable_busy = false;
-                    if self.pair_cancelled {
-                        self.pair_cancelled = false;
-                        return Vec::new();
-                    }
-                    self.repair_error = Some(msg);
-                    return Vec::new();
-                }
                 self.pair_progress = None;
                 self.render_usb_selection();
                 if self.pair_cancelled {
                     self.pair_cancelled = false;
                     return Vec::new();
                 }
-                if self.pair_purpose == Some(Purpose::Wizard) {
+                if self.wizard_open {
                     self.pair_error = Some(msg);
                 }
-                self.pair_purpose = None;
             }
             "tailscale_list" => {
                 self.ts_scan_pending = false;
@@ -1183,6 +1147,7 @@ impl UiState {
                 self.ts_force_extras = true;
             }
             "wizard_error" => {
+                self.finish_pending = false;
                 let field = str_field(ev, "field");
                 let msg = str_field(ev, "message");
                 let msg = if msg.is_empty() {
@@ -1226,6 +1191,7 @@ impl UiState {
                 self.wizard_ready = false;
                 self.prepare_running = false;
                 self.prepare_error.clear();
+                self.finish_pending = false;
                 self.close_wizard();
                 self.toast(
                     "Wizard selesai. Semua layanan siap. Menghubungkan ke iPhone…",
@@ -1347,7 +1313,6 @@ impl UiState {
             }
             "cable_detected" => {
                 self.cable_modal_open = true;
-                self.reset_repair_ui();
                 let name = str_field(ev, "name");
                 let name = if name.is_empty() { "iPhone" } else { name };
                 self.cable_lead = format!(
@@ -1356,8 +1321,6 @@ impl UiState {
             }
             "cable_gone" => {
                 self.cable_modal_open = false;
-                self.repair_active = false;
-                self.repair_hide_at = None;
             }
             _ => {}
         }
@@ -1376,7 +1339,7 @@ impl UiState {
         self.wizard_scroll = 0.0;
         self.pair_running = false;
         self.pair_cancelled = false;
-        self.pair_purpose = None;
+        self.finish_pending = false;
         self.pair_progress = None;
         self.pair_error = None;
         self.usb_scan_pending = false;
@@ -1392,8 +1355,6 @@ impl UiState {
         self.wizard_password.clear();
         self.focus = FocusField::None;
         self.cable_modal_open = false;
-        self.reset_repair_ui();
-        self.repair_hide_at = None;
     }
 
     fn on_init_state(&mut self, ev: &Value, now: Instant) -> Vec<Command> {
@@ -1437,41 +1398,14 @@ impl UiState {
     }
 
     fn on_pair_done(&mut self, ev: &Value, now: Instant) -> Vec<Command> {
+        let cancelled = self.pair_cancelled;
         self.pair_running = false;
         self.pair_cancelled = false;
+        self.pair_progress = None;
         let device_name = str_field(ev, "deviceName");
         let product_type = str_field(ev, "productType");
         let udid = str_field(ev, "udid");
         let warnings = warnings_text(ev);
-        if str_field(ev, "purpose") == "repair" {
-            self.repair_active = false;
-            self.pair_purpose = None;
-            self.repair_progress = None;
-            self.repair_error = None;
-            let name = if device_name.is_empty() { "iPhone" } else { device_name };
-            self.repair_done = Some(format!(
-                "Pairing ulang selesai untuk {name}. Menyambung ulang…"
-            ));
-            self.cable_busy = false;
-            if !warnings.is_empty() {
-                self.toast(&warnings, ToastKind::Warn, now);
-            }
-            if !device_name.is_empty() {
-                self.settings.device_name = device_name.to_string();
-            }
-            if !product_type.is_empty() {
-                self.settings.product_type = product_type.to_string();
-            }
-            if !udid.is_empty() {
-                self.settings.udid = udid.to_string();
-            }
-            self.repair_hide_at = Some(now + Duration::from_millis(1600));
-            return Vec::new();
-        }
-        self.pair_purpose = None;
-        self.pair_progress = None;
-        self.pair_error = None;
-        self.developer_mode = ev.get("developerMode").and_then(Value::as_bool);
         if !device_name.is_empty() {
             self.settings.device_name = device_name.to_string();
         }
@@ -1485,6 +1419,17 @@ impl UiState {
         if !warnings.is_empty() {
             self.toast(&warnings, ToastKind::Warn, now);
         }
+        if cancelled || !self.wizard_open {
+            // The pairing result arrived after the wizard was closed or
+            // cancelled. Keep the remembered device identity, but never
+            // reopen or advance a closed wizard.
+            self.wizard_ready = false;
+            self.prepare_running = false;
+            self.developer_mode = None;
+            return Vec::new();
+        }
+        self.pair_error = None;
+        self.developer_mode = ev.get("developerMode").and_then(Value::as_bool);
         self.wizard_ready = false;
         self.prepare_error.clear();
         self.prepare_running = true;
@@ -1517,15 +1462,6 @@ impl UiState {
                 }
             }
         }
-        if let Some(deadline) = self.repair_hide_at {
-            if now >= deadline {
-                self.repair_hide_at = None;
-                if !self.repair_active && self.cable_modal_open {
-                    self.cable_modal_open = false;
-                    dirty = true;
-                }
-            }
-        }
         if let Some((_, at)) = &self.flash_button {
             if now.duration_since(*at) >= Duration::from_millis(180) {
                 self.flash_button = None;
@@ -1542,7 +1478,7 @@ impl UiState {
 
     /// True while something on screen animates and needs periodic repaint.
     pub fn animating(&self, now: Instant) -> bool {
-        if !self.toasts.is_empty() || self.notice.is_some() || self.repair_hide_at.is_some() {
+        if !self.toasts.is_empty() || self.notice.is_some() {
             return true;
         }
         if self.clip.visible && (self.clip.active || self.clip.hide_at.is_some()) {
@@ -1585,7 +1521,7 @@ impl UiState {
                 _ => {}
             }
         }
-        self.cable_modal_open && self.repair_active
+        false
     }
 }
 
@@ -1765,7 +1701,7 @@ mod tests {
 
         let now = Instant::now();
         s.pair_running = true;
-        s.pair_purpose = Some(Purpose::Wizard);
+        s.wizard_open = true;
         s.on_engine_event(
             "pair_done",
             &json!({"purpose":"wizard","udid":"U1","deviceName":"iPhone","productType":"iPhone15,5","developerMode":true}),
@@ -1926,5 +1862,143 @@ mod tests {
         assert_eq!(s.settings.idle_seconds, 0);
         s.on_engine_event("idle_timeout", &json!({"seconds": 120}), now);
         assert_eq!(s.settings.idle_seconds, 120);
+    }
+
+    #[test]
+    fn begin_finish_blocks_double_submit_until_a_result_arrives() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        assert!(s.begin_finish());
+        assert!(!s.begin_finish());
+        s.on_engine_event(
+            "wizard_error",
+            &json!({"field":"pin","message":"PIN harus 4-8 digit angka."}),
+            now,
+        );
+        assert!(!s.finish_pending);
+        assert!(s.begin_finish());
+        assert!(!s.begin_finish());
+        s.on_engine_event(
+            "wizard_done",
+            &json!({"settings":{},"buttons":[]}),
+            now,
+        );
+        assert!(!s.finish_pending);
+    }
+
+    #[test]
+    fn pair_done_with_closed_wizard_keeps_it_closed_and_idle() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        let step = s.wizard_step;
+        s.pair_running = true;
+        s.wizard_open = false;
+        let cmds = s.on_engine_event(
+            "pair_done",
+            &json!({
+                "purpose":"wizard",
+                "udid":"U9",
+                "deviceName":"iPhone 17",
+                "productType":"iPhone18,1",
+                "developerMode":true
+            }),
+            now,
+        );
+        assert!(cmds.is_empty());
+        assert!(!s.pair_running);
+        assert!(!s.wizard_open, "a closed wizard must not reopen on late pair_done");
+        assert_eq!(s.wizard_step, step);
+        assert!(!s.wizard_ready);
+        assert!(!s.prepare_running);
+        assert_eq!(s.developer_mode, None);
+        assert_eq!(s.settings.udid, "U9");
+        assert_eq!(s.settings.device_name, "iPhone 17");
+        assert_eq!(s.settings.product_type, "iPhone18,1");
+        assert!(s.has_pairing);
+    }
+
+    #[test]
+    fn cancelled_pair_done_does_not_advance_an_open_wizard() {
+        let mut s = UiState {
+            wizard_open: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let step = s.wizard_step;
+        s.pair_running = true;
+        s.pair_cancelled = true;
+        let cmds = s.on_engine_event(
+            "pair_done",
+            &json!({
+                "purpose":"wizard",
+                "udid":"U1",
+                "deviceName":"iPhone",
+                "productType":"iPhone15,5",
+                "developerMode":true
+            }),
+            now,
+        );
+        assert!(cmds.is_empty());
+        assert!(!s.pair_cancelled);
+        assert!(!s.prepare_running);
+        assert_eq!(s.wizard_step, step);
+        assert_eq!(s.developer_mode, None);
+        assert_eq!(s.settings.udid, "U1");
+    }
+
+    #[test]
+    fn prepare_events_are_ignored_while_the_wizard_is_closed() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.on_engine_event("wizard_prepare_progress", &json!({"message":"prepare"}), now);
+        assert!(!s.prepare_running);
+        assert!(s.prepare_msg.is_empty());
+        s.on_engine_event("wizard_ready", &json!({}), now);
+        assert!(!s.wizard_ready);
+        assert_eq!(s.developer_mode, None);
+        s.on_engine_event("wizard_prepare_error", &json!({"message":"fail"}), now);
+        assert!(!s.prepare_running);
+        assert!(s.prepare_error.is_empty());
+
+        s.wizard_open = true;
+        s.on_engine_event("wizard_prepare_progress", &json!({"message":"prepare"}), now);
+        assert!(s.prepare_running);
+        assert_eq!(s.prepare_msg, "prepare");
+        s.on_engine_event("wizard_ready", &json!({}), now);
+        assert!(s.wizard_ready);
+        assert!(!s.prepare_running);
+        s.on_engine_event("pair_error", &json!({"message":"boom"}), now);
+        assert_eq!(s.pair_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn pair_progress_only_lands_while_the_wizard_is_open() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"stage":"connecting","message":"Mencari iPhone"}),
+            now,
+        );
+        assert!(s.pair_progress.is_none());
+        s.wizard_open = true;
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"stage":"connecting","message":"Mencari iPhone"}),
+            now,
+        );
+        let p = s.pair_progress.as_ref().unwrap();
+        assert_eq!(p.stage, "connecting");
+        assert_eq!(p.message, "Mencari iPhone");
+    }
+
+    #[test]
+    fn cable_gone_closes_the_cable_modal() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+        assert!(s.cable_modal_open);
+        s.on_engine_event("cable_gone", &json!({}), now);
+        assert!(!s.cable_modal_open);
     }
 }

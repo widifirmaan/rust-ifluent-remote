@@ -64,7 +64,7 @@ use crate::win;
 
 use render::{CursorKind, HitAction, RenderOutput, Renderer, ResizeDir, SettingsRowKind};
 use state::next_idle_timeout;
-use state::{FocusField, OverlayAction, ProgressBox, Purpose, UiState};
+use state::{FocusField, OverlayAction, UiState};
 
 const WM_EVENT: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -599,7 +599,6 @@ impl Shell {
             }
             HitAction::SettingsRow(kind) => {
                 self.state.close_settings();
-                self.state.pair_purpose = Some(Purpose::Wizard);
                 let step = match kind {
                     SettingsRowKind::Repair => 1,
                     SettingsRowKind::Tailscale => 3,
@@ -640,7 +639,6 @@ impl Shell {
             HitAction::Pair => {
                 if let Some(udid) = self.state.selected_usb.clone() {
                     if !self.state.pair_running {
-                        self.state.pair_purpose = Some(Purpose::Wizard);
                         self.state.pair_running = true;
                         self.state.pair_cancelled = false;
                         self.state.wizard_ready = false;
@@ -658,7 +656,6 @@ impl Shell {
             }
             HitAction::CheckDevice => {
                 if !self.state.prepare_running {
-                    self.state.pair_purpose = Some(Purpose::Wizard);
                     self.state.wizard_ready = false;
                     self.state.prepare_running = true;
                     self.state.prepare_error.clear();
@@ -710,15 +707,18 @@ impl Shell {
                 }
             }
             HitAction::Finish => {
-                self.state.cred_error = None;
-                let (tailscale_host, tailscale_name, tailscale_ip) = self.state.ts_selection();
-                self.send(Command::FinishWizard {
-                    tailscale_host,
-                    tailscale_name,
-                    tailscale_ip,
-                    pin: self.state.wizard_pin.trim().to_string(),
-                    password: self.state.wizard_password.clone(),
-                });
+                if self.state.begin_finish() {
+                    self.state.cred_error = None;
+                    let (tailscale_host, tailscale_name, tailscale_ip) =
+                        self.state.ts_selection();
+                    self.send(Command::FinishWizard {
+                        tailscale_host,
+                        tailscale_name,
+                        tailscale_ip,
+                        pin: self.state.wizard_pin.trim().to_string(),
+                        password: self.state.wizard_password.clone(),
+                    });
+                }
             }
             HitAction::ClipCancel => {
                 if let Some(cmd) = self.state.clip_cancel_clicked() {
@@ -727,29 +727,17 @@ impl Shell {
             }
             HitAction::CableUsb => {
                 self.state.cable_modal_open = false;
-                self.state.reset_repair_ui();
                 self.send(Command::CableChoice {
                     action: "usb".to_string(),
                 });
             }
             HitAction::CableRepair => {
-                self.state.pair_purpose = Some(Purpose::Repair);
-                self.state.pair_cancelled = false;
-                self.state.repair_active = true;
-                self.state.repair_error = None;
-                self.state.repair_done = None;
-                self.state.repair_progress = Some(ProgressBox {
-                    stage: "Menyiapkan pemasangan ulang…".into(),
-                    message: String::new(),
-                });
-                self.state.cable_busy = true;
+                // Wipe + restart is authoritative on the engine side: it
+                // removes data/ and emits init_state, which reopens the wizard.
+                self.state.cable_modal_open = false;
                 self.send(Command::CableChoice {
                     action: "repair".to_string(),
                 });
-            }
-            HitAction::RepairCancel => {
-                self.state.pair_cancelled = true;
-                self.send(Command::CancelPair);
             }
         }
     }
