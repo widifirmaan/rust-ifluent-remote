@@ -492,7 +492,7 @@ impl Renderer {
             paint::fill_rr(pix, thumb, 3.0 * s, Color::from_rgba8(0, 0, 0, (41.0 * e).round() as u8));
         }
 
-        self.draw_rail(pix, ctx, state, hits, true);
+        self.draw_rail(pix, geo, state, hits, true);
         scroll_max
     }
 

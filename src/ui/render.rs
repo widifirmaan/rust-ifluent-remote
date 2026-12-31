@@ -10,10 +10,13 @@ use tiny_skia::{Color, LineCap, LineJoin, Pixmap, PixmapPaint, Stroke, Transform
 use super::paint::{self, rect_ltrb, Ctx};
 use super::state::{FocusField, OverlayAction, UiState};
 use super::text::{Align, TextEngine, TextSpec};
+use crate::specs::{self, DeviceSpec, DESIGN_PX_PER_INCH};
 use crate::video::{oriented_size, visual_rotation, VideoFrame, VideoSnapshot};
 
-pub(super) const AREA_PORTRAIT: (f32, f32, f32, f32, f32) = (192.0, 108.0, 786.0, 1704.0, 113.0);
-pub(super) const AREA_LANDSCAPE: (f32, f32, f32, f32, f32) = (80.0, 140.0, 2160.0, 1640.0, 60.0);
+/// Bounding box `(x, y, w, h)` inside the design frame where the device stage
+/// is centered. The stage keeps the attached device's physical proportions.
+pub(super) const AREA_PORTRAIT: (f32, f32, f32, f32) = (192.0, 108.0, 786.0, 1704.0);
+pub(super) const AREA_LANDSCAPE: (f32, f32, f32, f32) = (80.0, 140.0, 2160.0, 1640.0);
 
 pub(super) const BLUE: [u8; 4] = [0, 122, 255, 255];
 pub(super) const INK: [u8; 4] = [17, 17, 20, 255];
@@ -125,7 +128,11 @@ pub(super) struct Geo {
     pub radius: f32,
 }
 
-pub(super) fn geometry(vw: u32, vh: u32, aspect: f32) -> Geo {
+/// Stage rectangle for the attached device. The diagonal in inches sets the
+/// physical scale (design pixels per inch), the live frame aspect sets the
+/// shape when a stream is running, and the device's own corner radius is
+/// applied as a fraction of the short side.
+pub(super) fn geometry(vw: u32, vh: u32, spec: &DeviceSpec, frame_aspect: Option<f32>) -> Geo {
     let vwf = vw.max(1) as f32;
     let vhf = vh.max(1) as f32;
     let landscape = vwf > vhf;
@@ -133,14 +140,16 @@ pub(super) fn geometry(vw: u32, vh: u32, aspect: f32) -> Geo {
     let s = (vwf / fw).min(vhf / fh);
     let tx = (vwf - fw * s) / 2.0;
     let ty = (vhf - fh * s) / 2.0;
-    let (ax, ay, aw, ah, ar) = if landscape { AREA_LANDSCAPE } else { AREA_PORTRAIT };
-    let aspect = aspect.clamp(0.2, 5.0);
-    let mut w = aw;
-    let mut h = w / aspect;
-    if h > ah {
-        h = ah;
-        w = h * aspect;
-    }
+    let (ax, ay, aw, ah) = if landscape { AREA_LANDSCAPE } else { AREA_PORTRAIT };
+    let natural = if landscape { 1.0 / spec.aspect() } else { spec.aspect() };
+    let aspect = frame_aspect.unwrap_or(natural).clamp(0.2, 5.0);
+    let theta = (1.0 / aspect).atan();
+    let diagonal = spec.inches.max(1.0) * DESIGN_PX_PER_INCH;
+    let mut w = diagonal * theta.cos();
+    let mut h = diagonal * theta.sin();
+    let fit = (aw / w).min(ah / h).min(1.0);
+    w *= fit;
+    h *= fit;
     let sx = ax + (aw - w) / 2.0;
     let sy = ay + (ah - h) / 2.0;
     Geo {
@@ -150,7 +159,7 @@ pub(super) fn geometry(vw: u32, vh: u32, aspect: f32) -> Geo {
         stage_y: sy,
         stage_w: w,
         stage_h: h,
-        radius: ar,
+        radius: spec.corner_ratio() * w.min(h),
     }
 }
 
@@ -164,7 +173,6 @@ struct VideoCache {
 
 pub struct Renderer {
     pub(super) text: TextEngine,
-    pub(super) bezel_aspect: f32,
     pub(super) hover: Option<(f32, f32)>,
     pub(super) started: Instant,
     pub(super) wiz_open_prev: bool,
@@ -195,7 +203,6 @@ impl Renderer {
         let now = Instant::now();
         Self {
             text: TextEngine::new(),
-            bezel_aspect: 786.0 / 1704.0,
             hover: None,
             started: now,
             wiz_open_prev: false,
@@ -245,11 +252,10 @@ impl Renderer {
         if let Some(frame) = &snapshot.frame {
             vr = visual_rotation(frame.width, frame.height, snapshot.display);
             (target_w, target_h) = oriented_size(frame.width, frame.height, snapshot.display);
-            if target_w > 0 && target_h > 0 {
-                self.bezel_aspect = target_w as f32 / target_h as f32;
-            }
         }
-        let geo = geometry(vw, vh, self.bezel_aspect);
+        let frame_aspect = (target_w > 0 && target_h > 0).then(|| target_w as f32 / target_h as f32);
+        let spec = specs::for_product(&state.settings.product_type);
+        let geo = geometry(vw, vh, &spec, frame_aspect);
 
         // Entry-animation bookkeeping.
         if state.wizard_open && !self.wiz_open_prev {
@@ -402,7 +408,7 @@ impl Renderer {
         pixmap.draw_pixmap(sx, sy, stage_pix.as_ref(), &paint, Transform::identity(), None);
         paint::stroke_rr(pixmap, stage_rect, radius_px, Color::from_rgba8(255, 255, 255, 51), 1.5 * ctx.s);
 
-        self.draw_rail(pixmap, ctx, state, hits, false);
+        self.draw_rail(pixmap, geo, state, hits, false);
     }
 
     fn paint_video(&mut self, stage_pix: &mut Pixmap, frame: &VideoFrame, target_w: u32, target_h: u32, vr: i32) {
@@ -664,18 +670,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn geometry_matches_portrait_and_landscape_frames() {
-        let g = geometry(1280, 1920, 786.0 / 1704.0);
-        assert!(!g.landscape);
-        assert!((g.stage_w - 786.0).abs() < 0.01 && (g.stage_h - 1704.0).abs() < 0.01);
-        assert!((g.stage_x - 192.0).abs() < 0.01 && (g.stage_y - 108.0).abs() < 0.01);
-        let g = geometry(2480, 1920, 786.0 / 1704.0 + 0.5);
-        assert!(g.landscape);
-        assert!(g.stage_h <= 1640.0 + 0.01 && g.stage_w <= 2160.0 + 0.01);
+    fn geometry_scales_with_attached_device_inches_and_radius() {
+        let base = specs::for_product("iPhone15,4");
+        let g = geometry(1280, 1920, &base, None);
+        assert!(g.stage_h > g.stage_w);
+        // 6.1" diagonal at 272 design px/inch.
+        let diagonal = (g.stage_w.powi(2) + g.stage_h.powi(2)).sqrt();
+        assert!((diagonal - 6.1 * DESIGN_PX_PER_INCH).abs() < 0.5, "diagonal={diagonal}");
+        assert!(g.stage_w <= AREA_PORTRAIT.2 + 0.01 && g.stage_h <= AREA_PORTRAIT.3 + 0.01);
+        assert!((g.radius - 55.0 / 393.0 * g.stage_w).abs() < 0.01);
+
+        // Larger model draws larger, smaller model draws smaller.
+        let max = specs::for_product("iPhone17,2");
+        let g_max = geometry(1280, 1920, &max, None);
+        let mini = specs::for_product("iPhone14,4");
+        let g_mini = geometry(1280, 1920, &mini, None);
+        assert!(g_max.stage_h > g.stage_h && g.stage_h > g_mini.stage_h);
+        assert!((g_max.stage_h - AREA_PORTRAIT.3).abs() < 1.0, "6.9in fills the 1704px area");
+        // Display corner radius is proportional to the model's own radius.
+        assert!((g_mini.radius - 44.0 / 375.0 * g_mini.stage_w).abs() < 0.01);
+        assert!(g_max.radius > g.radius && g.radius > g_mini.radius);
+    }
+
+    #[test]
+    fn geometry_handles_ipad_and_live_frame_aspect() {
+        let ipad = specs::for_product("iPad17,1");
+        let g = geometry(1280, 1920, &ipad, None);
+        // Tablets clamp to the stage area while keeping their aspect and ratio.
+        assert!(g.stage_w <= AREA_PORTRAIT.2 + 0.01 && g.stage_h <= AREA_PORTRAIT.3 + 0.01);
+        assert!((g.stage_w / g.stage_h - ipad.aspect()).abs() < 0.01);
+        assert!((g.radius - 30.0 / 834.0 * g.stage_w).abs() < 0.01);
+        let gl = geometry(2480, 1920, &ipad, None);
+        assert!(gl.stage_w > gl.stage_h);
+        assert!(gl.stage_w <= AREA_LANDSCAPE.2 + 0.01 && gl.stage_h <= AREA_LANDSCAPE.3 + 0.01);
+        assert!((gl.stage_w / gl.stage_h - 1.0 / ipad.aspect()).abs() < 0.01);
+        // A rotated stream frame drives the stage shape even before the spec
+        // knows that orientation.
+        let rotated = geometry(1280, 1920, &ipad, Some(19.5 / 9.0));
+        assert!((rotated.stage_w / rotated.stage_h - 19.5 / 9.0).abs() < 0.01);
         // Letterboxed window still maps the virtual frame uniformly.
-        let g = geometry(1000, 1000, 786.0 / 1704.0);
-        assert!((g.ctx.s - 1000.0 / 1920.0).abs() < 1e-4);
-        assert!((g.ctx.tx - (1000.0 - 1280.0 * g.ctx.s) / 2.0).abs() < 0.01);
+        let boxed = geometry(1000, 1000, &ipad, None);
+        assert!((boxed.ctx.s - 1000.0 / 1920.0).abs() < 1e-4);
+        assert!((boxed.ctx.tx - (1000.0 - 1280.0 * boxed.ctx.s) / 2.0).abs() < 0.01);
     }
 
     #[test]

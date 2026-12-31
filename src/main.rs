@@ -11,6 +11,7 @@ mod input;
 mod logging;
 mod pasteboard;
 mod paths;
+mod specs;
 mod swdecode;
 mod ui;
 mod vault;

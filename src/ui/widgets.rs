@@ -41,15 +41,18 @@ impl Renderer {
     pub(super) fn draw_rail(
         &mut self,
         pix: &mut Pixmap,
-        ctx: Ctx,
+        geo: &Geo,
         state: &UiState,
         hits: &mut Vec<Hit>,
         wizard: bool,
     ) {
+        let ctx = geo.ctx;
         let s = ctx.s;
         let landscape = pix.width() > pix.height();
         let rail_x = if landscape { 2292.0 } else { 1020.0 };
-        let mut y = 240.0f32;
+        // The rail hangs from the top of the device stage instead of the
+        // bottom, so the groups line up with the phone's top edge.
+        let mut y = geo.stage_y;
 
         let mut groups: Vec<Vec<RailItem>> = vec![vec![RailItem {
             symbol: "drag",
