@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use tiny_skia::{Color, LineCap, Pixmap, PixmapPaint, Transform};
 
+use super::icons;
 use super::paint::{self, rect_ltrb};
 use super::render::{
     local_hit, CursorKind, Geo, Hit, HitAction, Renderer, BLUE, INK, INK2,
@@ -15,12 +16,21 @@ use super::widgets::with_alpha;
 
 const CARD_W: f32 = 722.0;
 const CARD_PAD_X: f32 = 54.0;
-const CARD_PAD_TOP: f32 = 70.0;
-const CARD_PAD_BOT: f32 = 54.0;
+const CARD_PAD_TOP: f32 = 64.0;
+const CARD_PAD_BOT: f32 = 50.0;
 const CARD_RADIUS: f32 = 65.0;
 /// Minimum clearance between the card and the phone screen edge.
 const CARD_INSET: f32 = 32.0;
 const CARD_INSET_Y: f32 = 56.0;
+/// Rounded-square glass tile that opens each onboarding step.
+const HERO_TILE: f32 = 84.0;
+const HERO_TILE_RADIUS: f32 = 25.0;
+const HERO_EYEBROW_TOP: f32 = HERO_TILE + 24.0;
+const HERO_EYEBROW_LINE: f32 = 28.0;
+const HERO_TITLE_TOP: f32 = HERO_EYEBROW_TOP + HERO_EYEBROW_LINE + 4.0;
+const HERO_LEAD_GAP: f32 = 8.0;
+const HERO_BOTTOM: f32 = 26.0;
+const ROW_RADIUS: f32 = 28.0;
 
 const TITLE_INK: [u8; 4] = [16, 16, 19, 255];
 const HINT_INK: [u8; 4] = [107, 107, 118, 255];
@@ -59,9 +69,83 @@ struct LinkOp {
     width: f32,
 }
 
+/// Glass onboarding header for a wizard pane: glyph tile, eyebrow, large
+/// title and a supporting lead, following the iOS 27 setup-assistant rhythm.
+struct HeroOp {
+    icon: &'static str,
+    tint: [u8; 3],
+    eyebrow: String,
+    title: TextSpec,
+    lead: TextSpec,
+    title_y: f32,
+    lead_y: f32,
+}
+
+/// Static copy and accent for one wizard step. `segments` is how many of the
+/// three progress bars are filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepHeader {
+    icon: &'static str,
+    tint: [u8; 3],
+    eyebrow: &'static str,
+    title: &'static str,
+    lead: &'static str,
+    segments: usize,
+}
+
+fn step_header(step: u8) -> StepHeader {
+    match step {
+        1 => StepHeader {
+            icon: "cable",
+            tint: [0, 116, 240],
+            eyebrow: "LANGKAH 1 DARI 3",
+            title: "Hubungkan iPhone",
+            lead: "Colokkan iPhone lewat kabel USB, lalu pilih perangkat di bawah untuk memulai pairing.",
+            segments: 1,
+        },
+        2 => StepHeader {
+            icon: "settings",
+            tint: [86, 80, 214],
+            eyebrow: "PERSIAPAN",
+            title: "Aktifkan Developer Mode",
+            lead: "Developer Mode dibutuhkan agar layanan remote bisa berjalan di iPhone. Ikuti langkah berikut di perangkat.",
+            segments: 1,
+        },
+        3 => StepHeader {
+            icon: "globe",
+            tint: [0, 148, 170],
+            eyebrow: "LANGKAH 2 DARI 3",
+            title: "Pilih device Tailscale",
+            lead: "Tailscale menjadi jalur cadangan saat iPhone tidak berada di Wi-Fi yang sama. Pilih perangkat atau isi IP manual.",
+            segments: 2,
+        },
+        _ => StepHeader {
+            icon: "unlock",
+            tint: [30, 160, 78],
+            eyebrow: "LANGKAH 3 DARI 3",
+            title: "Auto unlock",
+            lead: "PIN atau password disimpan terenkripsi hanya di PC ini dan dipakai untuk membuka kunci iPhone otomatis saat sesi dimulai.",
+            segments: 3,
+        },
+    }
+}
+
+/// Blends a tint toward white (`amount > 0`) or toward black (`amount < 0`).
+fn shade(tint: [u8; 3], amount: f32) -> [u8; 3] {
+    let blend = |c: u8| -> u8 {
+        let v = c as f32;
+        if amount >= 0.0 {
+            (v + (255.0 - v) * amount).round().clamp(0.0, 255.0) as u8
+        } else {
+            (v * (1.0 + amount)).round().clamp(0.0, 255.0) as u8
+        }
+    };
+    [blend(tint[0]), blend(tint[1]), blend(tint[2])]
+}
+
 enum Op {
     Segs { y: f32, active: usize },
-    Title { spec: TextSpec, y: f32 },
+    Hero { y: f32, hero: Box<HeroOp> },
     Text { spec: TextSpec, x: f32, y: f32 },
     Marker { text: String, y: f32 },
     Row { y: f32, row: RowOp },
@@ -93,12 +177,39 @@ impl<'a> Builder<'a> {
         self.y += 10.0 + 30.0;
     }
 
-    fn title(&mut self, text: &str, size: f32, lh: f32, weight: u16, mb: f32) {
-        let spec = TextSpec::single(text, size * self.s, weight, TITLE_INK, lh * self.s).wrap(self.width * self.s);
-        let (_, h) = self.r.measure(&spec);
-        let hd = h / self.s;
-        self.ops.push(Op::Title { spec, y: self.y });
-        self.y += hd + mb;
+    fn hero(
+        &mut self,
+        icon: &'static str,
+        tint: [u8; 3],
+        eyebrow: &str,
+        title: &str,
+        lead: &str,
+    ) {
+        let s = self.s;
+        let title_spec =
+            TextSpec::single(title, 44.0 * s, 700, TITLE_INK, 50.0 * s).wrap(self.width * s);
+        let (_, title_h) = self.r.measure(&title_spec);
+        let title_h = title_h / s;
+        let lead_spec =
+            TextSpec::single(lead, 24.0 * s, 450, INK2, 34.0 * s).wrap(self.width * s);
+        let (_, lead_h) = self.r.measure(&lead_spec);
+        let lead_h = lead_h / s;
+        let title_y = HERO_TITLE_TOP;
+        let lead_y = title_y + title_h + HERO_LEAD_GAP;
+        let height = lead_y + lead_h + HERO_BOTTOM;
+        self.ops.push(Op::Hero {
+            y: self.y,
+            hero: Box::new(HeroOp {
+                icon,
+                tint,
+                eyebrow: eyebrow.to_string(),
+                title: title_spec,
+                lead: lead_spec,
+                title_y,
+                lead_y,
+            }),
+        });
+        self.y += height;
     }
 
     fn para(&mut self, spec: TextSpec, x: f32) {
@@ -110,11 +221,6 @@ impl<'a> Builder<'a> {
 
     fn hint(&mut self, text: &str) {
         let spec = TextSpec::single(text, 24.0 * self.s, 450, HINT_INK, 34.08 * self.s).wrap(self.width * self.s);
-        self.para(spec, 0.0);
-    }
-
-    fn lead(&mut self, text: &str) {
-        let spec = TextSpec::single(text, 24.0 * self.s, 450, INK2, 34.8 * self.s).wrap(self.width * self.s);
         self.para(spec, 0.0);
     }
 
@@ -238,10 +344,12 @@ fn input_row(label: &str, field: FocusField, text: &str, placeholder: &str, mask
 impl Renderer {
     fn layout_wizard(&mut self, state: &UiState, s: f32, content_w: f32) -> (Vec<Op>, f32) {
         let mut b = Builder::new(self, s, content_w);
+        let h = step_header(state.wizard_step);
+        b.segs(h.segments);
+        b.gap(18.0);
+        b.hero(h.icon, h.tint, h.eyebrow, h.title, h.lead);
         match state.wizard_step {
             1 => {
-                b.segs(1);
-                b.title("Hubungkan iPhone", 46.0, 50.0, 700, 28.0);
                 for (i, d) in state.usb_devices.iter().enumerate() {
                     if i > 0 {
                         b.gap(20.0);
@@ -273,8 +381,6 @@ impl Renderer {
                 b.pill(label, HitAction::Pair, enabled, false, 96.0, 30.0);
             }
             2 => {
-                b.segs(1);
-                b.title("Developer Mode", 46.0, 50.0, 700, 28.0);
                 let guide = state.developer_guide_visible();
                 let items = [
                     rich(
@@ -345,8 +451,6 @@ impl Renderer {
                 b.link("Pasangkan ulang", HitAction::RepairAgain);
             }
             3 => {
-                b.segs(2);
-                b.title("Pilih device Tailscale", 46.0, 50.0, 700, 28.0);
                 for (i, d) in state.ts_devices.iter().enumerate() {
                     if i > 0 {
                         b.gap(20.0);
@@ -374,8 +478,6 @@ impl Renderer {
                 b.link("Kembali", HitAction::BackStep2);
             }
             _ => {
-                b.segs(3);
-                b.title("Auto unlock", 46.0, 50.0, 700, 28.0);
                 b.row(input_row("PIN", FocusField::Pin, &state.wizard_pin, "4–8 digit", true));
                 b.gap(20.0);
                 b.row(input_row("Password", FocusField::Password, &state.wizard_password, "Password iPhone", true));
@@ -402,12 +504,21 @@ impl Renderer {
     ) -> f32 {
         let ctx = geo.ctx;
         let s = ctx.s;
+        let stage_rect = ctx.r(geo.stage_x, geo.stage_y, geo.stage_w, geo.stage_h);
+        let sw = (stage_rect.width().round() as u32).max(1);
+        let sh = (stage_rect.height().round() as u32).max(1);
+        let Some(mut stage_pix) = Pixmap::new(sw, sh) else {
+            return 0.0;
+        };
+        let lctx = paint::Ctx { s, tx: 0.0, ty: 0.0 };
 
-        // Phone backdrop where the device stage sits.
-        let phone = ctx.r(geo.stage_x, geo.stage_y, geo.stage_w, geo.stage_h);
-        let phone_r = ctx.l(geo.radius);
+        // Phone backdrop where the device stage sits. The card, its halo and
+        // scrollbar are painted in stage space so the rounded screen clips
+        // them instead of leaking onto the transparent window.
+        let phone = rect_ltrb(0.0, 0.0, sw as f32, sh as f32);
+        let phone_r = lctx.l(geo.radius);
         paint::fill_rr_anglegrad(
-            pix,
+            &mut stage_pix,
             phone,
             phone_r,
             160.0,
@@ -417,9 +528,9 @@ impl Renderer {
                 (1.0, [36, 36, 47, 255]),
             ],
         );
-        paint::inner_top_highlight(pix, phone, phone_r, 1.5 * s, Color::from_rgba8(255, 255, 255, 20));
+        paint::inner_top_highlight(&mut stage_pix, phone, phone_r, 1.5 * s, Color::from_rgba8(255, 255, 255, 20));
         hits.push(Hit {
-            rect: [phone.left(), phone.top(), phone.width(), phone.height()],
+            rect: [stage_rect.left(), stage_rect.top(), stage_rect.width(), stage_rect.height()],
             action: HitAction::Block,
             cursor: CursorKind::Arrow,
         });
@@ -439,14 +550,32 @@ impl Renderer {
         let t = (now.saturating_duration_since(self.wiz_start).as_secs_f32() / 0.30).clamp(0.0, 1.0);
         let e = paint::ease_out(t);
         let dy = 16.0 * (1.0 - e);
-        let card_x = geo.stage_x + (geo.stage_w - card_w) / 2.0;
-        let card_y = geo.stage_y + (geo.stage_h - card_h) / 2.0 + dy;
-        let card_rect = ctx.r(card_x, card_y, card_w, card_h);
-        let radius_px = ctx.l(CARD_RADIUS);
+        let card_x = (geo.stage_w - card_w) / 2.0;
+        let card_y = (geo.stage_h - card_h) / 2.0 + dy;
+        let card_rect = lctx.r(card_x, card_y, card_w, card_h);
+        let radius_px = lctx.l(CARD_RADIUS);
+        let header = step_header(state.wizard_step);
 
-        paint::shadow_rr(pix, card_rect, radius_px, 64.0 * s, 26.0 * s, Color::from_rgba8(0, 0, 0, 102));
+        // Soft accent halo behind the frosted card, tinted per step.
+        paint::glow_rr(
+            &mut stage_pix,
+            card_rect,
+            radius_px,
+            56.0 * s,
+            Color::from_rgba8(header.tint[0], header.tint[1], header.tint[2], 140),
+        );
+        paint::shadow_rr(
+            &mut stage_pix,
+            card_rect,
+            radius_px,
+            64.0 * s,
+            26.0 * s,
+            Color::from_rgba8(0, 0, 0, 102),
+        );
+        let origin = (lctx.x(card_x), lctx.y(card_y));
+        let card_hit_origin = (ctx.x(card_x + geo.stage_x), ctx.y(card_y + geo.stage_y));
         hits.push(Hit {
-            rect: [card_rect.left(), card_rect.top(), card_rect.width(), card_rect.height()],
+            rect: [card_hit_origin.0, card_hit_origin.1, card_rect.width(), card_rect.height()],
             action: HitAction::Block,
             cursor: CursorKind::Arrow,
         });
@@ -460,18 +589,17 @@ impl Renderer {
                 full,
                 radius_px,
                 &[
-                    (0.0, [228, 228, 234, 255]),
-                    (0.03, [215, 215, 222, 255]),
-                    (1.0, [215, 215, 222, 255]),
+                    (0.0, [246, 246, 250, 255]),
+                    (0.035, [232, 232, 238, 255]),
+                    (1.0, [222, 222, 230, 255]),
                 ],
             );
-            let origin = (ctx.x(card_x), ctx.y(card_y));
             self.replay_ops(
                 &mut card,
                 &ops,
                 s,
                 (CARD_PAD_X, CARD_PAD_TOP - scroll),
-                origin,
+                card_hit_origin,
                 (CARD_PAD_X, CARD_PAD_TOP - scroll),
                 (0.0, card_h),
                 state,
@@ -482,20 +610,31 @@ impl Renderer {
                 card.apply_mask(&mask);
             }
             let pp = PixmapPaint { opacity: e, ..Default::default() };
-            pix.draw_pixmap(origin.0.round() as i32, origin.1.round() as i32, card.as_ref(), &pp, Transform::identity(), None);
+            stage_pix.draw_pixmap(origin.0.round() as i32, origin.1.round() as i32, card.as_ref(), &pp, Transform::identity(), None);
         }
-        paint::inner_top_highlight(pix, card_rect, radius_px, 1.5 * s, Color::from_rgba8(255, 255, 255, (217.0 * e).round() as u8));
-        paint::stroke_rr(pix, card_rect, radius_px, Color::from_rgba8(255, 255, 255, (115.0 * e).round() as u8), 1.5 * s);
+        paint::inner_top_highlight(&mut stage_pix, card_rect, radius_px, 1.5 * s, Color::from_rgba8(255, 255, 255, (217.0 * e).round() as u8));
+        paint::stroke_rr(&mut stage_pix, card_rect, radius_px, Color::from_rgba8(255, 255, 255, (115.0 * e).round() as u8), 1.5 * s);
 
         // Thin scrollbar thumb when the pane overflows the card.
         if scroll_max > 0.0 {
             let frac = (card_h / content_h).clamp(0.0, 1.0);
             let thumb_h = (card_h * frac).max(48.0);
             let thumb_y = card_y + (scroll / scroll_max) * (card_h - thumb_h);
-            let thumb = ctx.r(card_x + card_w - 13.0, thumb_y + 6.0, 6.0, (thumb_h - 12.0).max(8.0));
-            paint::fill_rr(pix, thumb, 3.0 * s, Color::from_rgba8(0, 0, 0, (41.0 * e).round() as u8));
+            let thumb = lctx.r(card_x + card_w - 13.0, thumb_y + 6.0, 6.0, (thumb_h - 12.0).max(8.0));
+            paint::fill_rr(&mut stage_pix, thumb, 3.0 * s, Color::from_rgba8(0, 0, 0, (41.0 * e).round() as u8));
         }
 
+        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, ctx.l(geo.radius)) {
+            stage_pix.apply_mask(&mask);
+        }
+        pix.draw_pixmap(
+            stage_rect.left().round() as i32,
+            stage_rect.top().round() as i32,
+            stage_pix.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
         self.draw_rail(pix, geo, state, hits, true);
         scroll_max
     }
@@ -526,9 +665,13 @@ impl Renderer {
         let content_w = card_w - 108.0;
         let (ops, content_y) = {
             let mut b = Builder::new(self, s, content_w);
-            b.title("iPhone terhubung lewat kabel", 40.0, 46.0, 700, 16.0);
-            b.lead(&state.cable_lead);
-            b.gap(8.0);
+            b.hero(
+                "cable",
+                [0, 116, 240],
+                "KABEL USB TERDETEKSI",
+                "iPhone terhubung lewat kabel",
+                &state.cable_lead,
+            );
             if state.repair_active {
                 b.gap(20.0);
                 let p = state.repair_progress.clone().unwrap_or(ProgressBox {
@@ -587,9 +730,9 @@ impl Renderer {
                 cfull,
                 radius_px,
                 &[
-                    (0.0, [233, 233, 239, 255]),
-                    (0.04, [218, 218, 225, 255]),
-                    (1.0, [218, 218, 225, 255]),
+                    (0.0, [246, 246, 250, 255]),
+                    (0.04, [232, 232, 238, 255]),
+                    (1.0, [223, 223, 231, 255]),
                 ],
             );
             self.replay_ops(
@@ -656,8 +799,93 @@ impl Renderer {
                         paint::fill_rr(target, r, 5.0 * s, paint::color(c));
                     }
                 }
-                Op::Title { spec, y } => {
-                    self.text.draw(target, spec, dx * s, (dy + *y) * s);
+                Op::Hero { y, hero } => {
+                    let rx = dx;
+                    let ry = dy + *y;
+                    let s2 = s;
+                    let tr = rect_ltrb(
+                        rx * s2,
+                        ry * s2,
+                        (rx + HERO_TILE) * s2,
+                        (ry + HERO_TILE) * s2,
+                    );
+                    let tile_r = HERO_TILE_RADIUS * s2;
+                    let [tr_r, tr_g, tr_b] = hero.tint;
+                    let light = shade(hero.tint, 0.30);
+                    let deep = shade(hero.tint, -0.16);
+                    let glow = rect_ltrb(
+                        tr.left(),
+                        tr.top() + 12.0 * s2,
+                        tr.right(),
+                        tr.bottom() + 12.0 * s2,
+                    );
+                    paint::glow_rr(
+                        target,
+                        glow,
+                        tile_r,
+                        28.0 * s2,
+                        Color::from_rgba8(tr_r, tr_g, tr_b, 160),
+                    );
+                    paint::shadow_rr(
+                        target,
+                        tr,
+                        tile_r,
+                        18.0 * s2,
+                        6.0 * s2,
+                        Color::from_rgba8(tr_r / 3, tr_g / 3, tr_b / 3, 76),
+                    );
+                    paint::fill_rr_linear(
+                        target,
+                        tr,
+                        tile_r,
+                        (tr.left(), tr.top()),
+                        (tr.right(), tr.bottom()),
+                        &[
+                            (0.0, [light[0], light[1], light[2], 255]),
+                            (0.52, [tr_r, tr_g, tr_b, 255]),
+                            (1.0, [deep[0], deep[1], deep[2], 255]),
+                        ],
+                    );
+                    paint::inner_top_highlight(
+                        target,
+                        tr,
+                        tile_r,
+                        1.5 * s2,
+                        Color::from_rgba8(255, 255, 255, 104),
+                    );
+                    paint::stroke_rr(
+                        target,
+                        tr,
+                        tile_r,
+                        Color::from_rgba8(255, 255, 255, 76),
+                        1.2 * s2,
+                    );
+                    let glyph = 44.0;
+                    icons::draw(
+                        target,
+                        hero.icon,
+                        (rx + (HERO_TILE - glyph) / 2.0) * s2,
+                        (ry + (HERO_TILE - glyph) / 2.0) * s2,
+                        glyph * s2,
+                        1.9,
+                        Color::from_rgba8(255, 255, 255, 255),
+                    );
+                    let accent = shade(hero.tint, -0.22);
+                    let eyebrow_spec = TextSpec::single(
+                        hero.eyebrow.clone(),
+                        21.0 * s2,
+                        700,
+                        [accent[0], accent[1], accent[2], 255],
+                        28.0 * s2,
+                    );
+                    self.text.draw(
+                        target,
+                        &eyebrow_spec,
+                        rx * s2,
+                        (ry + HERO_EYEBROW_TOP) * s2,
+                    );
+                    self.text.draw(target, &hero.title, rx * s2, (ry + hero.title_y) * s2);
+                    self.text.draw(target, &hero.lead, rx * s2, (ry + hero.lead_y) * s2);
                 }
                 Op::Text { spec, x, y } => {
                     self.text.draw(target, spec, (dx + *x) * s, (dy + *y) * s);
@@ -681,8 +909,9 @@ impl Renderer {
                         hit_origin.1 + (hy + 86.0) * s,
                     );
                     let hot = row.action.is_some() && self.hovered(hover_rect);
-                    paint::shadow_rr(target, rr, 43.0 * s, 3.0 * s, 1.0 * s, Color::from_rgba8(0, 0, 0, 13));
-                    paint::fill_rr(target, rr, 43.0 * s, if hot { paint::rgb(250, 250, 252) } else { paint::rgb(255, 255, 255) });
+                    paint::shadow_rr(target, rr, ROW_RADIUS * s, 12.0 * s, 3.0 * s, Color::from_rgba8(0, 0, 0, 20));
+                    paint::fill_rr(target, rr, ROW_RADIUS * s, if hot { paint::rgb(244, 246, 250) } else { paint::rgb(255, 255, 255) });
+                    paint::stroke_rr(target, rr, ROW_RADIUS * s, Color::from_rgba8(0, 0, 0, 14), 1.0 * s);
 
                     let trailing_w: f32;
                     match &row.trailing {
@@ -696,7 +925,7 @@ impl Renderer {
                             let focused = state.focus == *field;
                             if focused {
                                 let ring = rect_ltrb(rr.left() - 1.5 * s, rr.top() - 1.5 * s, rr.right() + 1.5 * s, rr.bottom() + 1.5 * s);
-                                paint::stroke_rr(target, ring, 44.5 * s, paint::color(BLUE), 3.0 * s);
+                                paint::stroke_rr(target, ring, (ROW_RADIUS + 1.5) * s, paint::color(BLUE), 3.0 * s);
                             }
                             let (shown, color) = if text.is_empty() {
                                 (placeholder.clone(), [17, 17, 20, 82])
@@ -816,19 +1045,27 @@ impl Renderer {
                         hit_origin.1 + (hy + pill.height) * s,
                     );
                     let hot = pill.enabled && self.hovered(hover_rect);
-                    let k = if pill.enabled { 1.0 } else { 0.42 };
-                    let (bg, fg) = if pill.secondary {
-                        ([255, 255, 255, 255], BLUE)
-                    } else if hot {
-                        ([0, 131, 255, 255], [255, 255, 255, 255])
+                    let k = if pill.enabled { 1.0 } else { 0.55 };
+                    let (label_color, weight) = if pill.secondary {
+                        paint::shadow_rr(target, rr, radius, 8.0 * s, 2.0 * s, Color::from_rgba8(0, 0, 0, 24));
+                        let fill = if hot { [236, 244, 255, 255] } else { [255, 255, 255, 255] };
+                        paint::fill_rr(target, rr, radius, Color::from_rgba8(fill[0], fill[1], fill[2], fill[3]));
+                        paint::stroke_rr(target, rr, radius, Color::from_rgba8(0, 0, 0, 16), 1.0 * s);
+                        (with_alpha(BLUE, k), 600)
+                    } else if pill.enabled {
+                        let top = if hot { [28, 144, 255, 255] } else { [12, 132, 255, 255] };
+                        let bottom = if hot { [0, 114, 244, 255] } else { [0, 100, 230, 255] };
+                        paint::glow_rr(target, rr, radius, 14.0 * s, Color::from_rgba8(0, 110, 245, 90));
+                        paint::shadow_rr(target, rr, radius, 12.0 * s, 5.0 * s, Color::from_rgba8(0, 62, 170, 84));
+                        paint::fill_rr_vgrad(target, rr, radius, &[(0.0, top), (1.0, bottom)]);
+                        paint::inner_top_highlight(target, rr, radius, 1.4 * s, Color::from_rgba8(255, 255, 255, 72));
+                        paint::stroke_rr(target, rr, radius, Color::from_rgba8(255, 255, 255, 34), 1.0 * s);
+                        ([255, 255, 255, 255], 600)
                     } else {
-                        (BLUE, [255, 255, 255, 255])
+                        paint::fill_rr(target, rr, radius, Color::from_rgba8(120, 120, 128, 56));
+                        ([60, 60, 67, 122], 600)
                     };
-                    if pill.secondary {
-                        paint::shadow_rr(target, rr, radius, 4.0 * s, 1.0 * s, Color::from_rgba8(0, 0, 0, 20));
-                    }
-                    paint::fill_rr(target, rr, radius, Color::from_rgba8(bg[0], bg[1], bg[2], (bg[3] as f32 * k).round() as u8));
-                    let spec = TextSpec::single(pill.label.clone(), pill.font * s, 600, with_alpha(fg, k), pill.font * 1.2 * s);
+                    let spec = TextSpec::single(pill.label.clone(), pill.font * s, weight, label_color, pill.font * 1.2 * s);
                     let (tw, th) = self.text.measure(&spec);
                     self.text.draw(target, &spec, rr.left() + (rr.width() - tw) / 2.0, rr.top() + (rr.height() - th) / 2.0);
                     let visible = hy >= clip.0 - 0.5 && hy + pill.height <= clip.1 + 0.5;
@@ -854,8 +1091,17 @@ impl Renderer {
                         hit_origin.1 + (hy + 40.0) * s,
                     );
                     let hot = self.hovered(hover_rect);
-                    let color = if hot { [0, 110, 230, 255] } else { BLUE };
-                    let spec = TextSpec::single(link.label.clone(), 28.0 * s, 500, color, 40.0 * s);
+                    if hot {
+                        let pill_bg = rect_ltrb(
+                            (rx - 10.0) * s,
+                            (ry + 1.0) * s,
+                            (rx + link.width + 10.0) * s,
+                            (ry + 39.0) * s,
+                        );
+                        paint::fill_rr(target, pill_bg, 19.0 * s, Color::from_rgba8(0, 122, 255, 22));
+                    }
+                    let color = if hot { [0, 104, 224, 255] } else { BLUE };
+                    let spec = TextSpec::single(link.label.clone(), 28.0 * s, 600, color, 40.0 * s);
                     self.text.draw(target, &spec, (rx + 14.0) * s, ry * s);
                     if hy >= clip.0 - 0.5 && hy + 40.0 <= clip.1 + 0.5 {
                         hits.push(local_hit(hit_origin, s, hx, hy, link.width, 40.0, link.action.clone(), CursorKind::Hand));
@@ -863,5 +1109,55 @@ impl Renderer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_headers_cover_all_onboarding_steps() {
+        let headers: Vec<StepHeader> = (1..=4).map(step_header).collect();
+        assert_eq!(
+            headers.iter().map(|h| h.segments).collect::<Vec<_>>(),
+            vec![1, 1, 2, 3]
+        );
+        for (i, h) in headers.iter().enumerate() {
+            assert!(!h.eyebrow.is_empty(), "step {} eyebrow", i + 1);
+            assert!(!h.title.is_empty(), "step {} title", i + 1);
+            assert!(!h.lead.is_empty(), "step {} lead", i + 1);
+            assert!(!icons::icon(h.icon).is_empty(), "step {} icon", i + 1);
+        }
+        // Every step gets its own glyph and accent so the panes read apart.
+        for i in 0..headers.len() {
+            for j in i + 1..headers.len() {
+                assert_ne!(headers[i].icon, headers[j].icon);
+                assert_ne!(headers[i].tint, headers[j].tint);
+            }
+        }
+        // Unknown steps fall back to the final pane instead of panicking.
+        assert_eq!(step_header(9), step_header(4));
+    }
+
+    #[test]
+    fn hero_layout_stacks_tile_eyebrow_title_and_lead() {
+        const {
+            assert!(HERO_EYEBROW_TOP > HERO_TILE);
+            assert!(HERO_TITLE_TOP > HERO_EYEBROW_TOP + HERO_EYEBROW_LINE);
+            assert!(HERO_LEAD_GAP > 0.0);
+            assert!(HERO_BOTTOM > 0.0);
+        }
+    }
+
+    #[test]
+    fn shade_blends_tint_both_directions() {
+        assert_eq!(shade([100, 100, 100], 0.0), [100, 100, 100]);
+        assert_eq!(shade([100, 100, 100], -1.0), [0, 0, 0]);
+        assert_eq!(shade([100, 100, 100], 1.0), [255, 255, 255]);
+        let lighter = shade([0, 100, 200], 0.5);
+        assert_eq!(lighter, [128, 178, 228]);
+        let darker = shade([0, 100, 200], -0.25);
+        assert_eq!(darker, [0, 75, 150]);
     }
 }

@@ -72,6 +72,16 @@ static DRAG: &[Prim] = &[
     Prim::Dot(9.0, 17.0, 1.4),
     Prim::Dot(15.0, 17.0, 1.4),
 ];
+static CABLE: &[Prim] = &[
+    Prim::Path("M9 3v5M15 3v5"),
+    Prim::Path("M7 8h10v3.5a5 5 0 0 1-10 0z"),
+    Prim::Path("M12 16.5V21"),
+];
+static GLOBE: &[Prim] = &[
+    Prim::Circle(12.0, 12.0, 8.5),
+    Prim::Path("M3.5 12h17"),
+    Prim::Path("M12 3.5c2.6 2.6 4 5.5 4 8.5s-1.4 5.9-4 8.5c-2.6-2.6-4-5.5-4-8.5s1.4-5.9 4-8.5z"),
+];
 
 pub fn icon(name: &str) -> &'static [Prim] {
     match name {
@@ -91,6 +101,8 @@ pub fn icon(name: &str) -> &'static [Prim] {
         "minimize" => MINIMIZE,
         "close" => CLOSE,
         "drag" => DRAG,
+        "cable" => CABLE,
+        "globe" => GLOBE,
         _ => PROGRAMMABLE,
     }
 }
