@@ -741,68 +741,64 @@ impl Engine {
         let task = tokio::spawn(async move {
             emit(
                 "status",
-                json!({ "phase": "wifi", "message": "Mencari iPhone di Wi-Fi lokal..." }),
+                json!({ "phase": "connecting", "message": "Memeriksa kabel USB..." }),
             );
+            let usb_attached = usb::usb_present(&ctx.udid).await;
+            // While the paired cable is attached, USB is the only candidate:
+            // falling through to Wi-Fi/Tailscale would silently demote a live
+            // cable session and hide a broken USB tunnel behind a retry loop.
+            let plan = connect_plan(usb_attached, ctx.tailscale_ip.is_some());
             let progress = status_progress(emit.clone());
-            let wifi = network::connect_wifi(&ctx.host_id, &ctx.rp).await;
-            let (transport, result) = match wifi {
-                Ok(session) => {
-                    let result = prepare_session(
-                        session,
-                        Transport::Wifi,
-                        &ctx,
-                        &ddi_root,
-                        &progress,
-                    )
-                    .await;
-                    (Transport::Wifi, result)
-                }
-                Err(wifi_err) => match ctx.tailscale_ip {
-                    Some(ip) => {
-                        emit(
-                            "status",
-                            json!({ "phase": "tailscale", "message": format!("Wi-Fi tidak menjawab; mencoba Tailscale {ip}...") }),
-                        );
-                        match network::connect_tailscale(ip, 0, &ctx.host_id, &ctx.rp).await {
-                            Ok(session) => {
-                                let result = prepare_session(
-                                    session,
-                                    Transport::Tailscale,
-                                    &ctx,
-                                    &ddi_root,
-                                    &progress,
-                                )
-                                .await;
-                                (Transport::Tailscale, result)
-                            }
-                            Err(ts_err) => {
-                                let kind = if wifi_err.kind == ConnectFailure::PairingRejected
-                                    || ts_err.kind == ConnectFailure::PairingRejected
-                                {
-                                    ConnectFailure::PairingRejected
-                                } else {
-                                    ConnectFailure::Transient
-                                };
-                                (
-                                    Transport::Tailscale,
-                                    Err(ConnectError {
-                                        kind,
-                                        message: format!("Wi-Fi: {wifi_err} | Tailscale: {ts_err}"),
-                                    }),
-                                )
-                            }
-                        }
-                    }
-                    None => (
-                        Transport::Wifi,
-                        Err(ConnectError {
-                            kind: wifi_err.kind,
-                            message: format!(
-                                "Wi-Fi: {wifi_err} | Tailscale belum dipilih di wizard, fallback tidak tersedia."
-                            ),
-                        }),
+            let mut failures: Vec<(Transport, ConnectError)> = Vec::new();
+            let mut connected: Option<(Transport, Session)> = None;
+            for transport in plan {
+                match transport {
+                    Transport::Usb => emit(
+                        "status",
+                        json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone lewat kabel USB..." }),
                     ),
-                },
+                    Transport::Wifi => emit(
+                        "status",
+                        json!({ "phase": "wifi", "message": "Mencari iPhone di Wi-Fi lokal..." }),
+                    ),
+                    Transport::Tailscale => emit(
+                        "status",
+                        json!({ "phase": "tailscale", "message": format!("Mencoba Tailscale {}...", ctx.tailscale_ip.map(|ip| ip.to_string()).unwrap_or_default()) }),
+                    ),
+                }
+                let attempt = match transport {
+                    Transport::Usb => usb::connect(&ctx.udid).await.map_err(|e| {
+                        ConnectError::transient(format!("Koneksi lewat kabel gagal: {e}"))
+                    }),
+                    Transport::Wifi => network::connect_wifi(&ctx.host_id, &ctx.rp).await,
+                    Transport::Tailscale => match ctx.tailscale_ip {
+                        Some(ip) => {
+                            network::connect_tailscale(ip, 0, &ctx.host_id, &ctx.rp).await
+                        }
+                        None => Err(ConnectError::transient(
+                            "Tailscale belum dipilih di wizard.",
+                        )),
+                    },
+                };
+                match attempt {
+                    Ok(session) => {
+                        connected = Some((transport, session));
+                        break;
+                    }
+                    Err(e) => failures.push((transport, e)),
+                }
+            }
+            let (transport, result) = match connected {
+                Some((transport, session)) => {
+                    let result =
+                        prepare_session(session, transport, &ctx, &ddi_root, &progress).await;
+                    (transport, result)
+                }
+                None => {
+                    let (transport, error) =
+                        aggregate_connect_failures(failures, ctx.tailscale_ip.is_some());
+                    (transport, Err(error))
+                }
             };
             let _ = internal.send(Internal::ConnectDone { transport, result });
         });
@@ -1461,6 +1457,61 @@ impl Engine {
     }
 }
 
+/// Transport order for a fresh connection attempt. A paired iPhone on the
+/// cable gets USB only; otherwise local Wi-Fi is tried before the Tailscale
+/// peer. USB failures are reported instead of being masked by a Wi-Fi
+/// fallback, so the UI never claims Wi-Fi while the cable is attached.
+fn connect_plan(usb_attached: bool, tailscale_configured: bool) -> Vec<Transport> {
+    if usb_attached {
+        return vec![Transport::Usb];
+    }
+    let mut plan = vec![Transport::Wifi];
+    if tailscale_configured {
+        plan.push(Transport::Tailscale);
+    }
+    plan
+}
+
+/// Combines every failed transport attempt into the single error surfaced by
+/// the connection supervisor. A pairing rejection anywhere is terminal, and
+/// the message keeps each transport's reason in attempt order.
+fn aggregate_connect_failures(
+    failures: Vec<(Transport, ConnectError)>,
+    tailscale_configured: bool,
+) -> (Transport, ConnectError) {
+    let rejected = failures
+        .iter()
+        .any(|(_, error)| error.kind == ConnectFailure::PairingRejected);
+    let message = failures
+        .iter()
+        .map(|(transport, error)| format!("{}: {}", transport.label(), error.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let message = if tailscale_configured {
+        message
+    } else if message.is_empty() {
+        "Tailscale belum dipilih di wizard, fallback tidak tersedia.".to_string()
+    } else {
+        format!("{message} | Tailscale belum dipilih di wizard, fallback tidak tersedia.")
+    };
+    let transport = failures
+        .last()
+        .map(|(transport, _)| *transport)
+        .unwrap_or(Transport::Wifi);
+    let kind = if rejected {
+        ConnectFailure::PairingRejected
+    } else {
+        ConnectFailure::Transient
+    };
+    (
+        transport,
+        ConnectError {
+            kind,
+            message,
+        },
+    )
+}
+
 fn not_ready_message(missing: &[&str], reason: &str) -> String {
     format!(
         "iPhone terhubung, tetapi layanan remote belum aktif: {reason}\n\nDi iPhone: Settings > Privacy & Security > Developer Mode, nyalakan, restart iPhone, buka kunci layar, lalu tekan Hubungkan.\n\nLayanan yang belum tersedia: {}",
@@ -1910,5 +1961,49 @@ mod tests {
         assert!(awake_active(&awake, Instant::now()));
         stop_hid(None, &awake).await;
         assert!(!awake_active(&awake, Instant::now()));
+    }
+
+    #[test]
+    fn connect_plan_prefers_usb_then_wifi_then_tailscale() {
+        assert_eq!(connect_plan(true, true), vec![Transport::Usb]);
+        assert_eq!(connect_plan(true, false), vec![Transport::Usb]);
+        assert_eq!(
+            connect_plan(false, true),
+            vec![Transport::Wifi, Transport::Tailscale]
+        );
+        assert_eq!(connect_plan(false, false), vec![Transport::Wifi]);
+    }
+
+    #[test]
+    fn connect_failure_aggregate_preserves_order_and_pairing_rejection() {
+        let (transport, error) = aggregate_connect_failures(
+            vec![
+                (
+                    Transport::Wifi,
+                    ConnectError::transient("tidak ditemukan"),
+                ),
+                (
+                    Transport::Tailscale,
+                    ConnectError::pairing_rejected("ditolak"),
+                ),
+            ],
+            true,
+        );
+        assert_eq!(transport, Transport::Tailscale);
+        assert_eq!(error.kind, ConnectFailure::PairingRejected);
+        assert_eq!(
+            error.message,
+            "Wi-Fi lokal: tidak ditemukan | Tailscale: ditolak"
+        );
+        let (transport, error) = aggregate_connect_failures(
+            vec![(Transport::Usb, ConnectError::transient("kabel putus"))],
+            false,
+        );
+        assert_eq!(transport, Transport::Usb);
+        assert_eq!(error.kind, ConnectFailure::Transient);
+        assert_eq!(
+            error.message,
+            "Kabel USB: kabel putus | Tailscale belum dipilih di wizard, fallback tidak tersedia."
+        );
     }
 }
