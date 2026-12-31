@@ -18,9 +18,11 @@ use rust_h265::{parse_nal, Decoder, Frame, PixelData};
 use crate::hevc;
 use crate::video::VideoBus;
 
-/// Longest decoded side published to the UI. Keeps RGBA frames near 2 MiB
-/// while staying legible on the phone-sized stage.
-pub const MAX_OUTPUT_SIDE: u32 = 1024;
+/// Longest decoded side published to the UI: 1280 px is the 720p tier for a
+/// landscape frame and caps a portrait iPhone stream at 590x1280 (~3 MiB
+/// RGBA). The device still encodes native resolution; scaling here keeps the
+/// UI upload and RGBA allocation at 720p so slow PCs do not fall behind.
+pub const MAX_OUTPUT_SIDE: u32 = 1280;
 
 const AU_QUEUE: usize = 4;
 
@@ -174,6 +176,22 @@ pub fn yuv_to_rgba_scaled(frame: &Frame, max_side: u32) -> Option<(u32, u32, Vec
     )
 }
 
+/// Output dimensions for a `width`x`height` source whose longest side is
+/// capped at `max_side`, preserving aspect ratio with round-half-up.
+fn scaled_dims(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if max_side == 0 || longest <= max_side {
+        return (width.max(1), height.max(1));
+    }
+    let m = u64::from(max_side);
+    let l = u64::from(longest);
+    let fit = |side: u32| -> u32 {
+        let n = u64::from(side) * m;
+        ((n + l / 2) / l).max(1) as u32
+    };
+    (fit(width), fit(height))
+}
+
 /// Plane-level converter behind [`yuv_to_rgba_scaled`]; kept separate so the
 /// colour conversion is testable without a decoded [`Frame`] (non-exhaustive).
 #[allow(clippy::too_many_arguments)]
@@ -206,16 +224,7 @@ pub fn yuv_planes_to_rgba(
     let shift = plane_shift(bit_depth);
 
     // Keep aspect ratio; integer arithmetic so the published size is exact.
-    let scale = (max_side as u64 * 1024) / (sw.max(sh) as u64);
-    let (dw, dh) = if scale < 1024 {
-        let s = scale;
-        (
-            ((sw as u64 * s + 512) / 1024).max(1) as u32,
-            ((sh as u64 * s + 512) / 1024).max(1) as u32,
-        )
-    } else {
-        (sw as u32, sh as u32)
-    };
+    let (dw, dh) = scaled_dims(width, height, max_side);
     let dw_us = dw as usize;
     let dh_us = dh as usize;
     let mut out = vec![0u8; dw_us * dh_us * 4];
@@ -329,5 +338,17 @@ mod tests {
     #[test]
     fn four_two_two_is_rejected() {
         assert!(convert_8bit(2, 2, vec![16; 4], vec![128; 2], vec![128; 2], 2, 1024).is_none());
+    }
+
+    #[test]
+    fn scaled_dims_cap_longest_side_at_720p() {
+        // Native iPhone 15 Pro portrait -> 720-width-class portrait at 1280 tall.
+        assert_eq!(scaled_dims(1179, 2556, MAX_OUTPUT_SIDE), (590, 1280));
+        // Landscape 1920x1080 -> exact 1280x720.
+        assert_eq!(scaled_dims(1920, 1080, MAX_OUTPUT_SIDE), (1280, 720));
+        // Smaller frames pass through untouched.
+        assert_eq!(scaled_dims(640, 360, MAX_OUTPUT_SIDE), (640, 360));
+        // Degenerate inputs never produce a zero dimension.
+        assert_eq!(scaled_dims(0, 100, MAX_OUTPUT_SIDE), (1, 100));
     }
 }
