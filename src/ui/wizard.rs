@@ -341,6 +341,12 @@ fn input_row(label: &str, field: FocusField, text: &str, placeholder: &str, mask
     }
 }
 
+/// Masks a secret without shaping one bullet per character: a pasted 4096-char
+/// value renders as 18 dots just like the settings panel.
+fn masked_input(text: &str) -> String {
+    "•".repeat(text.chars().count().min(18))
+}
+
 impl Renderer {
     fn layout_wizard(&mut self, state: &UiState, s: f32, content_w: f32) -> (Vec<Op>, f32) {
         let mut b = Builder::new(self, s, content_w);
@@ -1047,10 +1053,21 @@ impl Renderer {
                             let (shown, color) = if text.is_empty() {
                                 (placeholder.clone(), [17, 17, 20, 82])
                             } else if *masked {
-                                ("•".repeat(text.chars().count()), INK)
+                                (masked_input(text), INK)
                             } else {
                                 (text.clone(), INK)
                             };
+                            // Keep the value inside the row and leave room for
+                            // the row label's ellipsis when the value is long.
+                            let max_input_w = (rr.width() - 124.0 * s).max(0.0);
+                            let shown = self.text.fit_single_line(
+                                &shown,
+                                28.0 * s,
+                                500,
+                                color,
+                                36.0 * s,
+                                max_input_w,
+                            );
                             let spec = TextSpec::single(shown, 28.0 * s, 500, color, 36.0 * s);
                             let (iw, ih) = self.text.measure(&spec);
                             let ix = rr.right() - 32.0 * s - iw;
@@ -1291,5 +1308,12 @@ mod tests {
         assert_eq!(lighter, [128, 178, 228]);
         let darker = shade([0, 100, 200], -0.25);
         assert_eq!(darker, [0, 75, 150]);
+    }
+
+    #[test]
+    fn masked_input_caps_bullets_for_long_secrets() {
+        assert_eq!(masked_input(""), "");
+        assert_eq!(masked_input("1234"), "••••");
+        assert_eq!(masked_input(&"x".repeat(4096)).chars().count(), 18);
     }
 }

@@ -889,7 +889,7 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **303 passed, 0 failed** (303 test
+- `cargo test --release` pada tree ini: **304 passed, 0 failed** (304 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
@@ -898,14 +898,15 @@ sebagai event baru.
   batas baca clipboard, teks host 64 MB, pembersihan folder staging clipboard
   saat task dibatalkan, penulisan clipboard yang mempertahankan isi lama saat
   alokasi/gagal, AltGr bukan shortcut field/remote, notice teks host terlalu
-  besar sebagai warning sidebar, serta UI baru).
+  besar sebagai warning sidebar, masking field wizard maksimal 18 titik, serta
+  UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.116.352
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.107.136
   byte**, SHA-256
-  `DA759B7BC139D9B065C367A4AACBA8530327D5BBB09B34CF02A84E1B3560B1D7`
-  (2027-01-01 23:58:36).
+  `993D1EB3026EDFB1E963614C25C67E0681411C38FEF38601AAD04DF8B0DC016E`
+  (2027-01-02 00:05:06).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -995,6 +996,14 @@ sebagai event baru.
   dengan `remote_key_chord` yang berbagi `is_altgr`. Test:
   `ui::tests::altgr_is_not_a_field_or_remote_shortcut` dan perluasan
   `ui::tests::remote_key_chord_preserves_shift_and_maps_shortcuts`.
+- **Field wizard panjang tidak meluber dari kartu.** Field `IP manual` dan
+  `PIN / Password` di wizard dibatasi `MAX_FIELD_CHARS = 4096`; sebelumnya teks
+  field dirender penuh lalu rata kanan sehingga nilai sangat panjang keluar dari
+  baris/kartu dan field password membuat/men-shape satu titik per karakter.
+  Sekarang nilai/password di wizard difit dengan `fit_single_line` ke lebar
+  baris yang tersisa (`rr.width() - 124 * s`, menyisakan padding dan ruang label)
+  dan masking memakai `masked_input` maksimal 18 titik seperti panel Settings.
+  Test: `ui::wizard::tests::masked_input_caps_bullets_for_long_secrets`.
 - **Notice teks clipboard PC terlalu besar tampil sebagai warning sidebar.**
   `CLIP_NOTICE_KINDS` di `UiState::on_clipboard_event` sebelumnya tidak memuat
   `host_text_too_large`, sehingga `Teks di clipboard PC melebihi batas 64 MB.
@@ -1079,6 +1088,7 @@ sebagai event baru.
   `ui::tests::remote_key_chord_preserves_shift_and_maps_shortcuts`,
   `ui::tests::altgr_is_not_a_field_or_remote_shortcut`,
   `ui::state::tests::host_file_rejections_are_sidebar_warnings`,
+  `ui::wizard::tests::masked_input_caps_bullets_for_long_secrets`,
   `ui::tests::clicks_outside_fields_blur_but_field_hits_keep_focus`,
   `ui::tests::drops_are_ignored_while_closing_or_modal`,
   `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`,
