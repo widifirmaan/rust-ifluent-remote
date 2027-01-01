@@ -299,7 +299,7 @@ impl Shell {
     }
 
     fn paint(&mut self, now: Instant) {
-        let snap = self.video.snapshot();
+        let (snap, gen) = self.video.snapshot_with_generation();
         let output = self.renderer.render(
             &mut self.pixmap,
             &mut self.state,
@@ -311,7 +311,10 @@ impl Shell {
         if let Some(gdi) = &self.gdi {
             gdi.upload(self.hwnd, &self.pixmap);
         }
-        self.last_video_gen = self.video.generation();
+        // Record the generation that was actually snapshotted, not the live
+        // counter after painting: a frame published mid-paint stays pending
+        // and triggers the next tick's repaint.
+        self.last_video_gen = gen;
         self.output = Some(output);
         self.sync_timer();
     }
@@ -605,6 +608,10 @@ impl Shell {
             }
             HitAction::SettingsRow(SettingsRowKind::IdleTimeout) => {
                 let seconds = next_idle_timeout(self.state.settings.idle_seconds);
+                // Update optimistically so rapid clicks advance through the
+                // presets; the engine's idle_timeout reply confirms the same
+                // value once persisted.
+                self.state.settings.idle_seconds = seconds;
                 self.send(Command::SetIdleSeconds { seconds });
             }
             HitAction::SettingsRow(SettingsRowKind::Repair) => {
@@ -1173,7 +1180,10 @@ impl Shell {
             WM_RBUTTONUP => {
                 let (x, y) = self.client_cursor(lparam);
                 if let Some((HitAction::Stage, _)) = self.hit_at(x, y) {
-                    if self.state.connected && !self.state.any_modal_open() {
+                    if self.state.connected
+                        && self.state.media_running
+                        && !self.state.any_modal_open()
+                    {
                         self.send(Command::RemoteButton {
                             name: "home".to_string(),
                         });
@@ -1314,13 +1324,50 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+const EVENT_QUEUE_CAP: usize = 4096;
+
+/// Lifecycle/terminal events that must survive a flood of progress or
+/// clipboard traffic. Dropping one of these wedges modals or misses a final
+/// state transition.
+fn is_critical_event(name: &str) -> bool {
+    matches!(
+        name,
+        "exit"
+            | "init_state"
+            | "pair_done"
+            | "pair_error"
+            | "wizard_ready"
+            | "wizard_error"
+            | "wizard_done"
+            | "wizard_prepare_error"
+            | "disconnected"
+            | "connection_error"
+            | "cable_detected"
+            | "cable_gone"
+            | "settings_updated"
+            | "tailscale_error"
+            | "usb_error"
+    )
+}
+
+/// Bounded event queue that drops the oldest non-critical event first. If the
+/// queue is somehow all critical, the oldest is dropped to keep the cap hard.
+fn enqueue_event(q: &mut Vec<(String, Value)>, name: &str, payload: Value, cap: usize) {
+    if q.len() >= cap {
+        if let Some(pos) = q.iter().position(|(n, _)| !is_critical_event(n)) {
+            q.remove(pos);
+        } else {
+            q.remove(0);
+        }
+        tracing::warn!(event = name, cap, "UI event queue full; dropped oldest event");
+    }
+    q.push((name.to_string(), payload));
+}
+
 fn make_emit(events: Arc<Mutex<Vec<(String, Value)>>>, hwnd: Arc<AtomicIsize>) -> Emit {
     Arc::new(move |name: &str, payload: Value| {
         if let Ok(mut q) = events.lock() {
-            if q.len() > 4096 {
-                q.remove(0);
-            }
-            q.push((name.to_string(), payload));
+            enqueue_event(&mut q, name, payload, EVENT_QUEUE_CAP);
         }
         let h = hwnd.load(Ordering::Acquire);
         if h != 0 {
@@ -1331,19 +1378,15 @@ fn make_emit(events: Arc<Mutex<Vec<(String, Value)>>>, hwnd: Arc<AtomicIsize>) -
     })
 }
 
-fn sending_host() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "ifluent-remote".to_string())
-}
-
 /// Closing the settings sheet from the rail toggle, the close button or
 /// Escape. A dirty credential is sent for saving and the sheet stays open
 /// until `settings_updated` confirms (or a validation error keeps it open);
 /// an unchanged field closes locally right away. Returns the command to send.
 fn settings_close_action(state: &mut UiState) -> Option<Command> {
     if state.settings_credential_dirty() {
+        if state.settings_secret_pending.as_deref() == Some(state.settings_secret.as_str()) {
+            return None;
+        }
         state.settings_secret_pending = Some(state.settings_secret.clone());
         Some(Command::SetUnlockSecret {
             secret: state.settings_secret.clone(),
@@ -1513,7 +1556,7 @@ pub fn run(
         vault,
         video.clone(),
         emit,
-        sending_host(),
+        crate::device::sending_host(),
     );
     runtime.spawn(engine.run(cmd_rx));
 
@@ -1729,6 +1772,9 @@ mod tests {
             settings_close_action(&mut state),
             Some(Command::SetUnlockSecret { secret }) if secret.is_empty()
         ));
+        // Repeating the close action while the same value is pending must not
+        // enqueue a duplicate save.
+        assert!(settings_close_action(&mut state).is_none());
         // settings_updated confirms the save and clears the dirty flag.
         state.on_engine_event(
             "settings_updated",
@@ -1737,6 +1783,23 @@ mod tests {
         );
         assert!(!state.settings_open);
         assert!(!state.settings_credential_dirty());
+    }
+
+    #[test]
+    fn event_queue_drops_oldest_non_critical_and_keeps_critical() {
+        let mut q: Vec<(String, serde_json::Value)> = Vec::new();
+        let cap = 4;
+        enqueue_event(&mut q, "init_state", serde_json::json!({}), cap);
+        for i in 0..6 {
+            enqueue_event(&mut q, "clipboard", serde_json::json!({ "n": i }), cap);
+        }
+        assert_eq!(q.len(), cap);
+        assert_eq!(q[0].0, "init_state", "critical lifecycle event survives");
+        assert_eq!(q[1].1["n"], 3, "oldest non-critical traffic dropped first");
+        enqueue_event(&mut q, "exit", serde_json::json!({}), cap);
+        assert_eq!(q.len(), cap);
+        assert!(q.iter().any(|(n, _)| n == "init_state"));
+        assert!(q.iter().any(|(n, _)| n == "exit"));
     }
 
     #[test]

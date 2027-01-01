@@ -9,7 +9,8 @@ use tiny_skia::{Color, Pixmap};
 use super::icons;
 use super::paint::{self, rect_ltrb, Ctx};
 use super::render::{
-    hit_px, local_hit, CursorKind, Geo, Hit, HitAction, Renderer, SettingsRowKind, BLUE, INK,
+    hit_px, local_hit, stage_rect_hit, CursorKind, Geo, Hit, HitAction, Renderer, SettingsRowKind,
+    BLUE, INK,
 };
 use super::state::{
     idle_timeout_label, ClipKind, ToastKind, UiState, NOTICE_LIFETIME, TOAST_FADE,
@@ -120,9 +121,6 @@ impl Renderer {
         // the dynamic screen size.
         let gap = if landscape { 26.0 } else { 21.0 };
         let rail_x = geo.stage_x + geo.stage_w + gap;
-        // The rail hangs from the top of the device stage instead of the
-        // bottom, so the groups line up with the phone's top edge.
-        let mut y = geo.stage_y;
         // Unlock through brightness (and extra hardware buttons) follow the
         // live stream and lock out while any modal owns the stage. Settings
         // stays reachable unless the cable prompt is on top.
@@ -214,14 +212,28 @@ impl Renderer {
             }]);
         }
 
+        // Scale the stack uniformly when the stage top leaves less vertical
+        // room than the rail needs, keeping it anchored to the stage top
+        // instead of letting the last groups run past the window bottom.
+        let total_h: f32 = groups
+            .iter()
+            .filter(|g| !g.is_empty())
+            .map(|g| g.len() as f32 * 88.0 + 23.0 + 24.0)
+            .sum();
+        let frame_h = pix.height() as f32 / s;
+        let avail = (frame_h - geo.stage_y - 16.0).max(80.0);
+        let k = (avail / total_h.max(1.0)).clamp(0.4, 1.0);
+        let mut offset = 0.0;
         for group in &groups {
             if group.is_empty() {
                 continue;
             }
             // `padding: 10px` + 1.5px border around 88px buttons.
             let gh = group.len() as f32 * 88.0 + 23.0;
-            let gr = ctx.r(rail_x, y, 104.0, gh);
-            let grad = gh * s / 2.0;
+            let gy = geo.stage_y + offset * k;
+            let ghk = gh * k;
+            let gr = ctx.r(rail_x, gy, 104.0 * k, ghk);
+            let grad = ghk * s / 2.0;
             paint::fill_rr_vgrad(
                 pix,
                 gr,
@@ -234,14 +246,16 @@ impl Renderer {
                     (1.0, [228, 216, 238, 189]),
                 ],
             );
-            paint::inner_top_highlight(pix, gr, grad, 2.0 * s, Color::from_rgba8(255, 255, 255, 140));
-            paint::inner_bottom_highlight(pix, gr, grad, 2.0 * s, Color::from_rgba8(255, 255, 255, 56));
-            paint::stroke_rr(pix, gr, grad, Color::from_rgba8(255, 255, 255, 128), 1.5 * s);
+            paint::inner_top_highlight(pix, gr, grad, 2.0 * s * k, Color::from_rgba8(255, 255, 255, 140));
+            paint::inner_bottom_highlight(pix, gr, grad, 2.0 * s * k, Color::from_rgba8(255, 255, 255, 56));
+            paint::stroke_rr(pix, gr, grad, Color::from_rgba8(255, 255, 255, 128), 1.5 * s * k);
 
             for (i, item) in group.iter().enumerate() {
-                let bx = rail_x + 10.0;
-                let by = y + 11.5 + i as f32 * 88.0;
-                let br = ctx.r(bx, by, 84.0, 88.0);
+                let bx = rail_x + 10.0 * k;
+                let by = gy + (11.5 + i as f32 * 88.0) * k;
+                let bw = 84.0 * k;
+                let bh = 88.0 * k;
+                let br = ctx.r(bx, by, bw, bh);
                 let hot = item.enabled && self.hovered(br);
                 if item.flash || hot {
                     let bg = if item.flash {
@@ -249,16 +263,16 @@ impl Renderer {
                     } else {
                         Color::from_rgba8(255, 255, 255, 77)
                     };
-                    paint::fill_rr(pix, br, 42.0 * s, bg);
+                    paint::fill_rr(pix, br, 42.0 * s * k, bg);
                 }
                 let a = item.alpha * if item.enabled { 1.0 } else { 0.36 };
                 let ink = Color::from_rgba8(17, 17, 17, (255.0 * a.clamp(0.0, 1.0)).round() as u8);
                 icons::draw(
                     pix,
                     item.symbol,
-                    ctx.x(bx + 25.0),
-                    ctx.y(by + 27.0),
-                    34.0 * s,
+                    ctx.x(bx + 25.0 * k),
+                    ctx.y(by + 27.0 * k),
+                    34.0 * s * k,
                     1.9,
                     ink,
                 );
@@ -272,9 +286,9 @@ impl Renderer {
                 } else {
                     (HitAction::Block, CursorKind::Arrow)
                 };
-                hits.push(hit_px(ctx, bx, by, 84.0, 88.0, action, cursor));
+                hits.push(hit_px(ctx, bx, by, bw, bh, action, cursor));
             }
-            y += gh + 24.0;
+            offset += gh + 24.0;
         }
     }
 
@@ -563,16 +577,30 @@ impl Renderer {
         now: Instant,
         hits: &mut Vec<Hit>,
     ) {
-        let s = lctx.s;
         let t = (now.saturating_duration_since(self.settings_start).as_secs_f32() / 0.30).clamp(0.0, 1.0);
         let e = paint::ease_out(t);
         let dy = 16.0 * (1.0 - e);
         let a = e;
-        let pw = 722.0f32;
-        let ph = 933.0f32;
-        let px = geo.stage_w / 2.0 - 361.0;
-        let py = 272.0f32.min(((geo.stage_h - 938.0) / 2.0).max(20.0)) + dy;
-        let panel = lctx.r(px, py, pw, ph);
+        const PW: f32 = 722.0;
+        const PH: f32 = 827.0;
+        const MARGIN: f32 = 16.0;
+        // Scale the whole sheet down when the attached device stage is
+        // narrower or shorter than the base panel, so it always fits inside
+        // the screen with a margin and stays centered on the screen.
+        let k = ((geo.stage_w - 2.0 * MARGIN) / PW)
+            .min((geo.stage_h - 2.0 * MARGIN) / PH)
+            .clamp(0.05, 1.0);
+        let panel_stage_x = (geo.stage_w - PW * k) / 2.0;
+        let panel_stage_y = (geo.stage_h - PH * k) / 2.0 + dy;
+        let lctx = Ctx {
+            s: lctx.s * k,
+            tx: lctx.x(panel_stage_x),
+            ty: lctx.y(panel_stage_y),
+        };
+        let s = lctx.s;
+        let pw = PW;
+        let ph = PH;
+        let panel = lctx.r(0.0, 0.0, pw, ph);
         let radius = 68.0 * s;
         paint::shadow_rr(
             pix,
@@ -605,11 +633,11 @@ impl Renderer {
             Color::from_rgba8(255, 255, 255, (153.0 * a).round() as u8),
             1.5 * s,
         );
-        hits.push(local_hit(origin, s, px, py, pw, ph, HitAction::Block, CursorKind::Arrow));
+        hits.push(stage_rect_hit(origin, panel, HitAction::Block, CursorKind::Arrow));
 
-        let inner_x = px + 54.0;
+        let inner_x = 54.0;
         let inner_w = 614.0;
-        let mut y = py + 54.0;
+        let mut y = 54.0;
         let title = TextSpec::single("Pengaturan", 44.0 * s, 700, with_alpha([15, 15, 18, 255], a), 48.0 * s);
         self.text.draw(pix, &title, lctx.x(inner_x), lctx.y(y));
         y += 48.0 + 24.0;
@@ -697,17 +725,16 @@ impl Renderer {
                     vx,
                     r.top() + (r.height() - vh) / 2.0,
                 );
-                if cred_focus && (now.duration_since(state.field_blink).as_millis() / 530).is_multiple_of(2) {
+                if cred_focus
+                    && (now.saturating_duration_since(state.field_blink).as_millis() / 530)
+                        .is_multiple_of(2)
+                {
                     let caret = rect_ltrb(r.right() - 28.0 * s, r.top() + 24.0 * s, r.right() - 26.0 * s, r.bottom() - 24.0 * s);
                     paint::fill_rr(pix, caret, 1.0 * s, Color::from_rgba8(0, 122, 255, 230));
                 }
-                hits.push(local_hit(
+                hits.push(stage_rect_hit(
                     origin,
-                    s,
-                    inner_x,
-                    ry,
-                    inner_w,
-                    86.0,
+                    r,
                     HitAction::SettingsRow(SettingsRowKind::Cred),
                     CursorKind::Hand,
                 ));
@@ -727,13 +754,9 @@ impl Renderer {
                 r.top() + (r.height() - ah) / 2.0,
             );
             if let Some(kind) = kind {
-                hits.push(local_hit(
+                hits.push(stage_rect_hit(
                     origin,
-                    s,
-                    inner_x,
-                    ry,
-                    inner_w,
-                    86.0,
+                    r,
                     HitAction::SettingsRow(*kind),
                     CursorKind::Hand,
                 ));
@@ -761,13 +784,9 @@ impl Renderer {
         let label = TextSpec::single(cta, 30.0 * s, 600, with_alpha([255, 255, 255, 255], a), 36.0 * s);
         let (tw, th) = self.measure(&label);
         self.text.draw(pix, &label, pill.left() + (pill.width() - tw) / 2.0, pill.top() + (pill.height() - th) / 2.0);
-        hits.push(local_hit(
+        hits.push(stage_rect_hit(
             origin,
-            s,
-            inner_x,
-            pill_y,
-            inner_w,
-            96.0,
+            pill,
             HitAction::SettingsClose,
             CursorKind::Hand,
         ));

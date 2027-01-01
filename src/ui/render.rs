@@ -280,7 +280,7 @@ impl Renderer {
     /// Topmost cursor for a window-pixel position, using the last frame's hits.
     pub fn cursor_at(&self, out: &RenderOutput, x: f32, y: f32) -> CursorKind {
         for hit in out.hits.iter().rev() {
-            if hit.contains(x, y) && hit.action != HitAction::Resize(ResizeDir::N) {
+            if hit.contains(x, y) {
                 return hit.cursor;
             }
         }
@@ -358,11 +358,16 @@ impl Renderer {
         if state.wizard_open {
             scroll_max = self.draw_wizard(pixmap, state, &geo, now, &mut hits);
         }
+        let stage_bounds = geo.stage_px().hit();
         if state.cable_modal_open {
+            let start = hits.len();
             self.draw_cable(pixmap, state, &geo, now, &mut hits);
+            clip_hits_to_stage(&mut hits[start..], stage_bounds);
         }
         if state.confirm_open {
+            let start = hits.len();
             self.draw_confirm(pixmap, state, &geo, now, &mut hits);
+            clip_hits_to_stage(&mut hits[start..], stage_bounds);
         }
         if !maximized {
             push_resize_hits(vw as f32, vh as f32, &mut hits);
@@ -423,6 +428,7 @@ impl Renderer {
         let sw = px.w;
         let sh = px.h;
 
+        let stage_hit_start = hits.len();
         // Stage hit first so stage-local controls pushed later win.
         hits.push(Hit {
             rect: px.hit(),
@@ -466,6 +472,7 @@ impl Renderer {
         pixmap.draw_pixmap(px.x, px.y, stage_pix.as_ref(), &paint, Transform::identity(), None);
         paint::stroke_rr(pixmap, stage_rect, radius_px, Color::from_rgba8(255, 255, 255, 51), 1.5 * ctx.s);
 
+        clip_hits_to_stage(&mut hits[stage_hit_start..], px.hit());
         self.draw_rail(pixmap, geo, state, hits, false);
     }
 
@@ -673,6 +680,42 @@ fn render_video_into(dst: &mut Pixmap, frame: &VideoFrame, target_w: u32, target
 }
 
 /// Hit rectangle from design-space coordinates mapped through `ctx`.
+/// Clamps stage-local hits to the rounded stage rectangle. The stage mask
+/// clips painting; without this, controls scrolled or laid out past the edge
+/// keep accepting clicks outside the visible screen.
+pub(super) fn clip_hits_to_stage(hits: &mut [Hit], stage: [f32; 4]) {
+    let sx = stage[0];
+    let sy = stage[1];
+    let sr = sx + stage[2];
+    let sb = sy + stage[3];
+    for h in hits {
+        let l = h.rect[0].max(sx);
+        let t = h.rect[1].max(sy);
+        let r = (h.rect[0] + h.rect[2]).min(sr);
+        let b = (h.rect[1] + h.rect[3]).min(sb);
+        h.rect = [l, t, (r - l).max(0.0), (b - t).max(0.0)];
+    }
+}
+
+/// Hit rectangle from a stage-local pixel rect, promoted to window pixels.
+pub(super) fn stage_rect_hit(
+    origin: (f32, f32),
+    r: tiny_skia::Rect,
+    action: HitAction,
+    cursor: CursorKind,
+) -> Hit {
+    Hit {
+        rect: [
+            origin.0 + r.left(),
+            origin.1 + r.top(),
+            r.width(),
+            r.height(),
+        ],
+        action,
+        cursor,
+    }
+}
+
 pub(super) fn hit_px(ctx: Ctx, x: f32, y: f32, w: f32, h: f32, action: HitAction, cursor: CursorKind) -> Hit {
     let r = ctx.r(x, y, w, h);
     Hit {

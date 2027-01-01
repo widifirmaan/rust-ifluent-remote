@@ -8,7 +8,7 @@ use tiny_skia::{Color, LineCap, Pixmap, PixmapPaint, Transform};
 use super::icons;
 use super::paint::{self, rect_ltrb};
 use super::render::{
-    local_hit, CursorKind, Geo, Hit, HitAction, Renderer, BLUE, INK, INK2,
+    clip_hits_to_stage, local_hit, CursorKind, Geo, Hit, HitAction, Renderer, BLUE, INK, INK2,
 };
 use super::state::{ConfirmKind, FocusField, ProgressBox, UiState};
 use super::text::{Span, TextSpec};
@@ -514,6 +514,7 @@ impl Renderer {
         let Some(mut stage_pix) = Pixmap::new(sw, sh) else {
             return 0.0;
         };
+        let stage_hit_start = hits.len();
         let lctx = paint::Ctx { s, tx: 0.0, ty: 0.0 };
 
         // Phone backdrop where the device stage sits. The card, its halo and
@@ -642,6 +643,7 @@ impl Renderer {
             Transform::identity(),
             None,
         );
+        clip_hits_to_stage(&mut hits[stage_hit_start..], px.hit());
         self.draw_rail(pix, geo, state, hits, true);
         scroll_max
     }

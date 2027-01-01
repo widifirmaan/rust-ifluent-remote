@@ -119,16 +119,31 @@ impl VideoBus {
         }
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> VideoSnapshot {
+        self.snapshot_with_generation().0
+    }
+
+    /// Snapshot paired with the bus generation observed under the same lock.
+    /// Every generation bump happens while `inner` is held, so a painter that
+    /// records this value will repaint on the next tick if a frame lands while
+    /// it is still drawing.
+    pub fn snapshot_with_generation(&self) -> (VideoSnapshot, u64) {
         match self.inner.lock() {
-            Ok(state) => VideoSnapshot {
-                frame: state.frame.clone(),
-                display: state.display,
-            },
-            Err(_) => VideoSnapshot {
-                frame: None,
-                display: None,
-            },
+            Ok(state) => (
+                VideoSnapshot {
+                    frame: state.frame.clone(),
+                    display: state.display,
+                },
+                self.generation.load(Ordering::Acquire),
+            ),
+            Err(_) => (
+                VideoSnapshot {
+                    frame: None,
+                    display: None,
+                },
+                self.generation.load(Ordering::Acquire),
+            ),
         }
     }
 

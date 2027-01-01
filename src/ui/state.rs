@@ -245,7 +245,6 @@ pub struct UiState {
     pub notice: Option<Notice>,
 
     pub flash_button: Option<(String, Instant)>,
-    pub settings_clicked: Option<Instant>,
     pub field_blink: Instant,
 }
 
@@ -325,7 +324,6 @@ impl Default for UiState {
             toasts: Vec::new(),
             notice: None,
             flash_button: None,
-            settings_clicked: None,
             field_blink: Instant::now(),
         }
     }
@@ -546,6 +544,22 @@ impl UiState {
                 quiet = false;
             }
             self.overlay_action = OverlayAction::None;
+        } else if matches!(self.media_reason.as_str(), "reconnecting" | "stalled") {
+            // A torn-down session clears `connected`, but the media reason is
+            // still the best description of what happened on screen.
+            title = "Switching Connection".into();
+            sub = "Menyambung ulang ke iPhone secara otomatis.".into();
+            quiet = false;
+            self.overlay_action = OverlayAction::None;
+        } else if self.media_reason == "error" {
+            title = "Stream layar gagal".into();
+            sub = if self.media_message.is_empty() {
+                "Tekan Hubungkan untuk mencoba lagi.".into()
+            } else {
+                self.media_message.clone()
+            };
+            action_label = "Hubungkan".into();
+            self.overlay_action = OverlayAction::Connect;
         } else {
             title = if s.device_name.is_empty() {
                 "iPhone siap".into()
@@ -593,6 +607,28 @@ impl UiState {
         self.settings_open = false;
         self.settings_secret_pending = None;
         self.focus = FocusField::None;
+    }
+
+    /// Force-closes the sheet because another modal takes the stage (wizard
+    /// shortcut or cable prompt). A dirty credential is still sent for saving
+    /// so typed input is not silently discarded; a duplicate save already in
+    /// flight for the same value is not resent.
+    pub fn close_settings_saving_dirty(&mut self) -> Option<Command> {
+        // Only an open editor has anything to save; repeated forced closes
+        // after the sheet is already gone must not re-emit the same save.
+        if !self.settings_open {
+            return None;
+        }
+        let mut cmd = None;
+        if self.settings_credential_dirty() {
+            let secret = self.settings_secret.clone();
+            if self.settings_secret_pending.as_deref() != Some(secret.as_str()) {
+                self.settings_secret_pending = Some(secret.clone());
+                cmd = Some(Command::SetUnlockSecret { secret });
+            }
+        }
+        self.close_settings();
+        cmd
     }
 
     // ---- confirm ---------------------------------------------------------
@@ -660,6 +696,7 @@ impl UiState {
             cmds.push(Command::ListUsb);
         }
         if self.wizard_step == 3
+            && !self.pair_running
             && !self.ts_scan_pending
             && self.next_ts_scan.is_some_and(|at| now >= at)
         {
@@ -691,7 +728,10 @@ impl UiState {
     }
 
     pub fn open_wizard_at(&mut self, step: u8, now: Instant) -> Vec<Command> {
-        self.close_settings();
+        let mut cmds = Vec::new();
+        if let Some(cmd) = self.close_settings_saving_dirty() {
+            cmds.push(cmd);
+        }
         self.close_confirm();
         self.cable_modal_open = false;
         self.finish_pending = false;
@@ -713,7 +753,7 @@ impl UiState {
         self.wizard_open = true;
         self.render_usb_selection();
         self.apply_tailscale_selection();
-        let mut cmds = vec![Command::WizardOpen { id: wizard_id }];
+        cmds.push(Command::WizardOpen { id: wizard_id });
         cmds.extend(self.set_wizard_step(step, now));
         if step == 1 {
             cmds.extend(self.refresh_usb(now));
@@ -1241,6 +1281,7 @@ impl UiState {
                 }
                 self.ts_scan_pending = false;
                 self.ts_devices.clear();
+                self.selected_ts = None;
                 let msg = str_field(ev, "message");
                 let msg = if msg.is_empty() {
                     "Tailscale tidak tersedia.".to_string()
@@ -1499,9 +1540,12 @@ impl UiState {
                 if self.wizard_open {
                     return cmds;
                 }
-                // The cable prompt sits above the settings sheet; close the
-                // sheet and any confirm so modals never stack.
-                self.close_settings();
+                // The cable prompt sits above the settings sheet; save any
+                // dirty credential and close the sheet and confirm so modals
+                // never stack.
+                if let Some(cmd) = self.close_settings_saving_dirty() {
+                    cmds.push(cmd);
+                }
                 self.close_confirm();
                 self.focus = FocusField::None;
                 self.cable_modal_open = true;
@@ -1680,11 +1724,6 @@ impl UiState {
                 dirty = true;
             }
         }
-        if let Some(at) = self.settings_clicked {
-            if now.duration_since(at) >= Duration::from_millis(180) {
-                self.settings_clicked = None;
-            }
-        }
         dirty
     }
 
@@ -1696,7 +1735,7 @@ impl UiState {
         if self.clip.visible && (self.clip.active || self.clip.hide_at.is_some()) {
             return true;
         }
-        if self.flash_button.is_some() || self.settings_clicked.is_some() {
+        if self.flash_button.is_some() {
             return true;
         }
         if self.focus != FocusField::None {
@@ -2048,6 +2087,19 @@ mod tests {
         assert_eq!(v.title, "Switching Connection");
         assert!(!v.quiet);
         assert!(s.overlay_spinning());
+        // Disconnected with a media reason still reports what happened.
+        s.phase = "idle".into();
+        s.media_reason = "reconnecting".into();
+        let v = s.overlay();
+        assert_eq!(v.title, "Switching Connection");
+        assert!(!v.quiet);
+        s.media_reason = "error".into();
+        s.media_message = "stream putus".into();
+        let v = s.overlay();
+        assert_eq!(v.title, "Stream layar gagal");
+        assert_eq!(v.sub, "stream putus");
+        assert_eq!(v.action_label, "Hubungkan");
+        assert_eq!(s.overlay_action, OverlayAction::Connect);
     }
 
     #[test]
@@ -3023,5 +3075,59 @@ mod tests {
         assert!(!s.pair_cancelled);
         assert!(s.pair_progress.is_none());
         assert!(!s.confirm_open && s.confirm_kind.is_none());
+    }
+
+    #[test]
+    fn forced_close_saves_dirty_credential_once_for_wizard_and_cable() {
+        let now = Instant::now();
+        let mut s = UiState::default();
+        s.open_settings();
+        s.settings.unlock_secret = "1234".into();
+        s.sync_settings_credential();
+        s.settings_secret = "hunter2".into();
+
+        let cmds = s.open_wizard_at(1, now);
+        assert!(s.wizard_open && !s.settings_open);
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, Command::SetUnlockSecret { .. }))
+                .count(),
+            1
+        );
+        assert!(s.settings_secret_pending.is_none());
+        assert!(s.close_settings_saving_dirty().is_none());
+
+        // Same edit arriving through the cable path before the first reply is
+        // not sent twice.
+        let mut s = UiState::default();
+        s.open_settings();
+        s.settings.unlock_secret = "1234".into();
+        s.sync_settings_credential();
+        s.settings_secret = "hunter2".into();
+        s.settings_secret_pending = Some("hunter2".into());
+        let cmds = s.on_engine_event("cable_detected", &json!({"name": "Widew"}), now);
+        assert!(!s.settings_open && s.cable_modal_open);
+        assert!(!cmds.iter().any(|c| matches!(c, Command::SetUnlockSecret { .. })));
+    }
+
+    #[test]
+    fn tailscale_error_clears_selection_but_keeps_manual_ip() {
+        let now = Instant::now();
+        let mut s = UiState {
+            wizard_open: true,
+            wizard_step: 3,
+            ..Default::default()
+        };
+        s.on_engine_event(
+            "tailscale_list",
+            &json!({"devices":[{"hostname":"phone","dns_name":"iphone.tail.ts.net","ip":"100.64.0.2"}]}),
+            now,
+        );
+        assert!(s.selected_ts.is_some());
+        s.ts_ip = "100.64.0.77".into();
+        s.on_engine_event("tailscale_error", &json!({"message":"down"}), now);
+        assert!(s.selected_ts.is_none());
+        assert!(s.ts_devices.is_empty());
+        assert_eq!(s.ts_ip, "100.64.0.77");
     }
 }
