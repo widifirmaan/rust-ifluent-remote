@@ -670,13 +670,23 @@ sebagai event baru.
 - **Cable.** `cable_epoch`, `cable_probe_id`, `session_generation`,
   `cable_probe_action` (8 argumen, termasuk `pairing`; §14). Probe basi tidak
   membersihkan flag probe baru, tidak mengubah modal, dan diabaikan saat
-  wizard terbuka atau pairing berjalan. `disconnect` mempertahankan
-  `cable_present` dengan alasan terdokumentasi. `cable_choice` divalidasi
-  terhadap modal terbuka + wizard tertutup; opsi `"usb"` ditolak saat
-  `pair_running`, opsi `"repair"` tetap boleh membatalkan pairing lalu
-  wipe. `Command::PairUsb` hanya diproses saat wizard aktif, menghentikan sesi
-  hidup dulu, dan menolak saat `pair_running`; `frame` tombol Re-pair dari
-  Settings tidak lagi membuka wizard di UI sebelum `init_state` otoritatif.
+  wizard terbuka atau pairing berjalan. Probe kini tetap berjalan saat sesi USB
+  aktif: `UsbActivePresent` mempertahankan presence dan menutup prompt,
+  sedangkan `UsbActiveAbsent` membersihkan presence, menutup prompt, lalu
+  menjalankan `fallback_from_usb_unplug` (teardown sesi USB dan reconnect
+  `NetworkOnly` ke Wi-Fi lalu Tailscale, tanpa kembali ke USB). `set_usb_presence`
+  menerbitkan `usb_presence {present}` hanya saat berubah dan `init_state`
+  membawa `usbPresent`; UI menyimpan `usb_present`, baris Re-pair Settings
+  hanya bisa di-hit/dirender aktif saat presence true, konfirmasi Re-pair
+  ditutup saat kabel dicabut, dan `Command::Repair` divalidasi ulang di engine
+  (tanpa `cable_present` hanya notice, tidak wipe). `disconnect` manual tetap
+  mempertahankan `cable_present` dengan alasan terdokumentasi, sedangkan wizard
+  open/close, wipe, finish, dan config tidak valid membersihkannya. `cable_choice`
+  divalidasi terhadap modal terbuka + wizard tertutup; opsi `"usb"` ditolak saat
+  `pair_running`, opsi `"repair"` tetap boleh membatalkan pairing lalu wipe.
+  `Command::PairUsb` hanya diproses saat wizard aktif, menghentikan sesi hidup
+  dulu, dan menolak saat `pair_running`; `frame` tombol Re-pair dari Settings
+  tidak lagi membuka wizard di UI sebelum `init_state` otoritatif.
 - **Scan.** `usb_scan_epoch` dan `ts_scan_epoch` terpisah; hasil basi dibuang
   (`stale_scan_results_are_dropped_by_epoch`); `init_state` mengosongkan cache
   daftar/pilihan di UI. `Command::ListUsb`/`Command::ListTailscale` diabaikan
@@ -785,6 +795,10 @@ sebagai event baru.
   `cable_probe_applies_only_current_context_and_suppresses_duplicates`,
   `stale_cable_probe_reply_does_not_clear_running_flag_early`,
   `disconnect_emits_cable_gone_and_retains_presence`,
+  `connect_plan_for_mode_honors_usb_and_network_only`,
+  `repair_command_requires_usb_presence_before_wiping_data`,
+  `usb_presence_is_published_on_change_and_in_init_state`,
+  `usb_unplug_fallback_starts_network_only_connect`,
   `cable_choice_requires_an_open_modal_and_closed_wizard`,
   `successful_pair_done_records_pairing_once`,
   `unlock_secret_validation_accepts_empty_pin_and_password`,
@@ -815,6 +829,8 @@ sebagai event baru.
   `stale_failed_settings_reply_preserves_a_newer_pending_save`,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
   `cable_detected_closes_settings_and_confirm_and_ignores_open_wizard`,
+  `usb_presence_tracks_init_state_and_closes_settings_confirm_on_unplug`,
+  `settings_repair_row_is_only_hittable_with_usb_presence`,
   `cable_disconnect_and_gone_clear_only_cable_confirmation`,
   `confirm_modal_open_and_close_roundtrip`,
   `clip_card_hides_on_teardown_reasons_but_survives_pause`,
@@ -843,17 +859,17 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **270 passed, 0 failed** (270 test
+- `cargo test --release` pada tree ini: **276 passed, 0 failed** (276 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
-  frame-still, kredensial, media/decoder token, DDI cancel, Tailscale scan
-  cancel, config/vault lock, dan UI baru).
+  presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
+  cancel, Tailscale scan cancel, config/vault lock, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.076.928
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.062.592
   byte**, SHA-256
-  `91B48C4EA631A254686BF93FDCECCBCA995D41EF29A2403FEC2602905FDDA81F`
-  (2027-01-01 11:50:12).
+  `C8AA9747C33E2C4F78DFA3873C83A23FE91EF11E93B998302BDD4846233B15D8`
+  (2027-01-01 14:55:29).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -872,8 +888,8 @@ sebagai event baru.
   (metadata NTFS `C:\$Mft`/`C:\$LogFile`, paging I/O, riwayat eksekusi Windows
   BAM, `RegSetInfoKey` handle-tag). Analisis ini belum diulang untuk fitur baru
   (winget deps, FileService upload) dan untuk child `tailscale.exe`.
-- **Uji interaktif build release ini (2027-01-01, data terpisah).** Exe dengan
-  SHA-256 `91B48C4EA631A254686BF93FDCECCBCA995D41EF29A2403FEC2602905FDDA81F`
+- **Uji interaktif build release sebelumnya (2027-01-01, data terpisah).** Exe
+  dengan SHA-256 `91B48C4EA631A254686BF93FDCECCBCA995D41EF29A2403FEC2602905FDDA81F`
   disalin ke `target/interactive-test` dan dijalankan dari folder itu; data
   live `target/release/data/` tidak disentuh. Log sesi 04:50:38Z-04:53:57Z
   mencatat pairing USB dengan iPhone fisik `Widew` (`iPhone15,5`, UDID
@@ -944,9 +960,11 @@ sebagai event baru.
   ke iPhone, file >500 B streaming, cancel, dan isolasi batch di perangkat
   belum dijalankan.
 - **Re-pair di modal kabel/Settings**: jalur hapus `data/` + wizard ulang +
-  confirm yes/no terverifikasi dengan test Engine/UI; tombol fisiknya belum
-  diuji ulang, dan alur Trust prompt satu-request (`23ddd89`) belum diuji pada
-  dialog Trust fisik.
+  confirm yes/no, gating Re-pair Settings dengan presence USB, fallback unplug
+  USB ke Wi-Fi/Tailscale, dan penutupan Settings saat prompt USB muncul
+  terverifikasi dengan test Engine/UI; tombol fisiknya, unplug/replug fisik,
+  dan alur Trust prompt satu-request (`23ddd89`) belum diuji pada iPhone fisik
+  yang tersambung di sesi build terbaru.
 - **Dependensi sistem**: `winget` harus tersedia; instalasi driver Apple dan
   Tailscale bisa meminta UAC/administrator. Pesan kegagalan hanya di log, belum
   ada progress dialog di UI. `tailscale.exe` child tidak difilter di Process
