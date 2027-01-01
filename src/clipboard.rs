@@ -29,6 +29,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -610,14 +611,10 @@ async fn handle_host_file_inline(
         emit_cancelled(events, "host_to_device", 0, size);
         return;
     }
-    let bytes = match fs::read(path) {
-        Ok(bytes) if bytes.len() as u64 == size => bytes,
-        Ok(_) => {
-            emit_host_error(events, 0, size, "host_file_error", format!("File {} berubah saat dibaca.", path.display()));
-            return;
-        }
-        Err(error) => {
-            emit_host_error(events, 0, 0, "host_file_error", format!("File {} tidak bisa dibaca: {error}", path.display()));
+    let bytes = match read_host_file_snapshot(path, size) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            emit_host_error(events, 0, size, "host_file_error", message);
             return;
         }
     };
@@ -711,6 +708,23 @@ async fn handle_host_file_inline(
             );
         }
     }
+}
+
+/// Reads an inline host file as a bounded snapshot of `expected` bytes. The
+/// read stops at `expected + 1` so a file that grows after the metadata check
+/// is rejected without loading the extra bytes into memory.
+fn read_host_file_snapshot(path: &Path, expected: u64) -> Result<Vec<u8>, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("File {} tidak bisa dibaca: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(expected.min(INLINE_PASTE_LIMIT) as usize);
+    file.by_ref()
+        .take(expected.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("File {} tidak bisa dibaca: {e}", path.display()))?;
+    if bytes.len() as u64 != expected {
+        return Err(format!("File {} berubah saat dibaca.", path.display()));
+    }
+    Ok(bytes)
 }
 
 async fn set_inline(
@@ -2150,6 +2164,25 @@ mod tests {
         assert!(!used.contains(&third));
         let reserved = unique_local_name("CON", 0, &[]);
         assert_eq!(reserved, "_CON.bin");
+    }
+
+    #[test]
+    fn host_file_snapshot_rejects_size_changes_without_reading_beyond_expected() {
+        let dir = std::env::temp_dir().join(format!(
+            "ifluent-clipboard-snapshot-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("payload.bin");
+        fs::write(&path, b"abcdefgh").unwrap();
+        assert_eq!(read_host_file_snapshot(&path, 8).unwrap(), b"abcdefgh");
+        // A file that grew since the metadata check is rejected (the read is
+        // capped at expected + 1 instead of loading the whole file).
+        assert!(read_host_file_snapshot(&path, 4).is_err());
+        // A file that shrank does not silently deliver a short payload.
+        assert!(read_host_file_snapshot(&path, 12).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

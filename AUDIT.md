@@ -889,20 +889,20 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **298 passed, 0 failed** (298 test
+- `cargo test --release` pada tree ini: **299 passed, 0 failed** (299 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
-  dan UI baru).
+  batas baca clipboard, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.097.920
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.119.936
   byte**, SHA-256
-  `B2DA5A5F3A541277AFFAF4600DE52417C0C35912113CCECA6CD36B0561AB8C0D`
-  (2027-01-01 16:22:09).
+  `4B6AB7820D77DF4856C5F4A7FE293C8DB320DE3D9C996411CC3C29B88B480D79`
+  (2027-01-01 16:26:27).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -969,10 +969,12 @@ sebagai event baru.
   `wizard_error { field: "busy", message, wizardId }`; UI menghapus
   `finish_pending`, tetap di langkah sekarang, dan menampilkan pesan di area
   kredensial sehingga tombol Selesai bisa dicoba lagi.
-- **Input field aman.** Ctrl+V memakai `win::clipboard_read_text`; karakter
-  kontrol dibuang, input dipotong ke `MAX_FIELD_CHARS = 4096`, `TsIp` melakukan
-  trim spasi luar, password mempertahankan spasi. Mengetik dan paste berbagi
-  batas 4096 sehingga key nyangkut/clipboard raksasa tidak membekukan paint.
+- **Input field aman.** Ctrl+V memakai `win::clipboard_read_text_bounded` yang
+  membatasi pembacaan ke `MAX_FIELD_CHARS * 16` unit UTF-16 sebelum menyalin
+  clipboard besar ke memori; karakter kontrol dibuang, input dipotong ke
+  `MAX_FIELD_CHARS = 4096`, `TsIp` melakukan trim spasi luar, password
+  mempertahankan spasi. Mengetik dan paste berbagi batas 4096 sehingga key
+  nyangkut/clipboard raksasa tidak membekukan paint.
   Ctrl+A memilih seluruh field (`field_selected`) dengan highlight di wizard
   dan Settings; ketikan/paste berikutnya mengganti seleksi, Backspace/Delete
   mengosongkannya, dan Escape/klik di luar field menghapus fokus. Validasi
@@ -1003,6 +1005,13 @@ sebagai event baru.
   yang bentrok setelah sanitasi `safe_name`) tidak lagi dianggap berbeda dan
   batch multi-file tidak menimpa file yang sudah diterima. Test:
   `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`.
+- **Snapshot file clipboard PC -> iPhone dibatasi.** `read_host_file_snapshot`
+  membaca maksimal `expected + 1` byte (`take`), sehingga file clipboard yang
+  tumbuh setelah cek metadata ditolak (`File ... berubah saat dibaca.`) tanpa
+  memuat byte berlebih ke memori; file yang menyusut juga ditolak. Test:
+  `clipboard::tests::host_file_snapshot_rejects_size_changes_without_reading_beyond_expected`,
+  dan `win::tests::text_roundtrip` kini juga memeriksa
+  `clipboard_read_text_bounded`.
 - **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
   `Local\iFluentRemote-<hash folder exe>` lewat
   `win::acquire_single_instance(exe_dir)` sebelum `AppPaths::init()` menyentuh
@@ -1030,6 +1039,7 @@ sebagai event baru.
   `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
   `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`,
   `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`,
+  `clipboard::tests::host_file_snapshot_rejects_size_changes_without_reading_beyond_expected`,
   `files::tests::upload_source_rejects_changed_size_and_bounds_inline_reads`,
   serta pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
   `unlock_secret_validation_accepts_empty_pin_and_password`, dan

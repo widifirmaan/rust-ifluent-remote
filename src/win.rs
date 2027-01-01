@@ -125,6 +125,13 @@ extern "system" {
 
 /// Reads CF_UNICODETEXT. Returns None when absent or unreadable.
 pub fn clipboard_read_text() -> Option<String> {
+    clipboard_read_text_bounded(usize::MAX)
+}
+
+/// Reads at most `max_units` UTF-16 code units from CF_UNICODETEXT. Field paste
+/// uses this so a huge clipboard payload cannot be copied into memory just to
+/// keep 4096 characters.
+pub fn clipboard_read_text_bounded(max_units: usize) -> Option<String> {
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 } {
         return None;
     }
@@ -146,7 +153,11 @@ pub fn clipboard_read_text() -> Option<String> {
         }
         let units = size / 2;
         let slice = unsafe { std::slice::from_raw_parts(ptr, units) };
-        let end = slice.iter().position(|&c| c == 0).unwrap_or(units);
+        let limit = units.min(max_units);
+        let end = slice[..limit]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(limit);
         let text = OsString::from_wide(&slice[..end]).to_string_lossy().into_owned();
         unsafe {
             GlobalUnlock(handle);
@@ -355,6 +366,15 @@ mod tests {
         }
         assert_eq!(clipboard_read_text().as_deref(), Some(sample));
         assert_eq!(clipboard_read_files(), None);
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        if clipboard_write_text(long) {
+            assert_eq!(
+                clipboard_read_text_bounded(8).as_deref(),
+                Some("abcdefgh")
+            );
+            assert_eq!(clipboard_read_text_bounded(0).as_deref(), Some(""));
+            assert_eq!(clipboard_read_text().as_deref(), Some(long));
+        }
     }
 
     #[test]

@@ -1025,7 +1025,11 @@ impl Shell {
                     }
                 }
                 v if v == VK_V as u32 && ctrl => {
-                    if let Some(text) = win::clipboard_read_text() {
+                    // Bound the clipboard read before state truncates to the
+                    // 4096-character field cap, leaving headroom for stripped
+                    // control characters.
+                    let limit = state::MAX_FIELD_CHARS * 16;
+                    if let Some(text) = win::clipboard_read_text_bounded(limit) {
                         if self.state.paste_text(&text, now) {
                             self.paint(now);
                         }

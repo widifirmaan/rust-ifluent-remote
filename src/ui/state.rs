@@ -14,7 +14,7 @@ const USB_SCAN_INTERVAL_MS: u64 = 1500;
 const TAILSCALE_SCAN_INTERVAL_MS: u64 = 6000;
 /// Upper bound for credential and Tailscale address fields, shared by typing
 /// and paste so a stuck key or huge clipboard payload cannot stall paint.
-const MAX_FIELD_CHARS: usize = 4096;
+pub(super) const MAX_FIELD_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, Default)]
 pub struct SettingsState {
