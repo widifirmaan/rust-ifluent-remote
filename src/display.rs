@@ -349,6 +349,7 @@ pub struct MediaHandle {
     tasks: Vec<JoinHandle<()>>,
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
     video: VideoBus,
+    stream: u64,
     decoder_alive: Arc<AtomicBool>,
     audio: Option<AudioPlayer>,
 }
@@ -365,11 +366,6 @@ pub async fn start(
 ) -> Result<MediaHandle, String> {
     let display_info = input::query_display_info(session).await?;
     rotation.store(display_info.rotation, Ordering::Relaxed);
-    video.set_display(
-        display_info.width,
-        display_info.height,
-        display_info.rotation,
-    );
 
     // Calling `session.service::<T>()` directly inside the engine future hits
     // a rustc HRTB limitation for `RsdService`; open the advertised port
@@ -433,10 +429,19 @@ pub async fn start(
         .map_err(|e| format!("Mulai audio stream gagal: {e}"))?;
     let audio_cfg = parse_stream_config(&audio_answer, AUDIO_FALLBACK_RTCP_PORT, 0);
 
-    // Video on the same clientSessionID.
+    // Video on the same clientSessionID. Once the audio stream started, any
+    // later failure must explicitly release that device-side session before
+    // returning; otherwise the next start races the daemon's duplicate-stream
+    // cleanup window.
     let call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-    let offer = build_video_offer(&call_id, &call_info, our_ssrc)?;
+    let offer = match build_video_offer(&call_id, &call_info, our_ssrc) {
+        Ok(offer) => offer,
+        Err(e) => {
+            stop_started_stream(&mut client).await;
+            return Err(e);
+        }
+    };
     let params = build_start_video_parameters(
         &receiver_ip,
         video_port,
@@ -447,10 +452,13 @@ pub async fn start(
         display_info.display_id,
         client_session_id,
     );
-    let video_answer = client
-        .start_media_stream(params)
-        .await
-        .map_err(|e| format!("Mulai video stream gagal: {e}"))?;
+    let video_answer = match client.start_media_stream(params).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            stop_started_stream(&mut client).await;
+            return Err(format!("Mulai video stream gagal: {e}"));
+        }
+    };
     let video_cfg = parse_stream_config(&video_answer, VIDEO_FALLBACK_RTCP_PORT, our_ssrc);
 
     tracing::info!(
@@ -467,6 +475,13 @@ pub async fn start(
         audio_cfg.device_ssrc
     );
 
+    // Only publish the new display geometry once every fallible handshake
+    // succeeded; a failed start must not leave a stale display installed.
+    let stream = video.start_stream(
+        display_info.width,
+        display_info.height,
+        display_info.rotation,
+    );
     let (stop_tx, stop_rx) = watch::channel(false);
     let video_udp = Arc::new(video_udp);
     let audio_udp = Arc::new(audio_udp);
@@ -487,6 +502,7 @@ pub async fn start(
         .unwrap_or(1);
     let software_decoder = SoftwareDecoder::start(
         video.clone(),
+        stream,
         Arc::new(AtomicBool::new(false)),
         decoder_alive.clone(),
         decoder_threads,
@@ -534,6 +550,7 @@ pub async fn start(
             session.clone(),
             rotation,
             video.clone(),
+            stream,
             stop_rx,
         )),
     ];
@@ -543,9 +560,17 @@ pub async fn start(
         tasks,
         client,
         video,
+        stream,
         decoder_alive,
         audio: Some(audio_player),
     })
+}
+
+/// Releases a device-side stream that was started on `client` but whose
+/// bring-up failed before a `MediaHandle` existed. Bounded so a dead tunnel
+/// cannot hang the engine loop during error cleanup.
+async fn stop_started_stream(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) {
+    let _ = tokio::time::timeout(STOP_MEDIA_TIMEOUT, client.stop_media_stream()).await;
 }
 
 impl MediaHandle {
@@ -553,7 +578,7 @@ impl MediaHandle {
     /// drop the last frame so no stale screen can be painted.
     pub async fn stop(mut self) {
         let _ = tokio::time::timeout(STOP_MEDIA_TIMEOUT, self.client.stop_media_stream()).await;
-        self.decoder_alive.store(false, Ordering::Relaxed);
+        self.decoder_alive.store(false, Ordering::Release);
         let _ = self.stop_tx.send(true);
         for mut task in self.tasks.drain(..) {
             if tokio::time::timeout(TASK_JOIN_TIMEOUT, &mut task)
@@ -566,7 +591,7 @@ impl MediaHandle {
         if let Some(player) = self.audio.take() {
             player.stop();
         }
-        self.video.clear();
+        self.video.clear_stream(self.stream);
     }
 }
 
@@ -954,6 +979,7 @@ async fn rotation_loop(
     session: Session,
     rotation: Arc<AtomicI32>,
     video: VideoBus,
+    stream: u64,
     mut stop: watch::Receiver<bool>,
 ) {
     let start = tokio::time::Instant::now() + ROTATION_INTERVAL;
@@ -972,7 +998,7 @@ async fn rotation_loop(
             Ok(info) => {
                 let previous = rotation.swap(info.rotation, Ordering::Relaxed);
                 if previous != info.rotation {
-                    video.set_rotation(info.rotation);
+                    video.set_rotation(stream, info.rotation);
                 }
             }
             Err(e) => tracing::debug!("poll rotasi gagal: {e}"),

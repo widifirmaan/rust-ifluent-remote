@@ -152,9 +152,33 @@ enum Internal {
         transport: Transport,
         result: Result<Session, ConnectError>,
     },
+    /// Progress line from a connect task. Routed through the engine loop so
+    /// an attempt cancelled or superseded cannot paint `connecting`/`wifi`
+    /// over a later idle/disconnected state after its cancel check passed.
+    ConnectStatus {
+        epoch: u64,
+        phase: &'static str,
+        message: String,
+    },
+    /// Progress line from a USB pairing task. Routed through the engine loop
+    /// so a pairing cancelled or superseded cannot paint progress after its
+    /// cancel check passed.
+    PairProgress {
+        epoch: u64,
+        wizard_id: u64,
+        stage: String,
+        message: String,
+    },
     PairDone {
         epoch: u64,
         result: Result<usb::PairedInfo, String>,
+    },
+    /// Progress line from the wizard readiness check, also epoch-validated so
+    /// a stale check cannot re-arm the spinner or overwrite the error text.
+    WizardPrepareProgress {
+        epoch: u64,
+        wizard_id: u64,
+        message: String,
     },
     WizardPrepareDone {
         epoch: u64,
@@ -297,10 +321,13 @@ fn upload_event_is_current(
 }
 
 /// A cancelled/closed pairing task must not keep painting progress into a
-/// freshly reopened wizard.
+/// freshly reopened wizard. Progress is routed through the engine loop and
+/// re-validated against the pairing epoch there, so a TOCTOU after the cancel
+/// check cannot leak a stale line.
 fn report_pair_progress(
-    emit: &Emit,
+    internal: &UnboundedSender<Internal>,
     cancel: &Arc<AtomicBool>,
+    epoch: u64,
     wizard_id: u64,
     stage: &str,
     message: &str,
@@ -308,10 +335,12 @@ fn report_pair_progress(
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    emit(
-        "pair_progress",
-        json!({ "wizardId": wizard_id, "stage": stage, "message": message }),
-    );
+    let _ = internal.send(Internal::PairProgress {
+        epoch,
+        wizard_id,
+        stage: stage.to_string(),
+        message: message.to_string(),
+    });
 }
 
 /// Decision for applying an async USB-presence probe to the cable prompt.
@@ -927,13 +956,19 @@ impl Engine {
         let host_id = self.config.get().host_id;
         let sending_host = self.sending_host.clone();
         let internal = self.internal_tx.clone();
-        let emit = self.emit.clone();
         let wizard_id = self.wizard_id;
         let task = tokio::spawn(async move {
             let progress_cancel = cancel.clone();
-            let progress_emit = emit.clone();
+            let progress_internal = internal.clone();
             let progress = move |stage: &str, message: &str| {
-                report_pair_progress(&progress_emit, &progress_cancel, wizard_id, stage, message);
+                report_pair_progress(
+                    &progress_internal,
+                    &progress_cancel,
+                    pair_epoch,
+                    wizard_id,
+                    stage,
+                    message,
+                );
             };
             let result = usb::pair(&host_id, &sending_host, udid.as_deref(), cancel, progress).await;
             let _ = internal.send(Internal::PairDone {
@@ -992,20 +1027,20 @@ impl Engine {
         let pair_record = pair_record.clone();
         let config = self.config.clone();
         let internal = self.internal_tx.clone();
-        let emit = self.emit.clone();
         let wizard_id = self.wizard_id;
         let task = tokio::spawn(async move {
             let progress: Progress = Arc::new({
-                let emit = emit.clone();
+                let internal = internal.clone();
                 let cancel = cancel.clone();
                 move |message: &str| {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    emit(
-                        "wizard_prepare_progress",
-                        json!({ "wizardId": wizard_id, "message": message }),
-                    );
+                    let _ = internal.send(Internal::WizardPrepareProgress {
+                        epoch,
+                        wizard_id,
+                        message: message.to_string(),
+                    });
                 }
             });
             let result = prepare_wizard_device(
@@ -1069,7 +1104,10 @@ impl Engine {
         tailscale_ip: String,
         secret: String,
     ) {
-        if !self.wizard_active {
+        // A pairing or readiness check owns the device records; a delayed
+        // FinishWizard from an earlier wizard instance must not save settings
+        // or config while those tasks are still writing or inspecting.
+        if !self.wizard_active || self.pair_running || self.prepare_running {
             return;
         }
         let secret = match validate_unlock_secret(&secret) {
@@ -1235,7 +1273,9 @@ impl Engine {
         };
         let ddi_root = self.config.paths().ddi.clone();
         let internal = self.internal_tx.clone();
-        let emit = self.emit.clone();
+        // A connect attempt owns the cable state from here; a probe that was
+        // already in flight must not open the cable prompt over Connecting.
+        self.invalidate_cable_probe();
         self.reconnect_at = None;
         self.connect_epoch = self.connect_epoch.wrapping_add(1);
         let epoch = self.connect_epoch;
@@ -1248,9 +1288,9 @@ impl Engine {
         );
         let task = tokio::spawn(async move {
             let cancelled = || cancel.load(Ordering::Relaxed);
-            let status = |phase: &str, message: String| {
+            let status = |phase: &'static str, message: String| {
                 if !cancelled() {
-                    emit("status", json!({ "phase": phase, "message": message }));
+                    send_connect_status(&internal, epoch, phase, message);
                 }
             };
             status("connecting", "Memeriksa kabel USB...".into());
@@ -1262,7 +1302,7 @@ impl Engine {
             // falling through to Wi-Fi/Tailscale would silently demote a live
             // cable session and hide a broken USB tunnel behind a retry loop.
             let plan = connect_plan(usb_attached, ctx.tailscale_ip.is_some());
-            let progress = status_progress_cancellable(emit.clone(), cancel.clone());
+            let progress = status_progress_cancellable(internal.clone(), epoch, cancel.clone());
             let mut failures: Vec<(Transport, ConnectError)> = Vec::new();
             let mut connected: Option<(Transport, Session)> = None;
             for transport in plan {
@@ -2036,6 +2076,9 @@ impl Engine {
         }
         self.wizard_id = id;
         self.wizard_active = true;
+        // Any scan started for an earlier wizard instance is stale from this
+        // point on, even if the new instance has the same wizard id.
+        self.invalidate_scan_epochs();
         self.invalidate_cable_probe();
         // Re-arm cable detection after the wizard closes so a cable still
         // attached at that point prompts once, not never.
@@ -2045,6 +2088,9 @@ impl Engine {
 
     fn on_wizard_close(&mut self) {
         self.wizard_active = false;
+        // A scan result that lands after the wizard closed must not repopulate
+        // the device cache or re-arm a spinner for the next open.
+        self.invalidate_scan_epochs();
         self.invalidate_cable_probe();
         self.cable_present = false;
         self.close_cable_modal();
@@ -2053,6 +2099,11 @@ impl Engine {
         // completion cannot arm readiness or save pairing records after the
         // user walked away; the next open starts from a clean check.
         self.cancel_wizard_tasks();
+    }
+
+    fn invalidate_scan_epochs(&mut self) {
+        self.usb_scan_epoch = self.usb_scan_epoch.wrapping_add(1);
+        self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
     }
 
     /// Cancels in-flight pairing and readiness tasks and bumps both epochs so
@@ -2261,10 +2312,10 @@ impl Engine {
                 };
                 let ddi_root = self.config.paths().ddi.clone();
                 let internal = self.internal_tx.clone();
-                let emit = self.emit.clone();
                 let task = tokio::spawn(async move {
                     let cancelled = || cancel.load(Ordering::Relaxed);
-                    let progress = status_progress_cancellable(emit.clone(), cancel.clone());
+                    let progress =
+                        status_progress_cancellable(internal.clone(), epoch, cancel.clone());
                     if cancelled() {
                         return;
                     }
@@ -2327,8 +2378,7 @@ impl Engine {
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
         self.connect_cancel.store(true, Ordering::Relaxed);
         self.connect_epoch = self.connect_epoch.wrapping_add(1);
-        self.usb_scan_epoch = self.usb_scan_epoch.wrapping_add(1);
-        self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
+        self.invalidate_scan_epochs();
         self.wizard_paired = false;
         self.wizard_ready = false;
         let cable_was_open = self.cable_modal_open;
@@ -2441,11 +2491,46 @@ impl Engine {
                     }
                 }
             }
+            Internal::PairProgress {
+                epoch,
+                wizard_id,
+                stage,
+                message,
+            } => {
+                if epoch != self.pair_epoch
+                    || self.pair_cancel.load(Ordering::Relaxed)
+                    || !self.pair_running
+                    || wizard_id != self.wizard_id
+                {
+                    return;
+                }
+                self.emit_wizard(
+                    "pair_progress",
+                    json!({ "stage": stage, "message": message }),
+                );
+            }
+            Internal::WizardPrepareProgress {
+                epoch,
+                wizard_id,
+                message,
+            } => {
+                if epoch != self.prepare_epoch
+                    || self.prepare_cancel.load(Ordering::Relaxed)
+                    || !self.prepare_running
+                    || wizard_id != self.wizard_id
+                {
+                    return;
+                }
+                self.emit_wizard(
+                    "wizard_prepare_progress",
+                    json!({ "message": message }),
+                );
+            }
             Internal::PairDone { epoch, result } => {
-                if epoch != self.pair_epoch {
-                    // Result from a pairing discarded by a re-pair wipe or
-                    // superseded by a newer pairing; never touch data/ or the
-                    // current wizard state.
+                if epoch != self.pair_epoch || !self.pair_running {
+                    // Result from a pairing discarded by a re-pair wipe, a
+                    // wizard close, or a superseded attempt; never touch
+                    // data/ or the current wizard state.
                     return;
                 }
                 self.pair_running = false;
@@ -2467,7 +2552,10 @@ impl Engine {
                 }
             }
             Internal::WizardPrepareDone { epoch, result } => {
-                if epoch != self.prepare_epoch || self.prepare_cancel.load(Ordering::Relaxed) {
+                if epoch != self.prepare_epoch
+                    || self.prepare_cancel.load(Ordering::Relaxed)
+                    || !self.prepare_running
+                {
                     return;
                 }
                 self.prepare_running = false;
@@ -2483,13 +2571,23 @@ impl Engine {
                     }
                 }
             }
+            Internal::ConnectStatus {
+                epoch,
+                phase,
+                message,
+            } => {
+                if epoch != self.connect_epoch || !matches!(self.state, State::Connecting { .. }) {
+                    return;
+                }
+                self.emit("status", json!({ "phase": phase, "message": message }));
+            }
             Internal::UsbList { epoch, result } => {
                 if epoch != self.usb_scan_epoch {
                     return;
                 }
                 match result {
-                    Ok(devices) => self.emit("usb_list", json!({ "devices": devices })),
-                    Err(e) => self.emit("usb_error", json!({ "message": e })),
+                    Ok(devices) => self.emit_wizard("usb_list", json!({ "devices": devices })),
+                    Err(e) => self.emit_wizard("usb_error", json!({ "message": e })),
                 }
             }
             Internal::TailscaleList { epoch, result } => {
@@ -2497,8 +2595,8 @@ impl Engine {
                     return;
                 }
                 match result {
-                    Ok(devices) => self.emit("tailscale_list", json!({ "devices": devices })),
-                    Err(e) => self.emit("tailscale_error", json!({ "message": e })),
+                    Ok(devices) => self.emit_wizard("tailscale_list", json!({ "devices": devices })),
+                    Err(e) => self.emit_wizard("tailscale_error", json!({ "message": e })),
                 }
             }
             Internal::HidNotice {
@@ -2737,18 +2835,36 @@ fn not_ready_message(missing: &[&str], reason: &str) -> String {
     )
 }
 
+/// Sends a connect progress line through the engine loop. The task-side
+/// cancel flag only avoids queueing work for an abandoned attempt; the engine
+/// checks the epoch and `State::Connecting` before emitting so a line that
+/// raced with disconnect/teardown can never repaint the status bar.
+fn send_connect_status(
+    internal: &UnboundedSender<Internal>,
+    epoch: u64,
+    phase: &'static str,
+    message: String,
+) {
+    let _ = internal.send(Internal::ConnectStatus {
+        epoch,
+        phase,
+        message,
+    });
+}
+
 /// Progress sink for connection attempts: the status bar behind the wizard.
-/// Suppressed once the attempt's cancel flag is set so a detached DDI helper
-/// cannot paint progress over the next connection or a reopened wizard.
-fn status_progress_cancellable(emit: Emit, cancel: Arc<AtomicBool>) -> Progress {
+/// Routed through `Internal::ConnectStatus` so a detached DDI helper cannot
+/// paint progress over the next connection or a disconnected UI.
+fn status_progress_cancellable(
+    internal: UnboundedSender<Internal>,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+) -> Progress {
     Arc::new(move |message: &str| {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        emit(
-            "status",
-            json!({ "phase": "connecting", "message": message }),
-        );
+        send_connect_status(&internal, epoch, "connecting", message.to_string());
     })
 }
 
@@ -3410,6 +3526,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pair_and_prepare_done_require_their_running_state() {
+        let dir = scratch("done-running-guards");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        engine.wizard_id = 9;
+        engine.wizard_active = true;
+        engine.pair_epoch = 3;
+        engine.prepare_epoch = 4;
+        // Matching epoch but no live task: a late completion must not clear
+        // another stage's state or touch the wizard.
+        engine
+            .handle_internal(Internal::PairDone {
+                epoch: 3,
+                result: Ok(paired_info()),
+            })
+            .await;
+        assert!(config.get().udid.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        assert!(events.lock().unwrap().is_empty());
+
+        engine
+            .handle_internal(Internal::WizardPrepareDone {
+                epoch: 4,
+                result: Ok(()),
+            })
+            .await;
+        assert!(!engine.wizard_ready);
+        assert!(events.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn begin_connect_invalidates_an_inflight_cable_probe() {
+        let dir = scratch("connect-probe");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        vault
+            .save(&crate::vault::Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.cable_probe_running = true;
+        engine.cable_probe_id = 5;
+        let old_epoch = engine.cable_epoch;
+        engine.begin_connect();
+        assert!(!engine.cable_probe_running);
+        assert_eq!(engine.cable_epoch, old_epoch.wrapping_add(1));
+        assert!(matches!(engine.state, State::Connecting { .. }));
+        // A probe spawned before the attempt cannot open the prompt over it.
+        engine
+            .handle_internal(Internal::CableProbe {
+                id: 5,
+                epoch: old_epoch,
+                generation: engine.session_generation,
+                udid: "U1".into(),
+                present: true,
+            })
+            .await;
+        assert!(!engine.cable_modal_open);
+        assert!(!events.lock().unwrap().iter().any(|(n, _)| n == "cable_detected"));
+        if let State::Connecting { task } = engine.state {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn finish_wizard_is_ignored_while_pair_or_prepare_runs() {
+        let dir = scratch("finish-running");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        vault
+            .save(&crate::vault::Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.on_wizard_open(4);
+        engine.pair_running = true;
+        assert!(!engine
+            .handle_command(Command::FinishWizard {
+                tailscale_host: "peer".into(),
+                tailscale_name: "iPhone".into(),
+                tailscale_ip: "".into(),
+                secret: "1234".into(),
+            })
+            .await);
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(config.get().tailscale_host, "");
+
+        engine.pair_running = false;
+        engine.prepare_running = true;
+        assert!(!engine
+            .handle_command(Command::FinishWizard {
+                tailscale_host: "peer".into(),
+                tailscale_name: "iPhone".into(),
+                tailscale_ip: "".into(),
+                secret: "1234".into(),
+            })
+            .await);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(vault.load().unwrap().unlock_secret().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stale_pair_done_is_dropped_without_saving_records() {
         let dir = scratch("stale-pair");
         let (mut engine, events, config, vault) = engine_with_recording(&dir);
@@ -3660,6 +3894,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_pair_and_prepare_progress_are_dropped_by_epoch_and_state() {
+        let dir = scratch("stale-task-progress");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.wizard_id = 7;
+        engine.wizard_active = true;
+        engine.pair_running = true;
+        engine.pair_epoch = 3;
+        engine.prepare_running = true;
+        engine.prepare_epoch = 5;
+
+        // Current epoch and active state land with the wizard id.
+        engine
+            .handle_internal(Internal::PairProgress {
+                epoch: 3,
+                wizard_id: 7,
+                stage: "trust".into(),
+                message: "Menunggu Trust".into(),
+            })
+            .await;
+        engine
+            .handle_internal(Internal::WizardPrepareProgress {
+                epoch: 5,
+                wizard_id: 7,
+                message: "Menyiapkan DDI".into(),
+            })
+            .await;
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 2);
+            assert_eq!(ev[0].0, "pair_progress");
+            assert_eq!(ev[0].1["wizardId"], 7);
+            assert_eq!(ev[0].1["stage"], "trust");
+            assert_eq!(ev[1].0, "wizard_prepare_progress");
+            assert_eq!(ev[1].1["wizardId"], 7);
+            assert_eq!(ev[1].1["message"], "Menyiapkan DDI");
+        }
+
+        // Superseded epochs, mismatched wizard id, or no longer running are
+        // dropped even when the task-side cancel check had already passed.
+        for (epoch, wizard_id) in [(2, 7), (3, 6)] {
+            engine
+                .handle_internal(Internal::PairProgress {
+                    epoch,
+                    wizard_id,
+                    stage: "connecting".into(),
+                    message: "stale".into(),
+                })
+                .await;
+        }
+        for (epoch, wizard_id) in [(4, 7), (5, 6)] {
+            engine
+                .handle_internal(Internal::WizardPrepareProgress {
+                    epoch,
+                    wizard_id,
+                    message: "stale".into(),
+                })
+                .await;
+        }
+        assert_eq!(events.lock().unwrap().len(), 2);
+
+        engine.pair_running = false;
+        engine.prepare_running = false;
+        engine
+            .handle_internal(Internal::PairProgress {
+                epoch: 3,
+                wizard_id: 7,
+                stage: "connecting".into(),
+                message: "late".into(),
+            })
+            .await;
+        engine
+            .handle_internal(Internal::WizardPrepareProgress {
+                epoch: 5,
+                wizard_id: 7,
+                message: "late".into(),
+            })
+            .await;
+        assert_eq!(events.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stale_scan_results_are_dropped_by_epoch() {
         let dir = scratch("stale-scan");
         let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
@@ -3687,6 +4003,113 @@ mod tests {
         let ev = events.lock().unwrap();
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].0, "usb_list");
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_connect_status_is_dropped_by_epoch_and_state() {
+        let dir = scratch("stale-connect-status");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        let epoch = engine.connect_epoch;
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        engine.state = State::Connecting { task };
+
+        // Current epoch while still Connecting lands normally.
+        engine
+            .handle_internal(Internal::ConnectStatus {
+                epoch,
+                phase: "wifi",
+                message: "Mencari iPhone di Wi-Fi lokal...".into(),
+            })
+            .await;
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].0, "status");
+            assert_eq!(ev[0].1["phase"], "wifi");
+        }
+
+        // Superseded epoch is dropped even though state is still Connecting.
+        engine
+            .handle_internal(Internal::ConnectStatus {
+                epoch: epoch.wrapping_add(1),
+                phase: "tailscale",
+                message: "stale".into(),
+            })
+            .await;
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // Disconnect made the state Idle; a same-epoch line that passed the
+        // task-side cancel check before teardown cannot repaint connecting.
+        if let State::Connecting { task } = std::mem::replace(&mut engine.state, State::Idle) {
+            task.abort();
+        }
+        engine
+            .handle_internal(Internal::ConnectStatus {
+                epoch,
+                phase: "connecting",
+                message: "late".into(),
+            })
+            .await;
+        assert_eq!(events.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wizard_close_and_open_invalidate_inflight_scan_epochs() {
+        let dir = scratch("scan-wizard-epochs");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+
+        assert!(!engine.handle_command(Command::WizardOpen { id: 5 }).await);
+        let usb_before = engine.usb_scan_epoch;
+        let ts_before = engine.ts_scan_epoch;
+        assert!(usb_before > 0 && ts_before > 0);
+
+        // Scan replies from the previous instance are dropped after close.
+        assert!(!engine.handle_command(Command::WizardClose).await);
+        assert!(engine.usb_scan_epoch > usb_before);
+        assert!(engine.ts_scan_epoch > ts_before);
+        engine
+            .handle_internal(Internal::UsbList {
+                epoch: usb_before,
+                result: Ok(Vec::new()),
+            })
+            .await;
+        engine
+            .handle_internal(Internal::TailscaleList {
+                epoch: ts_before,
+                result: Err("stale".into()),
+            })
+            .await;
+        assert!(events.lock().unwrap().is_empty());
+
+        // New wizard open bumps again: replies from the closed run cannot
+        // arrive after reopen either.
+        let usb_closed = engine.usb_scan_epoch;
+        let ts_closed = engine.ts_scan_epoch;
+        assert!(!engine.handle_command(Command::WizardOpen { id: 6 }).await);
+        assert!(engine.usb_scan_epoch > usb_closed);
+        assert!(engine.ts_scan_epoch > ts_closed);
+        engine
+            .handle_internal(Internal::UsbList {
+                epoch: usb_closed,
+                result: Ok(Vec::new()),
+            })
+            .await;
+        assert!(events.lock().unwrap().is_empty());
+
+        // Current replies are tagged with the open wizard id for UI filtering.
+        engine
+            .handle_internal(Internal::UsbList {
+                epoch: engine.usb_scan_epoch,
+                result: Ok(Vec::new()),
+            })
+            .await;
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "usb_list");
+        assert_eq!(ev[0].1["wizardId"], 6);
         drop(ev);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3891,26 +4314,45 @@ mod tests {
         assert_eq!(upload_payload("progress", 20, 10, "", None)["pct"], 100);
     }
 
-    #[test]
-    fn pair_progress_is_suppressed_once_cancelled() {
-        let events: Events = Arc::new(Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let emit: Emit = Arc::new(move |name, payload| {
-            sink.lock().unwrap().push((name.to_string(), payload));
-        });
-        let cancel = Arc::new(AtomicBool::new(false));
-        report_pair_progress(&emit, &cancel, 7, "trust", "Menunggu Trust");
-        assert_eq!(events.lock().unwrap().len(), 1);
+    #[tokio::test]
+    async fn pair_progress_is_suppressed_once_cancelled() {
+        let dir = scratch("pair-progress-live");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.wizard_id = 7;
+        engine.pair_running = true;
+        engine.pair_epoch = 1;
+        let internal = engine.internal_tx.clone();
+        let cancel = engine.pair_cancel.clone();
+        report_pair_progress(&internal, &cancel, 1, 7, "trust", "Menunggu Trust");
+        if let Some(Internal::PairProgress {
+            epoch,
+            wizard_id,
+            stage,
+            message,
+        }) = engine.internal_rx.as_mut().unwrap().recv().await
+        {
+            engine
+                .handle_internal(Internal::PairProgress {
+                    epoch,
+                    wizard_id,
+                    stage,
+                    message,
+                })
+                .await;
+        }
         {
             let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
             assert_eq!(ev[0].0, "pair_progress");
             assert_eq!(ev[0].1["wizardId"], 7);
             assert_eq!(ev[0].1["stage"], "trust");
             assert_eq!(ev[0].1["message"], "Menunggu Trust");
         }
         cancel.store(true, Ordering::Relaxed);
-        report_pair_progress(&emit, &cancel, 7, "trust", "late");
+        report_pair_progress(&internal, &cancel, 1, 7, "trust", "late");
+        assert!(engine.internal_rx.as_mut().unwrap().try_recv().is_err());
         assert_eq!(events.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

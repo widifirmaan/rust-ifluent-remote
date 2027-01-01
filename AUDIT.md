@@ -575,13 +575,18 @@ di-drain saat teardown/start komponen baru supaya event lama tidak terbaca
 sebagai event baru.
 
 - **Pairing / prepare.** `pair_epoch` + `pair_cancel` baru tiap `start_pair`;
-  `PairDone` epoch basi dibuang tanpa menyimpan; cancel mengirim `pair_error`
-  "Pemasangan dibatalkan." tanpa menyimpan. `start_pair` selalu clear
-  `wizard_paired`/`wizard_ready`/`prepare_running` dan bump `prepare_epoch`
-  sehingga hasil prepare lama tidak meng-arm readiness; `wizard_paired` hanya
-  di-set pada sukses. `report_pair_progress` mengecek cancel flag sehingga
-  task yang dibatalkan tidak melukis progress ke wizard yang baru dibuka; UI
-  mengabaikan `pair_progress` saat `pair_cancelled`.
+  `PairDone` epoch basi atau saat `pair_running` false dibuang tanpa menyimpan;
+  cancel mengirim `pair_error` "Pemasangan dibatalkan." tanpa menyimpan.
+  `WizardPrepareDone` epoch basi, cancel, atau saat `prepare_running` false
+  dibuang. `start_pair` selalu clear `wizard_paired`/`wizard_ready`/
+  `prepare_running` dan bump `prepare_epoch` sehingga hasil prepare lama tidak
+  meng-arm readiness; `wizard_paired` hanya di-set pada sukses. Progress
+  pairing/prepare sekarang lewat `Internal::PairProgress`/
+  `Internal::WizardPrepareProgress` (epoch + `wizard_id` + running/cancel dicek
+  di engine loop), bukan closure yang menulis event langsung; UI memvalidasi
+  `wizard_event_is_current` + state `pair_running`/`prepare_running` masing-
+  masing, dan `wizard_ready`/`wizard_prepare_error` diabaikan selama
+  `pair_running`. `FinishWizard` diabaikan saat pairing atau prepare berjalan.
 - **Wizard close/open.** `Command::WizardOpen`/`WizardClose` disinkronkan ke
   `wizard_active` engine; `on_wizard_open` invalidasi probe + tutup modal kabel
   dan, bila `id` baru berbeda dari `wizard_id`, memanggil `cancel_wizard_tasks()`
@@ -597,7 +602,12 @@ sebagai event baru.
   `wizardId`; UI `wizard_event_is_current` menyaring event dari id lama untuk
   seluruh event itu termasuk `wizard_done` (settings/buttons/flag global tetap
   di-merge, tetapi wizard yang baru dibuka tidak ditutup dan `prepare_*`/
-  `finish_pending` tidak disentuh). `Command::PairUsb` diabaikan bila
+  `finish_pending` tidak disentuh). `on_wizard_open`/`on_wizard_close` memanggil
+  `invalidate_scan_epochs()` sehingga hasil `usb_list`/`tailscale_list` yang
+  in-flight tidak mengisi cache atau spinner wizard baru; `close_wizard()` UI
+  membersihkan `usb_scan_pending`/`next_usb_scan`/`ts_scan_pending`/`next_ts_scan`.
+  `init_state`/reset wizard menutup settings sheet dan membuang pending save.
+  `Command::PairUsb` diabaikan bila
   `wizard_active` false; `start_wizard_prepare` butuh `wizard_active` dan
   menolak saat `pair_running`; `poll_cable`/`cable_probe_action`/`cable_choice`
   ("usb") menolak saat `pair_running` (`"repair"` tetap boleh membatalkan
@@ -605,7 +615,11 @@ sebagai event baru.
   timer reconnect di `tick()` tetap armed selama wizard terbuka dan hanya
   menembak setelah wizard tutup saat Idle dan tidak pairing.
 - **Koneksi.** `connect_epoch` + `connect_cancel` baru tiap `begin_connect`;
-  `ConnectDone` epoch basi/ketika state bukan `Connecting` dibuang. `disconnect`,
+  `ConnectDone` epoch basi/ketika state bukan `Connecting` dibuang. Progress
+  koneksi lewat `Internal::ConnectStatus { epoch, .. }` dan hanya diteruskan
+  saat epoch cocok dan state masih `Connecting`, sehingga task DDI/connect yang
+  selesai setelah disconnect tidak melukis status lama. `begin_connect`
+  meng-invalidasi probe kabel yang in-flight sebelum spawn task. `disconnect`,
   wipe, `start_active`, `resume` gagal, `handle_clipboard_signal` menaikkan
   `session_generation`, meng-invalidasi probe kabel, dan drain stale events.
 - **Sesi aktif.** `Active.generation` + `session_generation` memvalidasi
@@ -613,6 +627,15 @@ sebagai event baru.
   (stall/error), `Internal::Upload` (`upload_event_is_current`). Drain
   `drain_stale_events()`/`drain_media_events()` sebelum start komponen baru.
   `MediaEvent::Stalled` generasi lama diabaikan (`stale_media_stall_is_ignored`).
+- **Media / decoder.** `VideoBus` memberi token `stream` per `start_stream`;
+  `publish_frame`/`set_rotation`/`clear_stream` menolak token lama, dan
+  `MediaHandle::stop` memakai `clear_stream(token)` sehingga worker decoder,
+  rotation loop, atau clear terlambat tidak bisa menimpa stream baru.
+  `SoftwareDecoder` memeriksa flag alive dengan Acquire/Release dan membawa
+  token yang sama; `MediaHandle::start` menunda `start_stream` sampai semua
+  handshake fallible sukses. Jika video offer/start gagal setelah audio stream
+  dimulai, `stop_started_stream` melepas sesi device dengan timeout sebelum
+  error dikembalikan.
 - **Clipboard.** Event dan signal bertanda generasi; `SyncAwake` hanya
   diperpanjang event Progress non-terminal dari generasi aktif.
 - **Upload.** Id batch + cancel flag + `Finished` drop guard; batch baru boleh
@@ -641,13 +664,15 @@ sebagai event baru.
   re-pair wipe tidak bisa menulis `wifi_ip` lama ke `data/` baru (test
   `update_if_rejects_stale_host_after_reset`,
   `remember_wifi_ip_ignores_a_stale_host_after_repair`).
-- **Settings credential reply.** `settings_close_action` mencatat
-  `settings_secret_pending` sebelum mengirim `SetUnlockSecret`. Pada
-  `settings_updated`, `has_unlock` selalu diterapkan; reply yang cocok dengan
-  pending menutup sheet, reply lama yang tidak cocok atau edit baru selama
-  menunggu hanya memperbarui `settings_secret_original` dan membiarkan edit
-  serta sheet terbuka. Test
-  `stale_settings_updated_does_not_clobber_a_newer_credential_edit`.
+- **Settings credential reply.** `open_settings`/`close_settings` membuang
+  `settings_secret_pending`; `settings_close_action` mencatatnya sebelum
+  mengirim `SetUnlockSecret`. Pada `settings_updated`, `has_unlock` selalu
+  diterapkan; reply yang cocok dengan pending menutup sheet hanya jika field
+  tidak diedit lagi selama menunggu, reply lama atau dari editor yang sudah
+  ditutup/dibuka ulang hanya memperbarui `settings_secret_original` (dan
+  menyinkronkan editor hanya bila tidak dirty), membiarkan edit serta sheet
+  terbuka. Test `stale_settings_updated_does_not_clobber_a_newer_credential_edit`,
+  `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`.
 - **Modal/UI.** `cable_detected` menutup settings + confirm + focus dan
   diabaikan saat wizard terbuka; `cable_gone`/`disconnected` hanya membersihkan
   confirm `CableRepair`; `pair_done` pada wizard tertutup tidak membuka/
@@ -661,13 +686,19 @@ sebagai event baru.
   `note_stream_activity`/`idle_timeout_expired` diuji untuk frame sama, frame
   baru, awake, media pause, `0` always-on.
 - **Test race utama.** `app.rs`: `stale_connect_done_is_dropped_by_epoch`,
+  `stale_connect_status_is_dropped_by_epoch_and_state`,
+  `begin_connect_invalidates_an_inflight_cable_probe`,
   `stale_scan_results_are_dropped_by_epoch`,
+  `wizard_close_and_open_invalidate_inflight_scan_epochs`,
   `stale_session_notices_and_clipboard_events_are_dropped`,
   `stale_media_stall_is_ignored`,
   `finish_keeps_active_only_for_settings_shortcuts_on_a_live_session`,
+  `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
   `stale_pair_done_is_dropped_without_saving_records`,
+  `pair_and_prepare_done_require_their_running_state`,
   `cancelled_pair_done_reports_error_without_saving_records`,
   `stale_wizard_prepare_done_is_ignored`,
+  `stale_pair_and_prepare_progress_are_dropped_by_epoch_and_state`,
   `start_pair_invalidates_prepare_state_and_uses_a_fresh_cancel_flag`,
   `wipe_and_restart_wizard_bumps_epochs_and_rejects_stale_pair_done`,
   `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`,
@@ -708,10 +739,16 @@ sebagai event baru.
   `confirm_modal_open_and_close_roundtrip`,
   `clip_card_hides_on_teardown_reasons_but_survives_pause`,
   `init_state_clears_cached_scan_lists_and_wizard_transients`,
+  `init_state_closes_an_open_settings_sheet_and_pending_save`,
   `close_wizard_clears_inflight_prepare_and_pair_state_only_when_running`,
   `wizard_id_filters_stale_events_after_close_and_reopen`,
+  `prepare_completion_is_dropped_while_pairing_owns_the_wizard`,
+  `pair_and_prepare_progress_require_their_own_running_state`,
   `stale_wizard_done_does_not_close_a_reopened_wizard`,
-  `stale_settings_updated_does_not_clobber_a_newer_credential_edit`.
+  `stale_scan_results_after_close_or_reopen_are_dropped`,
+  `stale_settings_updated_does_not_clobber_a_newer_credential_edit`,
+  `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`.
+  `video.rs`: `stale_decoder_publish_after_stop_or_restart_is_dropped`.
   `ui/mod.rs`: `initial_rect_uses_full_work_height_and_keeps_aspect`,
   `resize_aspect_anchors_opposite_edges_and_corners`,
   `maximize_fits_work_area_without_covering_taskbar`,
@@ -721,16 +758,16 @@ sebagai event baru.
   baru belum dijalankan pada commit ini (tidak ada iPhone USB saat build).
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **227 passed, 0 failed** (227 test
+- `cargo test --release` pada tree ini: **239 passed, 0 failed** (239 test
   terdaftar; termasuk seluruh test race, upload, cable, frame-still, kredensial,
-  dan UI baru).
+  media/decoder token, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.008.832
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **69.976.576
   byte**, SHA-256
-  `28B2DD4FD42425B6F112A83EBF290D85E22FB4DDFA22BECE0031E017510E48C9`
-  (2027-01-01).
+  `568A9E02E7FE215ADCF70229C4F6B655F5BA2F0DC24F55FBF6B0AEB314A16F49`
+  (2027-01-01 09:25:18).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`

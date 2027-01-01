@@ -580,6 +580,10 @@ impl UiState {
     // ---- settings --------------------------------------------------------
 
     pub fn open_settings(&mut self) {
+        // A reply from a save sent before a forced close must not close or
+        // toast over the freshly opened sheet; only a save sent by this
+        // editor session can confirm it.
+        self.settings_secret_pending = None;
         self.sync_settings_credential();
         self.close_confirm();
         self.settings_open = true;
@@ -587,6 +591,7 @@ impl UiState {
 
     pub fn close_settings(&mut self) {
         self.settings_open = false;
+        self.settings_secret_pending = None;
         self.focus = FocusField::None;
     }
 
@@ -732,6 +737,12 @@ impl UiState {
         self.pair_running = false;
         self.pair_cancelled = false;
         self.pair_progress = None;
+        // No scan scheduled for this wizard may keep polling or keep a
+        // spinner armed after it closes.
+        self.usb_scan_pending = false;
+        self.next_usb_scan = None;
+        self.ts_scan_pending = false;
+        self.next_ts_scan = None;
         self.close_confirm();
         vec![Command::WizardClose]
     }
@@ -1098,6 +1109,9 @@ impl UiState {
         match name {
             "init_state" => cmds = self.on_init_state(ev, now),
             "usb_list" => {
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.usb_scan_pending = false;
                 self.usb_devices = parse_usb_list(ev);
                 self.usb_hint = if !self.usb_devices.is_empty() {
@@ -1109,6 +1123,9 @@ impl UiState {
                 self.usb_force_extras = false;
             }
             "usb_error" => {
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.usb_scan_pending = false;
                 self.usb_devices.clear();
                 self.render_usb_selection();
@@ -1121,7 +1138,7 @@ impl UiState {
                 self.usb_force_extras = true;
             }
             "pair_progress" => {
-                if self.wizard_event_is_current(ev) && !self.pair_cancelled {
+                if self.wizard_event_is_current(ev) && self.pair_running && !self.pair_cancelled {
                     let stage = str_field(ev, "stage");
                     let message = str_field(ev, "message");
                     let text = if stage.is_empty() { "Memproses…" } else { stage };
@@ -1133,14 +1150,15 @@ impl UiState {
             }
             "pair_done" => cmds = self.on_pair_done(ev, now),
             "wizard_prepare_progress" => {
-                if self.wizard_event_is_current(ev) {
-                    self.prepare_running = true;
+                if self.wizard_event_is_current(ev) && self.prepare_running && !self.pair_running {
                     self.prepare_error.clear();
                     self.prepare_msg = str_field(ev, "message").to_string();
                 }
             }
             "wizard_ready" => {
-                if self.wizard_event_is_current(ev) {
+                // A readiness result queued just before a pairing took over the
+                // stage must not mark the new pairing ready in the UI.
+                if self.wizard_event_is_current(ev) && !self.pair_running {
                     self.wizard_ready = true;
                     self.developer_mode = Some(true);
                     self.prepare_running = false;
@@ -1148,7 +1166,7 @@ impl UiState {
                 }
             }
             "wizard_prepare_error" => {
-                if self.wizard_event_is_current(ev) {
+                if self.wizard_event_is_current(ev) && !self.pair_running {
                     self.wizard_ready = false;
                     self.prepare_running = false;
                     let msg = str_field(ev, "message");
@@ -1181,6 +1199,9 @@ impl UiState {
                 }
             }
             "tailscale_list" => {
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.ts_scan_pending = false;
                 self.ts_devices = parse_tailscale_list(ev);
                 let current_ip = self.ts_ip.trim().to_string();
@@ -1215,6 +1236,9 @@ impl UiState {
                 self.ts_force_extras = false;
             }
             "tailscale_error" => {
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.ts_scan_pending = false;
                 self.ts_devices.clear();
                 let msg = str_field(ev, "message");
@@ -1411,14 +1435,12 @@ impl UiState {
                     self.has_unlock = has;
                 }
                 if let Some(s) = ev.get("unlockSecret").and_then(Value::as_str) {
+                    let was_dirty = self.settings_credential_dirty();
                     self.settings.unlock_secret = s.to_string();
                     let matches_pending = self
                         .settings_secret_pending
                         .as_deref()
                         .map(|p| p.trim() == s);
-                    if matches_pending == Some(true) {
-                        self.settings_secret_pending = None;
-                    }
                     if matches_pending == Some(false) {
                         // Reply for an older save while a newer one is in
                         // flight: the engine now stores `s`, but the newer
@@ -1426,18 +1448,32 @@ impl UiState {
                         self.settings_secret_original = s.to_string();
                         return cmds;
                     }
-                    if self.settings_secret.trim() != s {
-                        // The save landed, but the field was edited again
-                        // while waiting for the reply; keep the newer edit
-                        // and its dirty state instead of clobbering it.
+                    if matches_pending == Some(true) {
+                        self.settings_secret_pending = None;
+                        if self.settings_secret.trim() != s {
+                            // The save landed, but the field was edited again
+                            // while waiting for the reply; keep the newer edit
+                            // and its dirty state instead of clobbering it.
+                            self.settings_secret_original = s.to_string();
+                            return cmds;
+                        }
+                        self.settings_secret = s.to_string();
+                        self.settings_secret_original = s.to_string();
+                        self.close_settings();
+                        self.toast("Kredensial unlock disimpan.", ToastKind::Success, now);
+                        return cmds;
+                    }
+                    // No save is awaited by this editor session (reply from a
+                    // save whose sheet was force-closed or a reopened one):
+                    // sync the stored snapshot, but never close a sheet that
+                    // is open now and never clobber an unsaved edit.
+                    if self.settings_open && was_dirty {
                         self.settings_secret_original = s.to_string();
                         return cmds;
                     }
                     self.settings_secret = s.to_string();
                     self.settings_secret_original = s.to_string();
                 }
-                self.close_settings();
-                self.toast("Kredensial unlock disimpan.", ToastKind::Success, now);
             }
             "cable_detected" => {
                 // The wizard owns the stage: a cable plugged while the user
@@ -1473,6 +1509,10 @@ impl UiState {
     /// startup and after a re-pair wipe, so no half-finished pairing state from
     /// the previous `data/` may leak into the fresh wizard.
     fn reset_wizard_session(&mut self) {
+        // `init_state` fires at startup and after a re-pair wipe; a settings
+        // sheet or pending save from the previous data/ must not stay on top
+        // of the fresh wizard.
+        self.close_settings();
         self.wizard_ready = false;
         self.developer_mode = None;
         self.prepare_running = false;
@@ -1497,6 +1537,7 @@ impl UiState {
         self.ts_error = None;
         self.cred_error = None;
         self.wizard_secret.clear();
+        self.settings_secret_pending = None;
         self.focus = FocusField::None;
         self.cable_modal_open = false;
         self.hide_clip_card();
@@ -2045,6 +2086,57 @@ mod tests {
     }
 
     #[test]
+    fn prepare_completion_is_dropped_while_pairing_owns_the_wizard() {
+        let mut s = UiState {
+            wizard_open: true,
+            wizard_step: 2,
+            prepare_running: true,
+            prepare_msg: "checking".into(),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        s.pair_running = true;
+        s.on_engine_event("wizard_ready", &json!({}), now);
+        assert!(!s.wizard_ready, "stale ready must not land over pairing");
+        assert!(s.prepare_running);
+        s.on_engine_event("wizard_prepare_error", &json!({"message": "old"}), now);
+        assert!(s.prepare_running);
+        assert!(s.prepare_error.is_empty());
+        s.on_engine_event(
+            "wizard_prepare_progress",
+            &json!({"message": "old progress"}),
+            now,
+        );
+        assert_eq!(s.prepare_msg, "checking");
+
+        s.pair_running = false;
+        s.on_engine_event("wizard_ready", &json!({}), now);
+        assert!(s.wizard_ready);
+        assert!(!s.prepare_running);
+    }
+
+    #[test]
+    fn init_state_closes_an_open_settings_sheet_and_pending_save() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.settings_secret_pending = Some("hunter2".into());
+        s.on_engine_event(
+            "init_state",
+            &json!({
+                "wizardDone": false,
+                "hasPairing": false,
+                "settings": {},
+                "buttons": []
+            }),
+            now,
+        );
+        assert!(!s.settings_open);
+        assert!(s.settings_secret_pending.is_none());
+        assert!(s.wizard_open);
+    }
+
+    #[test]
     fn pair_done_with_closed_wizard_keeps_it_closed_and_idle() {
         let mut s = UiState::default();
         let now = Instant::now();
@@ -2119,6 +2211,7 @@ mod tests {
         assert!(s.prepare_error.is_empty());
 
         s.wizard_open = true;
+        s.prepare_running = true;
         s.on_engine_event("wizard_prepare_progress", &json!({"message":"prepare"}), now);
         assert!(s.prepare_running);
         assert_eq!(s.prepare_msg, "prepare");
@@ -2142,6 +2235,7 @@ mod tests {
             })
             .expect("wizard open carries an id");
         assert!(first_id > 0);
+        s.pair_running = true;
         s.on_engine_event(
             "pair_progress",
             &json!({"wizardId": first_id, "stage":"trust", "message":"ok"}),
@@ -2221,9 +2315,15 @@ mod tests {
         assert_eq!(s.settings.device_name, "iPhone 9");
         assert!(s.has_pairing);
 
-        // Events tagged with the current id still land normally.
+        // A completion queued while pairing still runs is dropped; events
+        // tagged with the current id land once pairing no longer owns the
+        // stage.
+        s.on_engine_event("wizard_ready", &json!({"wizardId": second_id}), now);
+        assert!(!s.wizard_ready, "ready is ignored while pairing runs");
+        s.pair_running = false;
         s.on_engine_event("wizard_ready", &json!({"wizardId": second_id}), now);
         assert!(s.wizard_ready);
+        s.pair_running = true;
         s.on_engine_event(
             "pair_error",
             &json!({"wizardId": second_id, "message":"boom"}),
@@ -2349,6 +2449,122 @@ mod tests {
     }
 
     #[test]
+    fn stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.settings.unlock_secret = "1234".into();
+        s.sync_settings_credential();
+        s.settings_secret = "hunter2".into();
+        s.settings_secret_pending = Some("hunter2".into());
+
+        // A cable prompt force-closes the sheet while the save is in flight;
+        // the pending handshake must be dropped with the sheet.
+        s.on_engine_event("cable_detected", &json!({"name": "Widew"}), now);
+        assert!(!s.settings_open);
+        assert!(s.settings_secret_pending.is_none());
+
+        // Reopening before the stale reply lands syncs the old stored value.
+        s.open_settings();
+        assert_eq!(s.settings_secret, "1234");
+
+        // The stale reply updates the stored snapshot, but must not close the
+        // reopened sheet nor leave its editor out of sync when untouched.
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "hunter2"}),
+            now,
+        );
+        assert!(s.settings_open);
+        assert_eq!(s.settings.unlock_secret, "hunter2");
+        assert_eq!(s.settings_secret, "hunter2");
+        assert_eq!(s.settings_secret_original, "hunter2");
+        assert!(!s.settings_credential_dirty());
+
+        // If the user typed a newer value before the stale reply, keep it
+        // dirty and keep the sheet open.
+        s.close_settings();
+        s.settings.unlock_secret = "hunter2".into();
+        s.open_settings();
+        s.settings_secret = "newer".into();
+        assert!(s.settings_credential_dirty());
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "stale"}),
+            now,
+        );
+        assert!(s.settings_open);
+        assert_eq!(s.settings_secret, "newer");
+        assert_eq!(s.settings_secret_original, "stale");
+        assert!(s.settings_credential_dirty());
+    }
+
+    #[test]
+    fn stale_scan_results_after_close_or_reopen_are_dropped() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        let cmds = s.open_wizard_at(1, now);
+        let first_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::WizardOpen { id } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        s.on_engine_event(
+            "usb_list",
+            &json!({"wizardId": first_id, "devices": [{"udid": "U1", "name": "iPhone"}]}),
+            now,
+        );
+        assert_eq!(s.usb_devices.len(), 1);
+
+        let _ = s.close_wizard();
+        assert!(!s.usb_scan_pending);
+        assert!(s.next_usb_scan.is_none());
+        assert!(!s.ts_scan_pending);
+        assert!(s.next_ts_scan.is_none());
+
+        // A scan result emitted before the close command reached the engine
+        // must not mutate the closed wizard.
+        s.on_engine_event(
+            "usb_list",
+            &json!({"wizardId": first_id, "devices": []}),
+            now,
+        );
+        s.on_engine_event(
+            "tailscale_list",
+            &json!({"wizardId": first_id, "devices": [{"hostname":"x","dns_name":"x.ts.net","ip":"100.64.0.2"}]}),
+            now,
+        );
+        assert_eq!(s.usb_devices.len(), 1);
+        assert!(s.ts_devices.is_empty());
+
+        // Reopen: old wizard-id scan replies are dropped even if the cache
+        // has been replaced by the new wizard's scan in the meantime.
+        let cmds = s.open_wizard_at(1, now);
+        let second_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::WizardOpen { id } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(first_id, second_id);
+        s.on_engine_event(
+            "usb_list",
+            &json!({"wizardId": second_id, "devices": [{"udid": "U2", "name": "iPhone 2"}]}),
+            now,
+        );
+        s.on_engine_event(
+            "usb_list",
+            &json!({"wizardId": first_id, "devices": []}),
+            now,
+        );
+        assert_eq!(s.usb_devices.len(), 1);
+        assert_eq!(s.usb_devices[0].udid, "U2");
+    }
+
+    #[test]
     fn pair_progress_only_lands_while_the_wizard_is_open() {
         let mut s = UiState::default();
         let now = Instant::now();
@@ -2359,6 +2575,7 @@ mod tests {
         );
         assert!(s.pair_progress.is_none());
         s.wizard_open = true;
+        s.pair_running = true;
         s.on_engine_event(
             "pair_progress",
             &json!({"stage":"connecting","message":"Mencari iPhone"}),
@@ -2367,6 +2584,49 @@ mod tests {
         let p = s.pair_progress.as_ref().unwrap();
         assert_eq!(p.stage, "connecting");
         assert_eq!(p.message, "Mencari iPhone");
+    }
+
+    #[test]
+    fn pair_and_prepare_progress_require_their_own_running_state() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.wizard_open = true;
+        s.wizard_id = 1;
+        s.prepare_running = true;
+
+        // Prepare progress cannot land while a pairing has taken over the stage.
+        s.pair_running = true;
+        s.on_engine_event(
+            "wizard_prepare_progress",
+            &json!({"wizardId": 1, "message": "stale prepare"}),
+            now,
+        );
+        assert!(s.prepare_msg.is_empty());
+
+        // Pair progress is dropped after cancel until a new pairing starts.
+        s.pair_cancelled = true;
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"wizardId": 1, "stage": "trust", "message": "late"}),
+            now,
+        );
+        assert!(s.pair_progress.is_none());
+        s.pair_cancelled = false;
+        s.pair_running = false;
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"wizardId": 1, "stage": "trust", "message": "not running"}),
+            now,
+        );
+        assert!(s.pair_progress.is_none());
+
+        s.pair_running = true;
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"wizardId": 1, "stage": "trust", "message": "live"}),
+            now,
+        );
+        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
     }
 
     #[test]
@@ -2439,6 +2699,7 @@ mod tests {
         assert!(!s.pair_running);
         assert!(s.pair_progress.is_none());
         // A fresh wizard open + progress after the cancel clears lands again.
+        s.pair_running = true;
         s.on_engine_event(
             "pair_progress",
             &json!({"stage":"trust","message":"Menunggu Trust"}),
@@ -2456,6 +2717,7 @@ mod tests {
         s.sync_settings_credential();
         s.settings_secret = "hunter2".into();
         assert!(s.settings_credential_dirty());
+        s.settings_secret_pending = Some("hunter2".into());
         s.on_engine_event(
             "settings_updated",
             &json!({"hasUnlock": true, "unlockSecret": "hunter2"}),

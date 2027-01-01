@@ -33,12 +33,14 @@ pub struct SoftwareDecoder {
 }
 
 impl SoftwareDecoder {
-    /// Starts the worker thread. `need_key` is raised when the decoder lost
-    /// sync and the stream must be resynchronised on a keyframe. `alive` is
-    /// cleared by the media actor on teardown; the worker stops publishing
-    /// as soon as it observes it.
+    /// Starts the worker thread for one display stream token. `need_key` is
+    /// raised when the decoder lost sync and the stream must be resynchronised
+    /// on a keyframe. `alive` is cleared by the media actor on teardown; the
+    /// worker stops publishing as soon as it observes it, and the video bus
+    /// independently rejects frames carrying an old stream token.
     pub fn start(
         video: VideoBus,
+        stream: u64,
         need_key: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
         threads: usize,
@@ -47,7 +49,7 @@ impl SoftwareDecoder {
         let worker_need_key = need_key.clone();
         std::thread::Builder::new()
             .name("ifluent-hevc".into())
-            .spawn(move || worker(rx, video, worker_need_key, alive, threads))
+            .spawn(move || worker(rx, video, stream, worker_need_key, alive, threads))
             .expect("spawn software HEVC decoder thread");
         Self { tx, need_key }
     }
@@ -71,14 +73,15 @@ fn is_irap(nal: &[u8]) -> bool {
 fn worker(
     rx: Receiver<Vec<Vec<u8>>>,
     video: VideoBus,
+    stream: u64,
     need_key: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     threads: usize,
 ) {
     let mut decoder: Option<Decoder> = None;
     while let Ok(nals) = rx.recv() {
-        if !alive.load(Ordering::Relaxed) {
-            continue;
+        if !alive.load(Ordering::Acquire) {
+            break;
         }
         let key = nals.iter().any(|n| is_irap(n));
         if key {
@@ -118,12 +121,12 @@ fn worker(
             need_key.store(true, Ordering::Relaxed);
             continue;
         }
-        if !alive.load(Ordering::Relaxed) {
+        if !alive.load(Ordering::Acquire) {
             continue;
         }
         for frame in &outputs {
             match yuv_to_rgba_scaled(frame, MAX_OUTPUT_SIDE) {
-                Some((w, h, rgba)) => video.publish_frame(w, h, rgba),
+                Some((w, h, rgba)) => video.publish_frame(stream, w, h, rgba),
                 None => tracing::debug!(
                     "software HEVC: unsupported frame {}x{} depth={} chroma={}",
                     frame.width,
