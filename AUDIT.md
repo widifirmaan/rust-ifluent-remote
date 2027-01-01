@@ -889,21 +889,22 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **301 passed, 0 failed** (301 test
+- `cargo test --release` pada tree ini: **302 passed, 0 failed** (302 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
   batas baca clipboard, teks host 64 MB, pembersihan folder staging clipboard
-  saat task dibatalkan, serta UI baru).
+  saat task dibatalkan, penulisan clipboard yang mempertahankan isi lama saat
+  alokasi/gagal, serta UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.102.016
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.116.864
   byte**, SHA-256
-  `78057492DD9AB1E68E2ED404AB26223774D6E0A044AA11203C3874E64C0F34FA`
-  (2027-01-01 16:41:32).
+  `AC234B4025703A1A9346BB0D4FDED6897FF3F0978F4538426B127B4832A37B26`
+  (2027-01-01 22:08:59).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -1031,6 +1032,14 @@ sebagai event baru.
   eksplisit dan meninggalkan folder/parsial yatim; sekarang stack unwind
   membersihkannya, termasuk saat file handle masih ditutup lebih dulu. Test:
   `clipboard::tests::incoming_staging_dir_is_removed_on_drop_unless_kept`.
+- **Tulis clipboard gagal tidak menghapus isi clipboard lama.**
+  `set_clipboard_bytes` mengalokasikan dan mengisi blok HGLOBAL
+  (`alloc_global_bytes`) sebelum `OpenClipboard`/`EmptyClipboard`; kegagalan
+  alokasi, lock, atau membuka clipboard membebaskan blok tanpa menyentuh
+  clipboard pengguna. Bila `SetClipboardData` gagal setelah clipboard
+  dikosongkan, handle tetap dibebaskan tanpa leak (batas API Windows). Dipakai
+  oleh `clipboard_write_text` dan `clipboard_write_files`. Test:
+  `win::tests::allocation_helper_copies_exact_bytes_and_failed_write_preserves_clipboard`.
 - **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
   `Local\iFluentRemote-<hash folder exe>` lewat
   `win::acquire_single_instance(exe_dir)` sebelum `AppPaths::init()` menyentuh
@@ -1058,6 +1067,7 @@ sebagai event baru.
   `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
   `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`,
   `win::tests::limited_text_decode_respects_utf8_budget_and_lossy_surrogates`,
+  `win::tests::allocation_helper_copies_exact_bytes_and_failed_write_preserves_clipboard`,
   `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`,
   `clipboard::tests::host_file_snapshot_rejects_size_changes_without_reading_beyond_expected`,
   `clipboard::tests::incoming_staging_dir_is_removed_on_drop_unless_kept`,

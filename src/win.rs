@@ -225,46 +225,65 @@ pub fn clipboard_read_text_bounded(max_units: usize) -> Option<String> {
     result
 }
 
-/// Writes CF_UNICODETEXT. The system takes ownership of the allocated handle
-/// only when SetClipboardData succeeds.
-pub fn clipboard_write_text(text: &str) -> bool {
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    units.push(0);
-    let bytes = units.len() * std::mem::size_of::<u16>();
-    if !open_clipboard_retry() {
+/// Allocates a movable global block and copies `bytes` into it. Returns null
+/// on failure with nothing allocated.
+fn alloc_global_bytes(bytes: &[u8]) -> *mut std::ffi::c_void {
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        let ptr = GlobalLock(handle) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(handle);
+            return ptr::null_mut();
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        GlobalUnlock(handle);
+        handle
+    }
+}
+
+/// Publishes `bytes` under `format`. The handle is allocated and filled before
+/// the clipboard is opened and emptied, so a memory failure never destroys the
+/// user's current clipboard contents.
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
+    let handle = alloc_global_bytes(bytes);
+    if handle.is_null() {
         return false;
     }
-    let ok = (|| {
+    if !open_clipboard_retry() {
         unsafe {
-            if EmptyClipboard() == 0 {
-                return false;
-            }
+            GlobalFree(handle);
         }
-        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
-        if handle.is_null() {
-            return false;
+        return false;
+    }
+    let ok = unsafe {
+        if EmptyClipboard() == 0 || SetClipboardData(format, handle).is_null() {
+            // Ownership stayed with us when SetClipboardData failed or never ran.
+            GlobalFree(handle);
+            false
+        } else {
+            true
         }
-        let ptr = unsafe { GlobalLock(handle) } as *mut u16;
-        if ptr.is_null() {
-            unsafe { GlobalFree(handle) };
-            return false;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-            GlobalUnlock(handle);
-            let stored = SetClipboardData(CF_UNICODETEXT as u32, handle);
-            if stored.is_null() {
-                // Ownership stayed with us when SetClipboardData fails.
-                GlobalFree(handle);
-                return false;
-            }
-        }
-        true
-    })();
+    };
     unsafe {
         CloseClipboard();
     }
     ok
+}
+
+/// Writes CF_UNICODETEXT. The system takes ownership of the allocated handle
+/// only when SetClipboardData succeeds.
+pub fn clipboard_write_text(text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut bytes = Vec::with_capacity(units.len() * std::mem::size_of::<u16>());
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_ne_bytes());
+    }
+    set_clipboard_bytes(CF_UNICODETEXT as u32, &bytes)
 }
 
 const MAX_CLIPBOARD_FILES: u32 = 4096;
@@ -334,39 +353,7 @@ pub fn clipboard_write_files(paths: &[PathBuf]) -> bool {
     }
     bytes.extend_from_slice(&0u16.to_ne_bytes());
 
-    if !open_clipboard_retry() {
-        return false;
-    }
-    let ok = (|| {
-        unsafe {
-            if EmptyClipboard() == 0 {
-                return false;
-            }
-        }
-        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
-        if handle.is_null() {
-            return false;
-        }
-        let ptr = unsafe { GlobalLock(handle) } as *mut u8;
-        if ptr.is_null() {
-            unsafe { GlobalFree(handle) };
-            return false;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            GlobalUnlock(handle);
-            let stored = SetClipboardData(CF_HDROP as u32, handle);
-            if stored.is_null() {
-                GlobalFree(handle);
-                return false;
-            }
-        }
-        true
-    })();
-    unsafe {
-        CloseClipboard();
-    }
-    ok
+    set_clipboard_bytes(CF_HDROP as u32, &bytes)
 }
 
 #[cfg(test)]
@@ -444,6 +431,33 @@ mod tests {
                 Some(ClipboardText::Text(long.to_string()))
             );
         }
+    }
+
+    #[test]
+    fn allocation_helper_copies_exact_bytes_and_failed_write_preserves_clipboard() {
+        let bytes = b"ifluent-global-block";
+        let handle = alloc_global_bytes(bytes);
+        assert!(!handle.is_null());
+        unsafe {
+            assert!(GlobalSize(handle) >= bytes.len());
+            let ptr = GlobalLock(handle) as *const u8;
+            assert!(!ptr.is_null());
+            assert_eq!(std::slice::from_raw_parts(ptr, bytes.len()), bytes);
+            GlobalUnlock(handle);
+            GlobalFree(handle);
+        }
+
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sample = "ifluent keep clipboard";
+        if !clipboard_write_text(sample) {
+            return;
+        }
+        // A rejected write must leave the previous contents in place.
+        assert!(!clipboard_write_files(&[]));
+        assert_eq!(
+            clipboard_read_text_limited(usize::MAX),
+            Some(ClipboardText::Text(sample.to_string()))
+        );
     }
 
     #[test]
