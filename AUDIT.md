@@ -7,9 +7,9 @@ benar dijalankan pada iPhone fisik (`Widew`, iPhone 15 / `iPhone15,5`, iOS 27.2
 Item milestone sesudah sesi iPhone terakhir (termasuk seluruh pekerjaan
 pasca-v1.1.0: satu field kredensial, clipboard always-on, startup automation,
 audio, drag-in upload, timeout frame-still, modal konfirmasi, rail gating,
-geometri stage integer, window aspect-lock, dan audit race) diverifikasi offline
-lewat unit test, `cargo clippy`, dan `cargo build --release`; validasi di
-perangkat menunggu iPhone tersambung.
+geometri stage integer, window aspect-lock, audit race, dan hardening
+input/pemulihan file rusak) diverifikasi offline lewat unit test, `cargo clippy`,
+dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
 
 ## Arsitektur final
 
@@ -141,9 +141,13 @@ perangkat menunggu iPhone tersambung.
   `Secrets.secret` kanonik; `Secrets::unlock_secret()` fallback ke `password`
   lalu `pin` untuk data lama, dan `set_unlock_secret()` menulis `secret` sambil
   membersihkan field lama. Validasi `validate_unlock_secret`: trim spasi,
-  kosong = tanpa password; menolak karakter kontrol; isi yang seluruhnya angka
-  harus 4-8 digit; password penuh (non-numerik) diterima. `FinishWizard` dan
-  `Command::SetUnlockSecret` memakai validasi yang sama. `settings_json`
+  kosong = tanpa password; menolak karakter kontrol dan non-ASCII (HID hanya
+  memetakan ASCII sehingga rahasia non-ASCII tidak bisa diketik); isi yang
+  seluruhnya angka harus 4-8 digit; password penuh (non-numerik) diterima.
+  `FinishWizard` dan `Command::SetUnlockSecret` memakai validasi yang sama.
+  Field fokus menerima Ctrl+V (strip karakter kontrol, batas 4096 karakter;
+  `TsIp` trim spasi luar, password mempertahankan spasi) dan mengetik/paste
+  berbagi batas `MAX_FIELD_CHARS = 4096`. `settings_json`
   menyertakan `unlockSecret`; `SetUnlockSecret` sukses mengirim
   `settings_updated { ok:true, hasUnlock, unlockSecret }` dan UI menutup sheet;
   error validasi/vault/save mengirim `settings_updated { ok:false, error,
@@ -391,10 +395,17 @@ perangkat menunggu iPhone tersambung.
     id batch (`upload_event_is_current`) dan dropped bila tidak cocok.
   - `upload_payload` menghitung `pct` clamp 0..100 (done = 100 saat total 0)
     dan menyertakan `error` hanya bila ada.
+  - Nama file dalam satu batch di-dedupe case-insensitive lewat
+    `unique_upload_name` (`photo.jpg` -> `photo (2).jpg`, ekstensi terakhir
+    dipertahankan, dotfile tanpa ekstensi) supaya file senama dari folder
+    berbeda tidak bertabrakan di `iFluent/`. Drop > 4096 path hanya memproses
+    4096 pertama dan menampilkan toast peringatan; drop saat window sedang
+    closing diabaikan.
   - Test: `upload_batch_keeps_terminal_notice_and_drops_stale_ids`,
     `cancel_active_upload_clears_id_and_marks_cancel`,
     `upload_event_requires_matching_session_and_active_generation`,
     `upload_payload_computes_percentage_and_error`,
+    `upload_names_are_deduped_case_insensitively_without_losing_extensions`,
     `upload_confirmation_requires_rwb_magic`.
 - `src/files.rs` mengikuti wire `pymobiledevice3/remote/core_device/file_service.py`
   dan `go-ios/ios/fileservice`: RemoteXPC `com.apple.coredevice.fileservice.control`
@@ -525,7 +536,11 @@ perangkat menunggu iPhone tersambung.
   `stop_media` memanggil `stop_hid` sebelum `media.stop()` dan drain event
   media. Shell close memberi `CLOSE_GRACE` 15 s (komentar di `src/ui/mod.rs`:
   budget clipboard 2 s + Lock ack 2 s + HID join 3 s + media 2 s + join) agar
-  proses tidak keluar sebelum Lock sampai ke iPhone.
+  proses tidak keluar sebelum Lock sampai ke iPhone. `WM_QUERYENDSESSION`
+  mengembalikan TRUE; `WM_ENDSESSION` (`wparam != 0`) memanggil
+  `request_close()` lalu menunggu event `exit` engine tanpa nested message
+  loop sampai `CLOSE_GRACE`, lalu `quit()`, sehingga shutdown/logoff Windows
+  menjalankan prosedur stop yang sama.
 - Live sebelumnya: unlock dari PC; lock manual lewat rail. Validasi startup
   automation, resume auto-unlock, dan lock otomatis saat close/disconnect/
   force-close menunggu iPhone.
@@ -874,17 +889,18 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **281 passed, 0 failed** (281 test
+- `cargo test --release` pada tree ini: **290 passed, 0 failed** (290 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
-  cancel, Tailscale scan cancel, config/vault lock, dan UI baru).
+  cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak, dan
+  UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.062.592
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.083.072
   byte**, SHA-256
-  `923FA37760BDC57DFCA799203BD4E1568DA88B31EEA991F2868C9A2D5897D68E`
-  (2027-01-01 15:10:05).
+  `E36BF9E0403E64683102661E2878661C653B23ECA95772BB7CA8486E5484F751`
+  (2027-01-01 15:38:15).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -925,6 +941,57 @@ sebagai event baru.
   `target/release/data/` tetap data live. Bukti ini terbatas pada pairing USB,
   reconnect Wi-Fi, wipe re-pair, dan close bersih; pengujian fisik lain yang
   belum tercakup daftar di bawah tetap terbuka.
+
+### 21. Hardening kondisi salah pakai dan pemulihan file rusak
+- **Pemulihan data rusak (PC).** Kerusakan file state tidak lagi membuat
+  aplikasi gagal start permanen:
+  - `Vault::open`: `key.bin` yang terpotong/panjangnya salah dipindah ke
+    `key.bin.corrupt` lalu kunci 32 byte baru dibuat sehingga aplikasi tetap
+    bisa start dan wizard/re-pair memulihkan data. Kegagalan baca I/O nyata
+    tetap dilaporkan.
+  - `Vault::load_for_repair` (dipakai `save_pairing`): `secrets.enc` yang rusak
+    atau tidak cocok dengan kunci (`Corrupt`/`Crypto`) dipindah ke
+    `secrets.enc.corrupt` lalu pairing baru disimpan dari record kosong; error
+    I/O tetap dilempar. Dengan begitu pairing USB baru tidak terkunci selamanya
+    oleh ciphertext lama.
+  - `ConfigStore::open`: `settings.json` yang bukan JSON valid dipindah ke
+    `settings.json.corrupt` lalu default segar (`host_id` baru, wizard reset)
+    ditulis; file hasil pemulihan valid pada launch berikutnya.
+  - Jalur non-destruktif (`on_ready`, `emit_init`, snapshot settings, startup/
+    resume/unlock/wake, manual connect) memakai `vault_secrets_logged` agar
+    error vault masuk log, bukan diam-diam dianggap kosong; prepare, connect,
+    dan pilihan modal kabel menampilkan pesan `data/secrets.enc` rusak beserta
+    arahan re-pair.
+- **Wizard Finish tidak macet.** `FinishWizard` yang ditolak karena wizard
+  tertutup atau pairing/prepare masih berjalan selalu membalas
+  `wizard_error { field: "busy", message, wizardId }`; UI menghapus
+  `finish_pending`, tetap di langkah sekarang, dan menampilkan pesan di area
+  kredensial sehingga tombol Selesai bisa dicoba lagi.
+- **Input field aman.** Ctrl+V memakai `win::clipboard_read_text`; karakter
+  kontrol dibuang, input dipotong ke `MAX_FIELD_CHARS = 4096`, `TsIp` melakukan
+  trim spasi luar, password mempertahankan spasi. Mengetik dan paste berbagi
+  batas 4096 sehingga key nyangkut/clipboard raksasa tidak membekukan paint.
+  Validasi unlock menolak karakter non-ASCII selain kontrol dan aturan PIN.
+- **Drop dan shutdown.** `WM_DROPFILES` diabaikan saat `closing`; drop yang
+  melebihi `MAX_DROP_PATHS = 4096` hanya memproses 4096 path pertama dan
+  memunculkan toast peringatan (helper `drop_overflow_warning`). Nama file
+  senama dalam satu batch di-dedupe case-insensitive oleh `unique_upload_name`.
+  `WM_QUERYENDSESSION`/`WM_ENDSESSION` menjalankan teardown berurutan yang sama
+  dengan close biasa, dibatasi `CLOSE_GRACE`.
+- **Test hardening:** `vault::tests::damaged_key_is_backed_up_and_replaced_instead_of_bricking_startup`,
+  `vault::tests::load_for_repair_quarantines_unreadable_secrets_so_pairing_can_replace_them`,
+  `config::tests::corrupt_settings_file_is_backed_up_and_replaced_with_defaults`,
+  `app::tests::damaged_secrets_can_be_replaced_by_a_fresh_pairing`,
+  `app::tests::upload_names_are_deduped_case_insensitively_without_losing_extensions`,
+  `ui::state::tests::type_char_shares_field_cap_and_ignores_controls`,
+  `ui::state::tests::paste_strips_controls_and_respects_focus_and_cap`,
+  `ui::state::tests::busy_finish_rejection_clears_pending_without_changing_step`,
+  `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`, serta
+  pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
+  `unlock_secret_validation_accepts_empty_pin_and_password`, dan
+  `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`.
+- Semua hardening di atas diverifikasi offline (unit test, clippy, build);
+  validasi fisik iPhone untuk upload/shutdown/lock tetap menunggu perangkat.
 
 ## Batas platform yang tersisa dan yang belum tervalidasi fisik
 
