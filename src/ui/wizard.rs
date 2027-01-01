@@ -10,7 +10,7 @@ use super::paint::{self, rect_ltrb};
 use super::render::{
     local_hit, CursorKind, Geo, Hit, HitAction, Renderer, BLUE, INK, INK2,
 };
-use super::state::{FocusField, ProgressBox, UiState};
+use super::state::{ConfirmKind, FocusField, ProgressBox, UiState};
 use super::text::{Span, TextSpec};
 use super::widgets::with_alpha;
 
@@ -124,7 +124,7 @@ fn step_header(step: u8) -> StepHeader {
             tint: [30, 160, 78],
             eyebrow: "LANGKAH 3 DARI 3",
             title: "Auto unlock",
-            lead: "PIN atau password disimpan terenkripsi hanya di PC ini dan dipakai untuk membuka kunci iPhone otomatis saat sesi dimulai.",
+            lead: "Satu kolom untuk PIN 4–8 digit atau password penuh iPhone. Kosongkan bila tidak ingin menyimpan kredensial. Nilai disimpan terenkripsi hanya di PC ini dan dipakai untuk membuka kunci otomatis saat sesi dimulai.",
             segments: 3,
         },
     }
@@ -478,9 +478,13 @@ impl Renderer {
                 b.link("Kembali", HitAction::BackStep2);
             }
             _ => {
-                b.row(input_row("PIN", FocusField::Pin, &state.wizard_pin, "4–8 digit", true));
-                b.gap(20.0);
-                b.row(input_row("Password", FocusField::Password, &state.wizard_password, "Password iPhone", true));
+                b.row(input_row(
+                    "PIN / Password",
+                    FocusField::Cred,
+                    &state.wizard_secret,
+                    "4-8 digit atau password (kosong = tanpa)",
+                    true,
+                ));
                 if let Some(e) = &state.cred_error {
                     b.gap(24.0);
                     b.banner(e, false);
@@ -504,9 +508,9 @@ impl Renderer {
     ) -> f32 {
         let ctx = geo.ctx;
         let s = ctx.s;
-        let stage_rect = ctx.r(geo.stage_x, geo.stage_y, geo.stage_w, geo.stage_h);
-        let sw = (stage_rect.width().round() as u32).max(1);
-        let sh = (stage_rect.height().round() as u32).max(1);
+        let px = geo.stage_px();
+        let sw = px.w;
+        let sh = px.h;
         let Some(mut stage_pix) = Pixmap::new(sw, sh) else {
             return 0.0;
         };
@@ -516,7 +520,7 @@ impl Renderer {
         // scrollbar are painted in stage space so the rounded screen clips
         // them instead of leaking onto the transparent window.
         let phone = rect_ltrb(0.0, 0.0, sw as f32, sh as f32);
-        let phone_r = lctx.l(geo.radius);
+        let phone_r = geo.stage_radius(&px);
         paint::fill_rr_anglegrad(
             &mut stage_pix,
             phone,
@@ -530,7 +534,7 @@ impl Renderer {
         );
         paint::inner_top_highlight(&mut stage_pix, phone, phone_r, 1.5 * s, Color::from_rgba8(255, 255, 255, 20));
         hits.push(Hit {
-            rect: [stage_rect.left(), stage_rect.top(), stage_rect.width(), stage_rect.height()],
+            rect: px.hit(),
             action: HitAction::Block,
             cursor: CursorKind::Arrow,
         });
@@ -573,7 +577,7 @@ impl Renderer {
             Color::from_rgba8(0, 0, 0, 102),
         );
         let origin = (lctx.x(card_x), lctx.y(card_y));
-        let card_hit_origin = (ctx.x(card_x + geo.stage_x), ctx.y(card_y + geo.stage_y));
+        let card_hit_origin = (px.x as f32 + origin.0, px.y as f32 + origin.1);
         hits.push(Hit {
             rect: [card_hit_origin.0, card_hit_origin.1, card_rect.width(), card_rect.height()],
             action: HitAction::Block,
@@ -627,12 +631,12 @@ impl Renderer {
             self.draw_alerts(&mut stage_pix, lctx, geo, state, now);
         }
 
-        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, ctx.l(geo.radius)) {
+        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, geo.stage_radius(&px)) {
             stage_pix.apply_mask(&mask);
         }
         pix.draw_pixmap(
-            stage_rect.left().round() as i32,
-            stage_rect.top().round() as i32,
+            px.x,
+            px.y,
             stage_pix.as_ref(),
             &PixmapPaint::default(),
             Transform::identity(),
@@ -652,9 +656,9 @@ impl Renderer {
     ) {
         let ctx = geo.ctx;
         let s = ctx.s;
-        let stage_rect = ctx.r(geo.stage_x, geo.stage_y, geo.stage_w, geo.stage_h);
-        let sw = (stage_rect.width().round() as u32).max(1);
-        let sh = (stage_rect.height().round() as u32).max(1);
+        let px_stage = geo.stage_px();
+        let sw = px_stage.w;
+        let sh = px_stage.h;
         let Some(mut modal) = Pixmap::new(sw, sh) else {
             return;
         };
@@ -695,11 +699,11 @@ impl Renderer {
 
         // The modal clips everything to the stage, like `overflow: hidden`.
         hits.push(Hit {
-            rect: [stage_rect.left(), stage_rect.top(), stage_rect.width(), stage_rect.height()],
+            rect: px_stage.hit(),
             action: HitAction::Block,
             cursor: CursorKind::Arrow,
         });
-        let stage_origin = (stage_rect.left(), stage_rect.top());
+        let stage_origin = px_stage.origin();
         let card_origin = (stage_origin.0 + card_x * s, stage_origin.1 + cy * s);
         hits.push(Hit {
             rect: [card_origin.0, card_origin.1, card_w * s, card_h * s],
@@ -747,11 +751,133 @@ impl Renderer {
         let lctx = paint::Ctx { s, tx: 0.0, ty: 0.0 };
         self.draw_alerts(&mut modal, lctx, geo, state, now);
 
-        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, ctx.l(geo.radius)) {
+        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, geo.stage_radius(&px_stage)) {
             modal.apply_mask(&mask);
         }
         let pp = PixmapPaint::default();
-        pix.draw_pixmap(stage_rect.left().round() as i32, stage_rect.top().round() as i32, modal.as_ref(), &pp, Transform::identity(), None);
+        pix.draw_pixmap(px_stage.x, px_stage.y, modal.as_ref(), &pp, Transform::identity(), None);
+    }
+
+    /// Yes/no confirmation modal for destructive re-pair actions. Rendered on
+    /// top of every other stage layer (settings sheet or cable prompt) and
+    /// clipped to the rounded device screen.
+    pub(super) fn draw_confirm(
+        &mut self,
+        pix: &mut Pixmap,
+        state: &UiState,
+        geo: &Geo,
+        now: Instant,
+        hits: &mut Vec<Hit>,
+    ) {
+        let Some(kind) = state.confirm_kind else {
+            return;
+        };
+        let s = geo.ctx.s;
+        let px = geo.stage_px();
+        let (sw, sh) = (px.w, px.h);
+        let Some(mut modal) = Pixmap::new(sw, sh) else {
+            return;
+        };
+        let t = (now.saturating_duration_since(self.confirm_start).as_secs_f32() / 0.18).clamp(0.0, 1.0);
+        let fade = paint::ease_out(t);
+        let full = rect_ltrb(0.0, 0.0, sw as f32, sh as f32);
+        let scrim = paint::solid_paint(Color::from_rgba8(8, 9, 14, (148.0 * fade).round() as u8));
+        modal.fill_rect(full, &scrim, Transform::identity(), None);
+
+        let card_w = 620.0f32.min(geo.stage_w - 80.0);
+        let content_w = card_w - 108.0;
+        let (title, lead) = match kind {
+            ConfirmKind::SettingsRepair => (
+                "Re-pair iPhone?",
+                "Semua data pairing dan pengaturan di PC ini akan dihapus, lalu wizard dimulai ulang dari langkah USB.",
+            ),
+            ConfirmKind::CableRepair => (
+                "Re-pair lewat kabel?",
+                "Semua data pairing dan pengaturan di PC ini akan dihapus, lalu wizard dimulai ulang dari langkah USB.",
+            ),
+        };
+        let (ops, content_y) = {
+            let mut b = Builder::new(self, s, content_w);
+            b.hero("cable", [255, 149, 0], "KONFIRMASI", title, lead);
+            b.gap(22.0);
+            b.pill("Ya, Re-pair", HitAction::ConfirmYes, true, false, 84.0, 28.0);
+            b.gap(22.0);
+            b.pill("Batal", HitAction::ConfirmNo, true, true, 84.0, 28.0);
+            b.finish()
+        };
+        let pad_x = 54.0;
+        let pad_top = 48.0;
+        let pad_bot = 54.0;
+        let card_h = (pad_top + content_y + pad_bot).min(geo.stage_h - 80.0);
+        let card_x = (geo.stage_w - card_w) / 2.0;
+        let card_y = (geo.stage_h - card_h) / 2.0;
+        let ct = (now.saturating_duration_since(self.confirm_start).as_secs_f32() / 0.20).clamp(0.0, 1.0);
+        let ce = paint::ease_out(ct);
+        let cy = card_y + 16.0 * (1.0 - ce);
+        let radius_px = 56.0 * s;
+        let card_rect = rect_ltrb(card_x * s, cy * s, (card_x + card_w) * s, (cy + card_h) * s);
+
+        hits.push(Hit {
+            rect: px.hit(),
+            action: HitAction::Block,
+            cursor: CursorKind::Arrow,
+        });
+        let stage_origin = px.origin();
+        let card_origin = (stage_origin.0 + card_x * s, stage_origin.1 + cy * s);
+        hits.push(Hit {
+            rect: [card_origin.0, card_origin.1, card_w * s, card_h * s],
+            action: HitAction::Block,
+            cursor: CursorKind::Arrow,
+        });
+
+        paint::shadow_rr(&mut modal, card_rect, radius_px, 86.0 * s, 34.0 * s, Color::from_rgba8(0, 0, 0, 122));
+        let cw = (card_w * s).round().max(1.0) as u32;
+        let ch = (card_h * s).round().max(1.0) as u32;
+        if let Some(mut card) = Pixmap::new(cw, ch) {
+            let cfull = rect_ltrb(0.0, 0.0, cw as f32, ch as f32);
+            paint::fill_rr_vgrad(
+                &mut card,
+                cfull,
+                radius_px,
+                &[
+                    (0.0, [246, 246, 250, 255]),
+                    (0.04, [232, 232, 238, 255]),
+                    (1.0, [223, 223, 231, 255]),
+                ],
+            );
+            self.replay_ops(
+                &mut card,
+                &ops,
+                s,
+                (pad_x, pad_top),
+                stage_origin,
+                (card_x + pad_x, cy + pad_top),
+                (cy, cy + card_h),
+                state,
+                now,
+                hits,
+            );
+            if let Some(mask) = paint::rr_mask(cw, ch, 0.0, 0.0, cw as f32, ch as f32, radius_px) {
+                card.apply_mask(&mask);
+            }
+            let pp = PixmapPaint { opacity: ce, ..Default::default() };
+            modal.draw_pixmap(
+                (card_x * s).round() as i32,
+                (cy * s).round() as i32,
+                card.as_ref(),
+                &pp,
+                Transform::identity(),
+                None,
+            );
+        }
+        paint::inner_top_highlight(&mut modal, card_rect, radius_px, 1.5 * s, Color::from_rgba8(255, 255, 255, (217.0 * ce).round() as u8));
+        paint::stroke_rr(&mut modal, card_rect, radius_px, Color::from_rgba8(255, 255, 255, (115.0 * ce).round() as u8), 1.5 * s);
+
+        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, geo.stage_radius(&px)) {
+            modal.apply_mask(&mask);
+        }
+        let pp = PixmapPaint::default();
+        pix.draw_pixmap(px.x, px.y, modal.as_ref(), &pp, Transform::identity(), None);
     }
 
     /// Replays laid-out card ops into `target`. `draw_base` is the content

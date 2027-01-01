@@ -4,9 +4,12 @@ Dokumen ini mencatat arsitektur final, keputusan implementasi, sumber referensi,
 bukti yang sudah dijalankan, dan batas platform yang tersisa. Hanya yang benar-
 benar dijalankan pada iPhone fisik (`Widew`, iPhone 15 / `iPhone15,5`, iOS 27.2
 `24B119`, UDID `00008120-0018748A0CC3601E`) yang dicatat sebagai bukti live.
-Item milestone yang ditambahkan setelah sesi iPhone terakhir (commit `dcf4f17`
-sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
-`cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
+Item milestone sesudah sesi iPhone terakhir (termasuk seluruh pekerjaan
+pasca-v1.1.0: satu field kredensial, clipboard always-on, startup automation,
+audio, drag-in upload, timeout frame-still, modal konfirmasi, rail gating,
+geometri stage integer, window aspect-lock, dan audit race) diverifikasi offline
+lewat unit test, `cargo clippy`, dan `cargo build --release`; validasi di
+perangkat menunggu iPhone tersambung.
 
 ## Arsitektur final
 
@@ -27,7 +30,8 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   chord, §13), tombol hardware, unlock, dan startup automation (§16);
   `src/app.rs` menjalankan worker HID dengan backoff reconnect.
 - **Clipboard.** `src/clipboard.rs` + `src/pasteboard.rs`: teks dua arah dan file
-  lewat `com.apple.coredevice.pasteboardservice`.
+  lewat `com.apple.coredevice.pasteboardservice`. Sync selalu aktif selama sesi
+  hidup; tidak ada tombol/command toggle clipboard.
   - Device -> PC: protokol pasteboard promise (polling `PULL allPromised`,
     deskripsi file `thresholdData`, stream `PULL thresholdData` terpisah dengan
     cek change ID sebelum/sesudah, fallback `public.file-url` lewat FileService
@@ -44,24 +48,27 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
 - **Upload file (drag-in).** `src/files.rs`: CoreDevice FileService streaming
   (`ProposeFile` / `FileData` inline <= 500 B / `ProposeEmptyFile` / header
   `rwb!FILE` 40 byte / chunk 256 KiB / cap 1 GiB / cancel) ke domain
-  `Temporary` di `iFluent/`. Dipicu drag file Windows ke window (§11).
+  `Temporary` di `iFluent/`. Dipicu drag file Windows ke window (§11). Tiap
+  batch punya `upload_id` dan cancel flag sendiri; event/notice batch lama
+  dibuang setelah batch baru dimulai (§19).
 - **Koneksi.** `src/device/usb.rs` (pairing + USB tunnel/CDTunnel + wake Wi-Fi
   lewat USB), `network.rs` (cached IP Wi-Fi, mDNS multicast, unicast QU
   `_remotepairing._tcp.local.`, scan `/24` port 62078, RPPairing lalu fallback
   lockdown `RemotePairingLockdownService`/`CoreDeviceProxy`, fallback Tailscale
   ke IP langsung), `ddi.rs` (DDI tertanam), `tailscale.rs` (CLI tertanam).
-  Urutan transport mengikuti `connect_plan` (§14).
-  Reconnect mengirim `media_state` dengan reason `reconnecting` saat tunnel
-  putus/stall; overlay menampilkan judul "Switching Connection" dengan orb
-  berputar untuk `reconnecting`/`stalled` dan phase `reconnecting`.
+  Urutan transport mengikuti `connect_plan` (§14). Reconnect mengirim
+  `media_state` dengan reason `reconnecting` saat tunnel putus/stall; overlay
+  menampilkan judul "Switching Connection" dengan orb berputar untuk
+  `reconnecting`/`stalled` dan phase `reconnecting`.
 - **Dependensi sistem.** `src/deps.rs` memasang Apple Mobile Device Support dan
   Tailscale lewat winget saat launch bila belum siap (§12).
 - **Penyimpanan.** `src/paths.rs`: seluruh state di `<exe>/data/`
   (`settings.json`, `key.bin`, `secrets.enc`, `logs/`, `clipboard/`, `tmp/`,
   `tools/`, `ddi/`). `src/main.rs` mengalihkan `TEMP`/`TMP` ke `data/tmp`.
-  Rahasia disegel XChaCha20-Poly1305 di `src/vault.rs`. `tailscale.exe` dan aset
-  DDI `27C47` tertanam di exe lewat `include_bytes!`. `AppPaths::wipe_data()`
-  menghapus seluruh isi `data/` untuk re-pair (§17).
+  Rahasia disegel XChaCha20-Poly1305 di `src/vault.rs`; satu field `secret`
+  (fallback baca `password`/`pin` lama, lalu dibersihkan saat disimpan ulang).
+  `tailscale.exe` dan aset DDI `27C47` tertanam di exe lewat `include_bytes!`.
+  `AppPaths::wipe_data()` menghapus seluruh isi `data/` untuk re-pair (§17).
 
 ## Sumber referensi
 
@@ -86,8 +93,8 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `upload.rs`, `apps.rs`) — pembanding: upload ke `/Documents` app via House
   Arrest dan export `/DCIM` via AFC; keduanya butuh layanan yang tidak diekspos
   CoreDevice ke Files "On My iPhone" dari PC (lihat Batas platform).
-- `aryansbtloe/apple-device-screen-specs` (`data/devices.min.json`) untuk
-  inci/resolusi/radius tiap product type, cross-check dengan
+- `aryansbtloe/apple-device-screen-specs` (`data/devices.json`, generated
+  `2026-10-27`) untuk inci/resolusi/radius tiap product type, cross-check dengan
   `reference/CopiaGo/.../device_info.rs`, ios-resolution.com, DeviceKit.
 - `reference/ui-rules/*.png` untuk tampilan. `LOOP.md` untuk spesifikasi.
   Figma `100--Apple-iOS-27-Screens--Community-` sebagai acuan bahasa visual
@@ -121,13 +128,33 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `iPhone15,5`: 8 tombol, Action/Camera tersembunyi.
 - Mute memakai `0x0C:0xE2` (dua referensi: `pymobiledevice3` dan `idevice`);
   `go-ios` `0x0B:0x2E` adalah posisi ring/silent switch, bukan press.
+- Test `hardware_buttons_follow_model_capabilities`, `buttons_are_unique_and_have_hold_times`.
 
-### 3. Unlock dari PC
+### 3. Unlock dari PC dan satu field kredensial
 - Urutan `src/input.rs` mengikuti `reference/agent-iphone/crates/agent-iphone-core/src/unlock.rs`:
   Home 300 ms (wake) -> settle 1200 ms -> Home 150 ms (klik yang memunculkan
-  authentication sheet) -> settle 800 ms -> ketik PIN -> Return.
-- Live: wake/unlock dari PC berhasil pada iPhone fisik; PIN/password tersimpan
-  terenkripsi di `data/secrets.enc`, tidak pernah di log atau argumen proses.
+  authentication sheet) -> settle 800 ms -> ketik kredensial -> Return.
+- Live sebelumnya: wake/unlock dari PC berhasil pada iPhone fisik; rahasia
+  tersimpan terenkripsi di `data/secrets.enc`, tidak pernah di log atau argumen
+  proses.
+- **Satu field kredensial** (wizard langkah akhir dan settings):
+  `Secrets.secret` kanonik; `Secrets::unlock_secret()` fallback ke `password`
+  lalu `pin` untuk data lama, dan `set_unlock_secret()` menulis `secret` sambil
+  membersihkan field lama. Validasi `validate_unlock_secret`: trim spasi,
+  kosong = tanpa password; menolak karakter kontrol; isi yang seluruhnya angka
+  harus 4-8 digit; password penuh (non-numerik) diterima. `FinishWizard` dan
+  `Command::SetUnlockSecret` memakai validasi yang sama. `settings_json`
+  menyertakan `unlockSecret`; `SetUnlockSecret` sukses mengirim
+  `settings_updated { hasUnlock, unlockSecret }` dan UI menutup sheet; error
+  hanya notice sehingga isian tetap di sheet untuk diperbaiki. Test:
+  `unlock_secret_validation_accepts_empty_pin_and_password`,
+  `set_unlock_secret_saves_single_credential_and_clears_legacy_fields`,
+  `settings_updated_closes_sheet_and_clears_dirty_flag`,
+  `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
+- **Notifikasi unlock dihapus**: `input::unlock` me-return string kosong;
+  `HidJob::Unlock`/`Startup` tidak mengirim notice sukses; unlock tanpa
+  kredensial/terputus tidak lagi mengisi notice. `unlock()` saat stream pause
+  memanggil `resume()` yang otomatis unlock (§16).
 
 ### 4. Clipboard keep-awake (deviasi tercatat)
 - `LOOP.md` baris 70 melarang keep-awake/input palsu secara umum. Untuk
@@ -138,11 +165,18 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `docs/lifecycle-and-keep-awake.md` — pulse ini mereset backlight idle timer
   SpringBoard tanpa mengubah Auto-Lock dan tanpa input palsu.
 - Pulse berhenti otomatis saat `SyncAwake` kedaluwarsa; tidak dipakai di luar
-  sync. Auto-Lock iPhone tidak pernah diubah; idle timer stream tetap berjalan.
-  Sejak §18, stop prosedur juga mengirim Lock dan membersihkan `SyncAwake`.
+  sync. Auto-Lock iPhone tidak pernah diubah. Sejak §16, stop prosedur juga
+  mengirim Lock dan membersihkan `SyncAwake`. Sejak §6, window `SyncAwake` yang
+  aktif ikut memperpanjang layar tetap menyala.
+- Test `sync_awake_extends_only_while_a_transfer_runs_and_expires_on_its_own`,
+  `stop_hid_clears_keep_awake_even_without_a_worker`.
 - Live: log pulse muncul selama transfer dan berhenti setelahnya.
 
-### 5. Clipboard: wrapper cap, arah, dan batas
+### 5. Clipboard: always active, wrapper cap, arah, dan batas
+- **Selalu aktif, tanpa toggle.** `clipboard_sync` dihapus dari config dan UI;
+  `start_active` selalu menjalankan `clipboard::start(...)`; tombol rail
+  clipboard dan command/event toggle dihapus. `cancel_clipboard` membatalkan
+  transfer clipboard dan upload aktif sekaligus.
 - Akar masalah file besar Device -> PC: `receive_reply` di
   `reference/CopiaGo/crates/copiago-device/src/pasteboard/file_transfer.rs`
   mengizinkan body wrapper sebesar `expected.unwrap_or(MAX) + metadata`, bukan
@@ -151,6 +185,9 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   mencerminkan hal itu (`expected.unwrap_or(MAX_FILE_SIZE) +
   MAX_METADATA_BODY`); payload tetap dicek terhadap batas 1 GiB. Test
   `file_wrapper_cap_tracks_offer_with_metadata_and_one_gib_ceiling`.
+- Event clipboard diberi tag `generation`; `forward_clipboard_event` memakai
+  `clipboard_event_is_current` sehingga event dari sesi lama dibuang. Signal
+  `SessionLost { generation }` juga divalidasi terhadap generasi sesi.
 - Live sebelumnya: transfer 261.248.400 B `nascar_rumble.bin` PC -> iPhone lalu
   kembali iPhone -> PC, SHA-256 cocok; clipboard teks dua arah, PDF, PNG;
   keep-awake pulse; idle timeout dan resume. Teks/file/PDF/PNG PC -> iPhone
@@ -168,21 +205,37 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   UTI PC -> iPhone dipetakan lewat `uti_for_extension` dan UTI tak dikenal
   ditolak eksplisit.
 
-### 6. Idle timeout / layar tidak dibuat always-on
+### 6. Idle timeout / layar tidak dibuat always-on (frame-still)
 - `IDLE_OPTIONS_SECONDS = [0, 60, 120, 300, 600, 900, 1800, 3600]`, default 60
-  (`DEFAULT_IDLE_SECONDS`). Nilai `0` berarti "always on" untuk sesi stream:
-  stream tidak auto-stop karena idle. Nilai > 0 menghentikan stream + HID
-  setelah tidak ada input host selama durasi itu; `resume` memulai lagi. Tidak
-  ada perubahan Auto-Lock atau keep-awake di luar sync.
-- Live: preset idle timeout dan auto-stop/resume terverifikasi; `0` tidak
-  menghentikan stream.
+  (`DEFAULT_IDLE_SECONDS`). Nilai `0` berarti "always on": stream tidak
+  auto-stop karena idle. Nilai > 0 menghentikan stream + HID ketika layar
+  **tidak menghasilkan frame baru** selama durasi itu; `resume` memulai lagi
+  dan otomatis unlock.
+- **Timeout mengikuti frame, bukan input PC.** `VideoBus.frame_generation()`
+  di `src/video.rs` hanya naik saat `publish_frame` valid; `Active` menyimpan
+  `last_frame_gen` + `last_activity`. `tick()` memakai helper
+  `note_stream_activity` (frame baru atau window `SyncAwake` aktif
+  memperpanjang `last_activity`; klik/tombol PC tidak lagi mereset) dan
+  `idle_timeout_expired` (hanya saat `media_running && idle_seconds > 0`).
+  Mengubah timeout mereset `last_activity` ke sekarang. Tidak ada perubahan
+  Auto-Lock atau keep-awake di luar sync.
+- Test `frame_still_timeout_ignores_same_frame_and_pc_input`,
+  `idle_timeout_cycles_minutes_and_zero_stays_always_on`,
+  `idle_timeout_zero_is_always_on_and_short_values_normalize`,
+  `snapshot_roundtrips_frame_and_rotation_bumps_generation`.
+- Live sebelumnya (sebelum perubahan frame-still): preset idle timeout dan
+  auto-stop/resume terverifikasi; `0` tidak menghentikan stream. Perilaku
+  frame-still baru terverifikasi unit test; validasi iPhone menunggu perangkat.
 
 ### 7. Wizard, auto-scan, Developer Mode, Tailscale
 - Wizard langkah 1 memindai USB otomatis tiap 1500 ms; langkah 3 memindai
   Tailscale otomatis tiap 6000 ms. Maksimal satu permintaan per daftar yang
   in-flight (`usb_scan_pending`/`ts_scan_pending`); tidak ada tombol/link scan
   manual. Timer shell tetap hidup selama wizard di langkah 1 atau 3
-  (`needs_scan_timer`).
+  (`needs_scan_timer`). Mengganti `init_state` membersihkan daftar cache
+  `usb_devices`/`ts_devices` dan pilihan (`selected_usb`/`selected_ts`).
+- `usb_scan_epoch` dan `ts_scan_epoch` terpisah supaya hasil scan satu daftar
+  tidak membuang hasil daftar lain dan membuat `*_scan_pending` macet.
 - `developer_mode: Option<bool>` diisi dari `pair_done.developerMode` (dibaca
   lewat lockdown sebelum pairing); `wizard_ready` juga memaksa `Some(true)`.
   `developer_guide_visible()` menyembunyikan instruksi Developer Mode bila
@@ -192,7 +245,14 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   dulu lalu hostname. Test: `lists_every_peer_and_prefers_ipv4_online_first`,
   `reports_when_tailnet_has_no_peers`, `tolerates_missing_ipv4_peer`.
 - Test UI: `wizard_polls_usb_and_tailscale_on_its_own`,
-  `developer_guide_hides_once_mode_is_active`.
+  `developer_guide_hides_once_mode_is_active`,
+  `init_state_clears_cached_scan_lists_and_wizard_transients`.
+- Pairing memakai **satu koneksi lockdown dan satu request `lockdown.pair()`**
+  yang di-resend selama iOS melaporkan dialog Trust pending (commit `23ddd89`),
+  bukan koneksi + sertifikat baru tiap 450 ms/12 s. `Command::PairUsb`
+  menghentikan sesi aktif/connecting lebih dulu supaya dialog Trust tidak
+  muncul di atas mirror yang masih jalan. Test
+  `single_lockdown_pair_request_reuses_connection` (lihat `src/device/usb.rs`).
 - Live pada salinan bersih `target/fresh-check` (PID 3408, tanpa `data/` lama):
   pengguna menyelesaikan wizard penuh. iPhone muncul otomatis di langkah 1,
   petunjuk Developer Mode tidak tampil saat aktif, semua perangkat Tailscale
@@ -200,57 +260,145 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   `iPhone15,5`, `widi-iphone.parore-bushi.ts.net` / `100.83.41.24`; log
   `media stream up` 07:46:22Z. Log selama auto-scan pra-pairing mencatat
   `DeveloperModeStatus tidak terbaca: this request was prohibited` (sesi
-  lockdown belum ada sebelum pairing); wizard tetap selesai.
+  lockdown belum ada sebelum pairing); wizard tetap selesai. Bukti ini berasal
+  dari wizard multi-field lama; single-field baru terverifikasi offline.
 
-### 8. UI transparan dan kontrol window
-- Backdrop transparan: hanya layar iPhone dan tombol floating yang digambar;
-  tidak ada panel latar tambahan. Drag handle atas paling atas (`DragWindow`),
-  window dapat digeser/di-resize/minimize/close lewat kontrol sendiri. Tidak
-  ada shadow di sekitar elemen floating. Test
+### 8. UI transparan, kontrol window, rail gating, dan modal
+- **Backdrop transparan & kontrol window.** Hanya layar iPhone dan tombol
+  floating yang digambar; tidak ada panel latar tambahan. Drag handle atas
+  paling atas (`DragWindow`); window dapat digeser/di-resize/minimize/close
+  lewat kontrol sendiri. Urutan tombol **close sebelum minimize** (rail utama
+  maupun wizard). Tidak ada shadow di sekitar elemen floating. Test
   `transparent_backdrop_and_top_drag_handle`.
+- **Window aspect-lock & ukuran awal.** `fit_work_aspect(work, 2/3)` dipakai
+  saat start: tinggi penuh work area (taskbar/dock tidak tertutup), lebar
+  mengikuti rasio, mengecil hanya jika lebar melebihi work area, lalu
+  dipusatkan. Resize dari semua sisi/sudut mempertahankan rasio
+  (`resize_aspect`), minimize `MIN_W=480`/`MIN_H=720` tanpa distorsi; maximize
+  mem-fit tinggi work area dengan rasio tetap dan restore mengembalikan rect
+  sebelumnya; hit resize disembunyikan saat maximized/di modal. Test
+  `initial_rect_uses_full_work_height_and_keeps_aspect`,
+  `resize_aspect_anchors_opposite_edges_and_corners`,
+  `maximize_fits_work_area_without_covering_taskbar`.
+- **Rail top-aligned, gap setengah, gating.** `draw_rail` menaruh rail di
+  `rail_x = stage_x + stage_w + gap` dan `y = stage_y` (bukan bottom); gap
+  landscape 26 / portrait 21 (separuh nilai lama 52/42). Tombol kontrol
+  (unlock, hardware buttons, brightness/extra) `enabled` hanya jika
+  `connected && media_running && !settings_open && !cable_modal_open &&
+  !wizard_open && !confirm_open`; settings hanya jika
+  `!cable_modal_open && !wizard_open && !confirm_open`. Item disabled
+  memakai `HitAction::Block` dan dirender redup. Drag handle tetap aktif;
+  close/minimize tetap aktif. Urutan grup: window controls, unlock+home/lock,
+  audio, brightness, hardware ekstra, settings. Test rail/render di
+  `ui::widgets::tests` dan `ui::render::tests`.
+- **Modal di tengah stage, bukan window.** Wizard, modal kabel, settings sheet,
+  dan confirm modal diposisikan relatif terhadap stage (`draw_wizard`,
+  `draw_cable`, `draw_confirm`, settings) dan di-clip ke mask stage; overlay
+  status (connecting/error) dan alert juga stage-local.
+- **Settings sheet 5 baris:** Re-pair, Tailscale ("Ganti"), field inline
+  "PIN / Password" (masked dots + caret, placeholder "Kosong = tanpa"), "Hentikan
+  layar", dan CTA yang berubah `"Simpan"` saat field kredensial dirty atau
+  `"Selesai"` saat tidak. Menutup sheet lewat tombol close, Escape, atau toggle
+  rail saat dirty mengirim `Command::SetUnlockSecret` dan membiarkan sheet
+  terbuka sampai `settings_updated`/error; saat tidak dirty sheet menutup lokal
+  (`settings_close_action`). Test
+  `settings_sheet_exposes_idle_timeout_row_inside_stage`,
+  `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
+- **Confirm modal yes/no.** Re-pair dari Settings atau modal kabel membuka
+  modal konfirmasi di dalam stage (`ConfirmKind::{SettingsRepair, CableRepair}`);
+  Yes menjalankan wipe/repair, No/Escape menutup. Modal kabel ditaruh setelah
+  confirm sehingga confirm selalu tampil; `cable_gone`/`disconnected` hanya
+  membersihkan `CableRepair` (tidak menyentuh `SettingsRepair`). Confirm
+  di-clip ke stage dan memblokir hit di bawahnya. Test
+  `confirm_modal_open_and_close_roundtrip`,
+  `cable_disconnect_and_gone_clear_only_cable_confirmation`.
+- **Cable modal menutup settings.** Event `cable_detected` menutup settings
+  sheet, confirm, dan focus field lebih dulu; selama wizard terbuka event
+  kabel diabaikan sepenuhnya. Test
+  `cable_detected_closes_settings_and_confirm_and_ignores_open_wizard`.
 
-### 9. Pairing, cancel, dan error state (live)
+### 9. Pairing, cancel, dan error state (live + audit)
 - Pairing USB, `pair_progress`, `wizard_prepare` progress, DDI prepare,
-  `wizard_ready`, `wizard_error` per field (pin/password/tailscaleIp/field
-  pairing), dan `pair_error` terverifikasi live pada sesi iPhone sebelumnya.
-- `Re-pair` di modal kabel memanggil `wipe_and_restart_wizard` (§17); audit race
-  pairing/re-pair ada di §19.
+  `wizard_ready`, `wizard_error` per field (`secret`/`tailscaleIp`/`pairing`/
+  `readiness`), dan `pair_error` terverifikasi live pada sesi iPhone sebelumnya.
+- `Re-pair` di modal kabel dan Settings memanggil `wipe_and_restart_wizard`
+  (§17); audit race pairing/re-pair lengkap di §19.
+- `wizard_paired` hanya di-set pada `PairDone Ok` (lewat `record_pair_done`);
+  `start_pair` selalu clear dulu; `on_wizard_close` membatalkan prepare/pair
+  yang sedang berjalan dengan menaikkan epoch masing-masing.
 
 ### 10. Stage device dinamis, radius sesuai model, dan render 720p
-- `src/specs.rs`: tabel 171 product type (`iPhone10,1` sampai seri 18/Pro/Pro
-  Max/Plus/mini/Air/16e/17e dan iPad, termasuk `iPhone19,x` yang belum punya
-  radius baku; fallback iPhone 6.1" 1179x2556 radius 55/393, iPad 11" 1640x2360
-  radius 18/820). `DeviceSpec { name, inches, width_px, height_px, radius_pt,
+- `src/specs.rs`: tabel product type iPhone/iPad termasuk seri 18:
+  `iPhone19,4` = iPhone Duo (inner 7.6" 1878x2670, radius 79.27 pt /
+  lebar 626 pt dari cover 59/466 karena radius inner belum dipublikasi),
+  `iPhone19,2` = iPhone 18 Pro (6.3" 1206x2622, 62 pt / 402),
+  `iPhone19,3`/`iPhone19,7` = iPhone 18 Pro Max (6.9" 1320x2868, 62 pt / 440),
+  plus 18/17/16/Air/e, mini, Plus, SE, dan iPad. **Tidak ada identifier
+  iPhone 18 base** di Apple/lineup/dataset saat ini; model tak dikenal jatuh ke
+  fallback iPhone 6.1" 1179x2556 radius 55/393, iPad 11" 1640x2360 radius
+  18/820. `DeviceSpec { name, inches, width_px, height_px, radius_pt,
   point_width, tablet }`, `aspect()`, `corner_ratio() = radius_pt / point_width`.
-  Sumber angka: `aryansbtloe/apple-device-screen-specs`, cross-check
-  `CopiaGo/device_info.rs`, ios-resolution.com, DeviceKit.
+  Sumber angka: `aryansbtloe/apple-device-screen-specs` (`data/devices.json`,
+  generated `2026-10-27`), cross-check `CopiaGo/device_info.rs`,
+  ios-resolution.com, DeviceKit. Test `iphone_duo_and_18_pro_resolve`,
+  `known_models_resolve_from_product_type`, `sizes_span_families_and_unknown_falls_back`.
 - `src/ui/render.rs::geometry(vw, vh, spec, frame_aspect)`: diagonal fisik
-  (`spec.inches * DESIGN_PX_PER_INCH = 272`) menentukan tinggi/lebar stage di
-  dalam `AREA_PORTRAIT (192,108,786,1704)` atau `AREA_LANDSCAPE (80,140,2160,1640)`,
-  di-clamp `fit = min(aw/w, ah/h, 1.0)` lalu dipusatkan; radius stage =
+  (`spec.inches * DESIGN_PX_PER_INCH = 272`) dan aspect frame live (fallback
+  aspect native device) menentukan lebar/tinggi stage di dalam
+  `AREA_PORTRAIT (192,108,786,1704)` atau `AREA_LANDSCAPE (80,140,2160,1640)`;
+  di-clamp `fit = min(aw/w, ah/h, 1.0)` lalu dipusatkan; radius semula
   `spec.corner_ratio() * min(w, h)`. Mode landscape mengikuti aspect frame
   stream. Test `geometry_scales_with_attached_device_inches_and_radius`,
-  `specs::lookup`/`corner_ratio` untuk iPhone/iPad/SE/Pro Max/unknown.
-- Rail tombol samping mulai dari `geo.stage_y` (top-aligned), x tetap 1020
-  portrait / 2292 landscape.
-- Render 720p: `swdecode::MAX_OUTPUT_SIDE = 1280` membatasi sisi terpanjang
+  `geometry_handles_ipad_and_live_frame_aspect`.
+- **Stage integer `StagePx` dan tepi rounded bersih.** `Geo::stage_px()`
+  membulatkan rect stage ke piksel integer (`x,y,w,h`); `stage_radius(px)`
+  menskalakan rasio radius device terhadap ukuran stage aktual dan di-clamp ke
+  `min(px.w, px.h)`. Semua layer stage (video, wizard, cable modal, settings,
+  confirm, mask, stroke, hit rect) memakai `StagePx` yang sama; video stage
+  di-mask rounded sebelum di-blit ke window, sehingga tidak ada edge pecahan /
+  black bar di sudut bawah-kanan. Klip konten ke stage memakai mask yang sama.
+- **Render 720p.** `swdecode::MAX_OUTPUT_SIDE = 1280` membatasi sisi terpanjang
   frame hasil decode/rotate (`scaled_dims`, round-half-up) sebelum diserahkan ke
-  UI; perangkat tetap meng-encode resolusi native. Test `scaled_dims` dan
-  geometry 720p. Validasi beban GPU/CPU nyata menunggu iPhone.
+  UI; perangkat tetap meng-encode resolusi native. Test `scaled_dims_cap_longest_side_at_720p`,
+  `no_downscale_keeps_native_size_for_small_frames`,
+  `downscale_fits_max_side_and_packs_rgba`. Validasi beban GPU/CPU nyata
+  menunggu iPhone.
 
 ### 11. Drag-in file Windows -> iPhone (domain Temporary iFluent)
 - Win32 `DragAcceptFiles` + `WM_DROPFILES` di `src/ui/mod.rs` membaca path
   file dan mengirim `Command::UploadFiles { paths }`.
 - `src/app.rs::start_upload` menjalankan upload per file lewat `src/files.rs`
-  dan mengirim event `"upload"` (state/progress/bytes/error) ke UI; UI memetakan
-  ke kartu clipboard + toast.
+  dan mengirim event `"upload"` lewat `Internal::Upload` bertanda
+  `generation` + `upload_id`; UI memetakan ke kartu clipboard + toast.
+  - Satu batch aktif per sesi: `ActiveUpload { id, cancel, done, total }`,
+    `next_upload_id` monoton. Batch baru ditolak dengan notice info
+    `"Unggahan sebelumnya masih berjalan..."` selama batch lama belum
+    terminal (`upload_busy`).
+  - `UploadMessage::Finished` dikirim lewat drop guard `UploadFinished` saat
+    task selesai/exit dini. Event terminal (`done`/`cancelled`/`error`)
+    menandai `cancel=true` namun id tetap dimiliki sampai `Finished` supaya
+    notice terminal yang menyusul masih lolos; batch baru boleh langsung mulai
+    dan event batch lama dibuang karena id tidak cocok (`apply_upload_message`).
+  - `ClipboardCancel` / `cancel_clipboard` memanggil `cancel_active_upload`:
+    id dihapus lebih dulu, cancel flag diset, dan event `"upload"` berphase
+    `"cancelled"` dikirim dari progres terakhir. `teardown` meng-cancel upload
+    aktif. `Internal::Upload` memvalidasi generasi sesi + generasi Active +
+    id batch (`upload_event_is_current`) dan dropped bila tidak cocok.
+  - `upload_payload` menghitung `pct` clamp 0..100 (done = 100 saat total 0)
+    dan menyertakan `error` hanya bila ada.
+  - Test: `upload_batch_keeps_terminal_notice_and_drops_stale_ids`,
+    `cancel_active_upload_clears_id_and_marks_cancel`,
+    `upload_event_requires_matching_session_and_active_generation`,
+    `upload_payload_computes_percentage_and_error`,
+    `upload_confirmation_requires_rwb_magic`.
 - `src/files.rs` mengikuti wire `pymobiledevice3/remote/core_device/file_service.py`
   dan `go-ios/ios/fileservice`: RemoteXPC `com.apple.coredevice.fileservice.control`
   + TCP `com.apple.coredevice.fileservice.data`, satu `CreateSession` untuk
   domain `Temporary`, `ProposeFile` (file <= 500 B sebagai `FileData` inline,
   0 B lewat `ProposeEmptyFile`, selain itu header 40 byte `rwb!FILE` + stream
-  256 KiB), konfirmasi 32 byte, cap 1 GiB dicek sebelum dialokasikan/ditulis,
-  cancel flag dicek tiap chunk, progress per 200 ms. Path remote `iFluent/<nama>`.
+  256 KiB), konfirmasi 32 byte, cap 1 GiB dicek sebelum dialokasikan/ditulis
+  (`MAX_FILE_SIZE = 1_073_741_824`), cancel flag dicek tiap chunk, progress per
+  200 ms. Path remote `iFluent/<nama>`.
 - **Batas**: domain `Temporary` adalah satu-satunya yang bisa dibuka CoreDevice
   FileService dari PC tanpa app khusus. iOS tidak menampilkan domain ini di
   aplikasi Files "On My iPhone"; folder `iFluent` di Files lokal butuh container
@@ -262,8 +410,8 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   sebagai folder `iFluent` milik user di Files. Ini dicatat sebagai batas
   platform, bukan fitur palsu. Upload ke `iFluent` di Files tetap butuh app
   pendamping iOS yang mendaftarkan FileProvider (belum ada).
-- Test offline: `files.rs` (header/inline/empty/chunk/cap/cancel) dan validasi
-  path UI; upload nyata ke iPhone belum dijalankan.
+- Test offline: `files.rs` (header/inline/empty/chunk/cap/cancel) dan isolasi
+  batch upload di `app.rs`; upload nyata ke iPhone belum dijalankan.
 
 ### 12. Auto-install dependensi saat launch
 - `src/deps.rs`: `Prereq { AppleUsbmux, Tailscale }`. `usbmux_ready()` mengecek
@@ -296,18 +444,44 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   lewat kabel, hanya `[Usb]` yang dicoba (tidak jatuh ke Wi-Fi saat kabel ada);
   tanpa kabel -> `[Wifi]` lalu `[Tailscale]` hanya jika IP Tailscale
   dikonfigurasi. `aggregate_connect_failures` menggabungkan pesan per transport.
-- `poll_cable` tidak memunculkan modal saat state `Connecting`, menutup modal
-  dan mengirim `cable_gone` bila kabel hilang, dan tidak meminta ulang selagi
-  modal terbuka. Test: `connect_plan_prefers_usb_then_wifi_then_tailscale`,
+  Test `connect_plan_prefers_usb_then_wifi_then_tailscale`,
   `connect_plan_uses_usb_only_when_cable_attached`,
   `aggregate_connect_failures_*`.
+- **Probe kabel asinkron.** `poll_cable` tidak meng-`await usb::usb_present`
+  di loop engine; ia men-spawn task dengan `cable_probe_id` baru dan epoch +
+  generasi sesi. `Internal::CableProbe` hanya membersihkan
+  `cable_probe_running` bila id cocok (probe basi tidak membuka kunci probe
+  baru), lalu `apply_cable_probe` memakai `cable_probe_action` untuk
+  memvalidasi epoch, generasi, `wizard_active`, kecocokan UDID +
+  `wizard_done`, state `Connecting`, dan transport saat ini:
+  `Ignore` / `UsbActive` (tandai hadir + tutup modal) / `Present` (tampilkan
+  `cable_detected` sekali) / `Absent` (hapus presence + `cable_gone`).
+- `poll_cable` menutup modal tanpa membuka yang baru saat wizard aktif, config
+  kosong/`wizard_done` false (sekaligus membersihkan `cable_present`), state
+  `Connecting`, atau transport sudah USB. `disconnect` menutup modal + emit
+  `cable_gone` tetapi **mempertahankan** `cable_present` (komentar di kode)
+  supaya disconnect manual saat kabel tetap tercolok tidak langsung memunculkan
+  prompt lagi; `WizardOpen`/`WizardClose` me-re-arm dan probe `Absent`
+  membersihkan. `Command::CableChoice` hanya diterima bila `cable_modal_open &&
+  !wizard_active` (klik terlambat tidak men-teardown sesi hidup). Pilihan
+  `"usb"` men-teardown sesi, bump `session_generation` + `connect_epoch`,
+  drain event basi, lalu connect USB-only; `"repair"` memanggil
+  `wipe_and_restart_wizard`.
+- Test: `cable_probe_action_rejects_stale_and_connecting_states`,
+  `poll_cable_closes_modal_without_valid_config_or_while_connecting`,
+  `cable_probe_applies_only_current_context_and_suppresses_duplicates`,
+  `stale_cable_probe_reply_does_not_clear_running_flag_early`,
+  `disconnect_emits_cable_gone_and_retains_presence`,
+  `cable_choice_requires_an_open_modal_and_closed_wizard`,
+  `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`.
 
 ### 15. Audio forwarding ke PC (AAC-ELD + WASAPI)
 - Sumber protokol: `pymobiledevice3/remote/core_device/{aac_eld.py,audio_player.py,
   screen_stream.py,media_stream_offer.py}` dan `idevice` display stream.
 - `src/display.rs` membuka UDP audio sender (port 50000), mengirim
   `build_screen_audio_offer` lalu `build_start_audio_parameters` pada call ID
-  yang sama dengan video; RTP audio dipisah dari video.
+  yang sama dengan video; RTP audio dipisah dari video, dan watchdog/stream
+  start-stop memakai tag generasi sesi yang sama.
 - `src/audio.rs`: `AudioDecoder` AAC-ELD (`AUDIO_ASC = [0xF8, 0xE6, 0x50,
   0x00]`, 48 kHz stereo, 480 samples/frame) dengan `rusty_aac = "=2.3.1"`, queue
   terbatas 24 frame (drop terlama), `AudioPlayer` WASAPI shared polling
@@ -320,121 +494,250 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
   AU AAC-ELD iPhone, dan WASAPI init belum diuji di perangkat.
 
 ### 16. Startup automation dan stop prosedur (lock + unkeep-awake)
-- `HidJob::Startup { secret }`: setelah `start_active` untuk device berpasangan,
-  `queue_startup_setup()` mengirim job yang menjalankan `unlock(secret)` lalu
-  16x `brightness_down` + 16x `volume_down` (tombol Consumer HID, 80 ms per
-  tekan) untuk menurunkan terang dan volume ke level terendah lewat jalur resmi;
-  dilewati jika tidak ada PIN/password.
-- Stop prosedur: `HidJob::Lock { ack: Option<oneshot::Sender<bool>> }`.
+- **Auto start saat aplikasi dibuka.** `on_ready()` (setelah `init_state`)
+  memanggil `begin_connect()` bila `wizard_done && has_pairing`; `start_active`
+  lalu menjalankan startup setup dan audio (§15).
+- `HidJob::Startup { secret }`: `queue_startup_setup()` mengirim job setelah
+  `start_active` untuk device berpasangan; `input::startup_setup` menjalankan
+  `unlock(secret)` lalu 16x `brightness_down` + 16x `volume_down`
+  (`STARTUP_LEVEL_DECREMENTS = 16`, urutan `startup_press_sequence`: brightness
+  dulu, volume kemudian) lewat tombol Consumer HID 80 ms per tekan.
+  `queue_startup_setup()` selalu mengirim job dengan `startup_secret(&Vault)`
+  (`unwrap_or_default` -> string kosong bila tidak ada kredensial); `unlock("")`
+  tetap wake + klik lalu 16 brightness + 16 volume decrement berjalan.
+- **Resume auto-unlock.** `resume()` membuka display dengan generasi yang sama,
+  mereset baseline frame/idle, men-spawn worker HID baru, dan mengirim
+  `HidJob::Unlock { secret }` (kredensial kosong tetap wake + klik). `unlock()`
+  saat stream pause memanggil `resume()` alih-alih mengirim unlock ke worker
+  yang tidak ada.
+- **Stop prosedur.** `HidJob::Lock { ack: Option<oneshot::Sender<bool>> }`.
   `stop_hid` membersihkan `SyncAwake`, mengirim Lock, menunggu ack
   `HID_STOP_TIMEOUT` (2 s), join/abort worker dalam `HID_STOP_JOIN_TIMEOUT`
-  (3 s). Worker menjalankan `lock_before_stop`/`press_lock` (hold 250 ms) lebih
-  dulu, lalu membersihkan awake. `teardown(active)` berurutan: `clear_awake`,
-  `clip.stop()`, `stop_hid`, `media.stop()`; `stop_media` memanggil `stop_hid`
-  sebelum `media.stop()`.
+  (3 s). Worker menjalankan `lock_before_stop`/`press_lock` (hold 250 ms, retry
+  sekali dengan Indigo baru bila cooldown) lebih dulu, lalu membersihkan awake.
+  `teardown(active)` berurutan: cancel upload aktif, abort wake task, clear
+  awake, `clipboard.stop().await`, `stop_hid`, lalu `media.stop().await`;
+  `stop_media` memanggil `stop_hid` sebelum `media.stop()` dan drain event
+  media. Shell close memberi `CLOSE_GRACE` 15 s (komentar di `src/ui/mod.rs`:
+  budget clipboard 2 s + Lock ack 2 s + HID join 3 s + media 2 s + join) agar
+  proses tidak keluar sebelum Lock sampai ke iPhone.
 - Live sebelumnya: unlock dari PC; lock manual lewat rail. Validasi startup
-  automation dan lock otomatis saat close/disconnect/force-close menunggu
-  iPhone.
+  automation, resume auto-unlock, dan lock otomatis saat close/disconnect/
+  force-close menunggu iPhone.
 
 ### 17. Re-pair menghapus `data/` dan mengulang wizard
-- Modal kabel saat device sudah terpasang menawarkan `"Lanjut via kabel"`
-  (`CableUsb`) dan `"Re-pair"` (`CableRepair` -> `"repair"`).
-- `Engine::wipe_and_restart_wizard()`: membatalkan pairing, menaikkan
-  `pair_epoch` + `prepare_epoch`, teardown sesi hidup, emit `disconnected` +
+- Modal kabel saat device terpasang menawarkan `"Lanjut via kabel"`
+  (`CableUsb`) dan `"Re-pair"` (`CableRepair` -> confirm Yes -> `"repair"`).
+  Settings juga memakai confirm yes/no sebelum `Command::Repair`.
+- `Engine::wipe_and_restart_wizard()`: men-cancel + bump `pair_epoch`/
+  `prepare_epoch`/`connect_epoch`/`usb_scan_epoch`/`ts_scan_epoch`, cancel flag
+  prepare baru, teardown sesi hidup (termasuk upload aktif), bump
+  `session_generation`, invalidasi probe, tutup modal kabel + emit `cable_gone`
+  bila terbuka, set `wizard_active = true`, emit `disconnected` +
   `media_state`, `logging::detach()`, `paths.wipe_data()` (hapus entri di bawah
   `<exe>/data/`, buat ulang struktur), `config.reset()`, `vault.reset()`, emit
-  status idle + `init_state`. `UiState::reset_wizard_session()` pada `init_state`
-  membuka wizard di langkah 1.
+  status idle + `init_state`. `init_state` otoritatif membuat UI
+  `reset_wizard_session()` membuka wizard di langkah 1 dan mengosongkan cache
+  scan/pilihan.
 - Test `wipe_and_restart_wizard_bumps_epochs_and_rejects_stale_pair_done`
   memverifikasi pairing lama, config, secret, file scratch terhapus, host ID
-  baru, dan hasil pairing basi ditolak.
-- Validasi fisik tombol Re-pair belum dijalankan (Lanjut via kabel sudah).
+  baru, dan hasil pairing basi ditolak; `repair_command_wipes_data_and_marks_wizard_active`,
+  `wipe_data_removes_files_and_recreates_the_tree`.
+- Validasi fisik tombol Re-pair + confirm modal belum dijalankan (Lanjut via
+  kabel sudah).
 
 ### 18. Wizard iOS 27-style glass header dan in-screen alerts
 - `src/ui/wizard.rs` (commit `ff4ca6e`): tiap langkah punya `step_header`
   (tile ikon gradien, eyebrow, judul, lead, segmen progres); `Op::Hero`, ikon
   `cable`/`globe`, kartu frosted gradient, `shade` tint dua arah; kartu
-  diposisikan stage-local, di-clip ke layar, dengan halo tint dan scrollbar.
-  Modal/wizard ditaruh di tengah layar iPhone (bukan tengah window) lewat
-  `geometry`. Test `step_headers_cover_all_onboarding_steps`,
-  `hero_layout_stacks_tile_eyebrow_title_and_lead`,
-  `shade_blends_tint_both_directions`.
+  diposisikan stage-local memakai `StagePx`, di-clip ke layar, dengan halo tint
+  dan scrollbar. Wizard kini memakai satu field kredensial (bukan PIN +
+  password terpisah) dan modal kabel/confirm memakai stage yang sama.
 - `src/ui/render.rs` (commit `dd39b6a`): `AlertEntry { message, kind, created,
   lifetime, fade }`; `alert_entries()` menggabungkan notice + toast, dedupe
   pesan sama, terbaru dulu, maksimal 3; `draw_alerts` stage-local di atas (y 28),
   lebar `(stage_w - 48).clamp(200, 720)`, radius 42, kartu frosted, tile 80x80
   radius 20, judul "iFluent Remote" + "sekarang", pesan wrap 25 px, animasi
   slide/fade di-clip mask stage; dipanggil di `draw_main`, `draw_wizard`,
-  `draw_cable` sebelum mask. Test `alerts_dedupe_notice_and_toast_with_same_message`,
+  `draw_cable` sebelum mask. Test
+  `alerts_dedupe_notice_and_toast_with_same_message`,
   `alerts_are_newest_first_and_capped`, `alert_kinds_follow_notice_severity`,
   `render::tests::notifications_render_inside_the_phone_stage`.
 - Preview render offline disimpan di `%TEMP%\ifluent-alert-main.png` dan
   `%TEMP%\ifluent-alert-wizard.png`. Tampilan di perangkat nyata belum dicek.
 
-### 19. Audit pairing, re-pair, dan modal kabel
-- `Internal::PairDone { epoch, result }`; `pair_epoch: u64`. `start_pair` selalu
-  menaikkan `pair_epoch`, membuat `Arc<AtomicBool>` cancel baru, menaikkan
-  `prepare_epoch`, membersihkan `wizard_ready`/`prepare_running`, menandai
-  `wizard_paired = true`. `PairDone` dengan epoch lama dibuang tanpa menyimpan
-  record; `PairDone` yang dibatalkan mengirim `pair_error` "Pemasangan
-  dibatalkan." tanpa menyimpan.
-- `finish_wizard` menghitung `was_done`/`freshly_paired`/`active` dan memakai
-  `finish_keeps_active(was_done, freshly_paired, active)`: shortcut settings
-  mempertahankan sesi hidup, onboarding/pairing baru menyambung ulang.
-- `poll_cable` tidak menyela state `Connecting`, menutup modal dan mengirim
-  `cable_gone` saat perangkat aktif via USB, dan tidak meminta ulang selagi
-  modal terbuka. Modal kabel kini hanya hero + dua tombol (tanpa field
-  purpose/repair lama; `PairPurpose`, `Purpose`, `RepairCancel`,
-  `reset_repair_ui` dihapus).
-- UI: `finish_pending` + `begin_finish()` mencegah double submit; event
-  `wizard_error`/`wizard_done`/`open_wizard_at`/`close_wizard`/
-  `reset_wizard_session` membersihkan `finish_pending`; event prepare/pair
-  progress diabaikan saat wizard tertutup; `on_pair_done` selalu memperbarui
-  field device/`has_pairing` tetapi tidak melanjutkan wizard bila dibatalkan
-  atau wizard tertutup.
-- Test baru di `app.rs`: `finish_keeps_active_only_for_settings_shortcuts_on_a_live_session`,
+### 19. Audit race: pairing, re-pair, koneksi, upload, clipboard, HID, cable, UI
+Prinsip: engine loop tetap single-task, tetapi semua task spawned (connect,
+scan, prepare/pair, probe kabel, USB wake, upload, clipboard, HID worker, media
+watchdog, DDI helper) dapat mengirim event basi. Setiap event membawa identitas
+(epoch/generation/id) dan engine memvalidasinya sebelum menyentuh state; channel
+di-drain saat teardown/start komponen baru supaya event lama tidak terbaca
+sebagai event baru.
+
+- **Pairing / prepare.** `pair_epoch` + `pair_cancel` baru tiap `start_pair`;
+  `PairDone` epoch basi dibuang tanpa menyimpan; cancel mengirim `pair_error`
+  "Pemasangan dibatalkan." tanpa menyimpan. `start_pair` selalu clear
+  `wizard_paired`/`wizard_ready`/`prepare_running` dan bump `prepare_epoch`
+  sehingga hasil prepare lama tidak meng-arm readiness; `wizard_paired` hanya
+  di-set pada sukses. `report_pair_progress` mengecek cancel flag sehingga
+  task yang dibatalkan tidak melukis progress ke wizard yang baru dibuka; UI
+  mengabaikan `pair_progress` saat `pair_cancelled`.
+- **Wizard close/open.** `Command::WizardOpen`/`WizardClose` disinkronkan ke
+  `wizard_active` engine; `on_wizard_open` invalidasi probe + tutup modal kabel
+  dan, bila `id` baru berbeda dari `wizard_id`, memanggil `cancel_wizard_tasks()`
+  (cancel flag baru, bump `prepare_epoch`/`pair_epoch`, abort handle task, clear
+  `wizard_paired`/`wizard_ready` bila prepare in-flight) sebelum memasang id
+  baru; `on_wizard_close` memanggil helper yang sama sehingga task basi tidak
+  menjadi ready atau menyimpan record setelah wizard ditutup. `wizard_ready`
+  yang sudah selesai tanpa prepare berjalan dipertahankan. UI `close_wizard()`
+  mengirim **hanya** `Command::WizardClose` (tanpa `CancelPair` terpisah) dan
+  mencerminkan pembersihan state yang sama. Engine menandai semua event
+  wizard-scoped (`pair_progress`, `wizard_prepare_progress`, `wizard_ready`,
+  `wizard_prepare_error`, `pair_error`, `wizard_done`, `wizard_error`) dengan
+  `wizardId`; UI `wizard_event_is_current` menyaring event dari id lama untuk
+  seluruh event itu termasuk `wizard_done` (settings/buttons/flag global tetap
+  di-merge, tetapi wizard yang baru dibuka tidak ditutup dan `prepare_*`/
+  `finish_pending` tidak disentuh). `Command::PairUsb` diabaikan bila
+  `wizard_active` false; `start_wizard_prepare` butuh `wizard_active` dan
+  menolak saat `pair_running`; `poll_cable`/`cable_probe_action`/`cable_choice`
+  ("usb") menolak saat `pair_running` (`"repair"` tetap boleh membatalkan
+  pairing); `manual_connect` menolak saat `wizard_active`/`pair_running`;
+  timer reconnect di `tick()` tetap armed selama wizard terbuka dan hanya
+  menembak setelah wizard tutup saat Idle dan tidak pairing.
+- **Koneksi.** `connect_epoch` + `connect_cancel` baru tiap `begin_connect`;
+  `ConnectDone` epoch basi/ketika state bukan `Connecting` dibuang. `disconnect`,
+  wipe, `start_active`, `resume` gagal, `handle_clipboard_signal` menaikkan
+  `session_generation`, meng-invalidasi probe kabel, dan drain stale events.
+- **Sesi aktif.** `Active.generation` + `session_generation` memvalidasi
+  `HidNotice`, `ClipboardEvent`, `ClipboardSignal::SessionLost`, `MediaEvent`
+  (stall/error), `Internal::Upload` (`upload_event_is_current`). Drain
+  `drain_stale_events()`/`drain_media_events()` sebelum start komponen baru.
+  `MediaEvent::Stalled` generasi lama diabaikan (`stale_media_stall_is_ignored`).
+- **Clipboard.** Event dan signal bertanda generasi; `SyncAwake` hanya
+  diperpanjang event Progress non-terminal dari generasi aktif.
+- **Upload.** Id batch + cancel flag + `Finished` drop guard; batch baru boleh
+  mulai segera setelah event terminal; trailing notice batch lama lolos hanya
+  bila id masih pemilik; event/notice/Finished dari id lama dibuang; teardown
+  dan `ClipboardCancel` membersihkan id lebih dulu lalu mengirim `"cancelled"`.
+- **Cable.** `cable_epoch`, `cable_probe_id`, `session_generation`,
+  `cable_probe_action` (8 argumen, termasuk `pairing`; §14). Probe basi tidak
+  membersihkan flag probe baru, tidak mengubah modal, dan diabaikan saat
+  wizard terbuka atau pairing berjalan. `disconnect` mempertahankan
+  `cable_present` dengan alasan terdokumentasi. `cable_choice` divalidasi
+  terhadap modal terbuka + wizard tertutup; opsi `"usb"` ditolak saat
+  `pair_running`, opsi `"repair"` tetap boleh membatalkan pairing lalu
+  wipe. `Command::PairUsb` hanya diproses saat wizard aktif, menghentikan sesi
+  hidup dulu, dan menolak saat `pair_running`; `frame` tombol Re-pair dari
+  Settings tidak lagi membuka wizard di UI sebelum `init_state` otoritatif.
+- **Scan.** `usb_scan_epoch` dan `ts_scan_epoch` terpisah; hasil basi dibuang
+  (`stale_scan_results_are_dropped_by_epoch`); `init_state` mengosongkan cache
+  daftar/pilihan di UI.
+- **Pairing vs reconnect/config.** `PairUsb` membersihkan `reconnect_at` dan
+  `backoff_attempt` (saat sudah wizard aktif dan tidak sedang pairing) sebelum
+  disconnect/`start_pair`; `start_pair` juga membersihkannya; `begin_connect`,
+  `schedule_reconnect`, `manual_connect` menolak selama `pair_running`;
+  `ConfigStore::update_if` memeriksa predicate di bawah lock settings sebelum
+  persist sehingga `ReconnectCtx::remember_wifi_ip` yang selesai setelah
+  re-pair wipe tidak bisa menulis `wifi_ip` lama ke `data/` baru (test
+  `update_if_rejects_stale_host_after_reset`,
+  `remember_wifi_ip_ignores_a_stale_host_after_repair`).
+- **Settings credential reply.** `settings_close_action` mencatat
+  `settings_secret_pending` sebelum mengirim `SetUnlockSecret`. Pada
+  `settings_updated`, `has_unlock` selalu diterapkan; reply yang cocok dengan
+  pending menutup sheet, reply lama yang tidak cocok atau edit baru selama
+  menunggu hanya memperbarui `settings_secret_original` dan membiarkan edit
+  serta sheet terbuka. Test
+  `stale_settings_updated_does_not_clobber_a_newer_credential_edit`.
+- **Modal/UI.** `cable_detected` menutup settings + confirm + focus dan
+  diabaikan saat wizard terbuka; `cable_gone`/`disconnected` hanya membersihkan
+  confirm `CableRepair`; `pair_done` pada wizard tertutup tidak membuka/
+  memajukan wizard; event prepare/pair progress diabaikan saat wizard tertutup;
+  `pair_progress` setelah cancel diabaikan sampai `pair_done` membersihkan
+  flag; clip-card dibersihkan pada `disconnected` dan `media_state` non-running
+  `stalled`/`error`/`reconnecting`/`disconnected`, tetapi dipertahankan saat
+  `paused`/`idle`; `init_state` membersihkan seluruh state transient + cache
+  scan; dirty credential disimpan saat sheet ditutup lewat jalur apa pun.
+- **Frame-still idle.** Timeout tidak lagi dipicu input PC; helper
+  `note_stream_activity`/`idle_timeout_expired` diuji untuk frame sama, frame
+  baru, awake, media pause, `0` always-on.
+- **Test race utama.** `app.rs`: `stale_connect_done_is_dropped_by_epoch`,
+  `stale_scan_results_are_dropped_by_epoch`,
+  `stale_session_notices_and_clipboard_events_are_dropped`,
+  `stale_media_stall_is_ignored`,
+  `finish_keeps_active_only_for_settings_shortcuts_on_a_live_session`,
   `stale_pair_done_is_dropped_without_saving_records`,
   `cancelled_pair_done_reports_error_without_saving_records`,
   `stale_wizard_prepare_done_is_ignored`,
   `start_pair_invalidates_prepare_state_and_uses_a_fresh_cancel_flag`,
-  `wipe_and_restart_wizard_bumps_epochs_and_rejects_stale_pair_done`; di
+  `wipe_and_restart_wizard_bumps_epochs_and_rejects_stale_pair_done`,
+  `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`,
+  `upload_batch_keeps_terminal_notice_and_drops_stale_ids`,
+  `cancel_active_upload_clears_id_and_marks_cancel`,
+  `upload_event_requires_matching_session_and_active_generation`,
+  `upload_payload_computes_percentage_and_error`,
+  `pair_progress_is_suppressed_once_cancelled`,
+  `frame_still_timeout_ignores_same_frame_and_pc_input`,
+  `cable_probe_action_rejects_stale_and_connecting_states`,
+  `poll_cable_closes_modal_without_valid_config_or_while_connecting`,
+  `cable_probe_applies_only_current_context_and_suppresses_duplicates`,
+  `stale_cable_probe_reply_does_not_clear_running_flag_early`,
+  `disconnect_emits_cable_gone_and_retains_presence`,
+  `cable_choice_requires_an_open_modal_and_closed_wizard`,
+  `successful_pair_done_records_pairing_once`,
+  `unlock_secret_validation_accepts_empty_pin_and_password`,
+  `set_unlock_secret_saves_single_credential_and_clears_legacy_fields`,
+  `wizard_close_preserves_ready_when_no_prepare_is_running`,
+  `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`,
+  `pair_clears_reconnect_timer_and_connect_refuses_while_pairing`,
+  `remember_wifi_ip_ignores_a_stale_host_after_repair`,
+  `reconnect_timer_holds_while_the_wizard_is_open`,
+  `prepare_and_pairing_guards_block_stale_wizard_work`.
+  `config.rs`: `update_if_rejects_stale_host_after_reset`.
   `ui/state.rs`: `begin_finish_blocks_double_submit_until_a_result_arrives`,
   `pair_done_with_closed_wizard_keeps_it_closed_and_idle`,
   `cancelled_pair_done_does_not_advance_an_open_wizard`,
   `prepare_events_are_ignored_while_the_wizard_is_closed`,
   `pair_progress_only_lands_while_the_wizard_is_open`,
-  `cable_gone_closes_the_cable_modal`.
-- Race modal kabel vs wizard (commit setelah v1.1.0): `SettingsRowKind::Repair`
-  mengirim `Command::Repair`, engine menjalankan `wipe_and_restart_wizard`
-  (wipe `data/` + `init_state` otoritatif). Engine melacak `wizard_active` lewat
-  `Command::WizardOpen` / `WizardClose`; `poll_cable` tidak memunculkan modal
-  saat wizard aktif dan menutup modal kabel yang telanjur terbuka dengan
-  `cable_gone`. UI mengabaikan `cable_detected` selama `wizard_open` dan
-  `open_wizard_at` menutup modal kabel. Test baru:
-  `repair_command_wipes_data_and_marks_wizard_active`,
-  `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`,
+  `cable_gone_closes_the_cable_modal`,
   `wizard_open_suppresses_cable_modal_and_closes_any_open_prompt`,
-  `wizard_close_returns_wizard_close_command`.
-- Trust prompt berulang setelah pairing (commit setelah v1.1.0): `usb::pair`
-  memakai satu koneksi lockdown dan satu request `lockdown.pair()` yang
-  di-resend idevice selama iOS melaporkan dialog Trust pending; tidak lagi
-  membuka koneksi + sertifikat baru setiap 450 ms / timeout 12 s. `Command::PairUsb`
-  menghentikan sesi aktif lebih dulu sehingga dialog Trust tidak muncul di atas
-  mirror yang masih berjalan. Test: 183 passed; verifikasi fisik dengan iPhone
-  USB belum dijalankan pada commit ini (perangkat tidak terlampir saat build).
+  `wizard_close_returns_wizard_close_command`,
+  `pair_progress_after_cancel_is_ignored_until_pair_done_clears_it`,
+  `settings_updated_closes_sheet_and_clears_dirty_flag`,
+  `cable_detected_closes_settings_and_confirm_and_ignores_open_wizard`,
+  `cable_disconnect_and_gone_clear_only_cable_confirmation`,
+  `confirm_modal_open_and_close_roundtrip`,
+  `clip_card_hides_on_teardown_reasons_but_survives_pause`,
+  `init_state_clears_cached_scan_lists_and_wizard_transients`,
+  `close_wizard_clears_inflight_prepare_and_pair_state_only_when_running`,
+  `wizard_id_filters_stale_events_after_close_and_reopen`,
+  `stale_wizard_done_does_not_close_a_reopened_wizard`,
+  `stale_settings_updated_does_not_clobber_a_newer_credential_edit`.
+  `ui/mod.rs`: `initial_rect_uses_full_work_height_and_keeps_aspect`,
+  `resize_aspect_anchors_opposite_edges_and_corners`,
+  `maximize_fits_work_area_without_covering_taskbar`,
+  `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
+- **Batasan audit.** Semua race di atas ditutup di batas event/state engine dan
+  diuji offline; bukti live pada iPhone untuk alur pairing/re-pair/cable/wizard
+  baru belum dijalankan pada commit ini (tidak ada iPhone USB saat build).
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` setelah perbaikan race + pairing trust: **183 passed, 0 failed**.
-- `cargo clippy --all-targets -- -D warnings`: bersih.
-- `cargo build --release`: sukses; `target/release/ifluent-remote.exe`
-  69.929.984 byte; `tailscale.exe` dan DDI tertanam.
+- `cargo test --release` pada tree ini: **227 passed, 0 failed** (227 test
+  terdaftar; termasuk seluruh test race, upload, cable, frame-still, kredensial,
+  dan UI baru).
+- `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
+  (dijalankan ulang setelah edit terakhir).
+- `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.008.832
+  byte**, SHA-256
+  `28B2DD4FD42425B6F112A83EBF290D85E22FB4DDFA22BECE0031E017510E48C9`
+  (2027-01-01).
+- Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
   lalu `media stream up` 0,4 s kemudian; transport Wi-Fi lokal, bukan Tailscale.
   Jalur unicast IPv4 + lockdown diuji lewat probe live sebelumnya (iPhone
   `192.168.1.7` menjawab QU SRV port 49152; lockdown `ProductType` iPhone15,5)
   dan unit test fixture respons asli.
-- Exe hanya mengimpor DLL sistem Windows/CRT.
 - Uji portable/reset live sebelumnya: exe disalin ke folder kosong tanpa
   `data/`, dijalankan, state dibuat hanya di `data/` (`key.bin`,
   `settings.json`, folder kosong), `wizard_done: false`; menghapus `data/`
@@ -473,6 +776,11 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
 - **Clipboard iPhone -> PC 1 GB penuh**: belum diuji dengan file 1 GiB nyata
   karena tidak ada file sebesar itu di iPhone saat pengujian; batas 261 MB
   terverifikasi SHA-256. Batas atas kode 1 GiB.
+- **iPhone 18 base**: tidak ada product type/identifier atau spesifikasi resmi
+  untuk "iPhone 18" base di Apple, Wikipedia, maupun dataset
+  `apple-device-screen-specs` (generated `2026-10-27`) saat audit; lineup 2026
+  yang tersedia hanya iPhone 18 Pro, 18 Pro Max, dan iPhone Duo. Ketiganya
+  sudah ada di `src/specs.rs`; model tak dikenal tetap fallback 6.1".
 - **Wi-Fi lokal**: mDNS multicast bisa gagal bergantung kondisi jaringan;
   v1.1.0 menambahkan cached IP, unicast QU ke tiap kandidat, scan `/24`, dan
   fallback lockdown/CoreDeviceProxy. Live v1.1.0 tersambung lewat multicast
@@ -483,16 +791,25 @@ sampai `5688c0a`) diverifikasi offline lewat unit test, `cargo clippy`, dan
 - **Startup automation (unlock, brightness/volume terendah)**: brightness/volume
   hanya lewat tombol Consumer HID berulang (16x), bukan set absolut; butuh
   iPhone untuk memastikan level terendah dan tidak mengganggu fokus/Siri.
+  Resume auto-unlock dan penghapusan notice unlock baru terverifikasi offline.
+- **Stop/lock saat close/force-close**: `CLOSE_GRACE` 15 s dan urutan teardown
+  sudah dihitung offline; bukti Lock benar-benar sampai ke iPhone saat close
+  atau force-close belum diulang di perangkat.
 - **Upload FileService**: wire mengikuti `pymobiledevice3`/`go-ios`; upload nyata
-  ke iPhone, file >500 B streaming, dan cancel belum dijalankan di perangkat.
-- **Re-pair di modal kabel**: jalur hapus `data/` + wizard ulang terverifikasi
-  dengan test Engine; tombol fisiknya belum diuji ulang.
+  ke iPhone, file >500 B streaming, cancel, dan isolasi batch di perangkat
+  belum dijalankan.
+- **Re-pair di modal kabel/Settings**: jalur hapus `data/` + wizard ulang +
+  confirm yes/no terverifikasi dengan test Engine/UI; tombol fisiknya belum
+  diuji ulang, dan alur Trust prompt satu-request (`23ddd89`) belum diuji pada
+  dialog Trust fisik.
 - **Dependensi sistem**: `winget` harus tersedia; instalasi driver Apple dan
   Tailscale bisa meminta UAC/administrator. Pesan kegagalan hanya di log, belum
   ada progress dialog di UI. `tailscale.exe` child tidak difilter di Process
   Monitor.
 - **Validasi fisik item milestone baru**: mode kabel/USB setelah reconnect,
-  shortcut chord, alert in-screen, geometri device per model nyata (17/18/duo/iPad),
-  dan performa 720p belum dijalankan tanpa iPhone.
+  shortcut chord, alert in-screen, geometri device per model nyata (17/18/duo/
+  iPad), radius/tepi rounded pada semua ukuran window, window aspect-lock saat
+  resize, rail gating, timeout frame-still, dan performa 720p belum dijalankan
+  tanpa iPhone.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.

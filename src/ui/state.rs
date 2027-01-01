@@ -21,8 +21,8 @@ pub struct SettingsState {
     pub tailscale_host: String,
     pub tailscale_name: String,
     pub tailscale_ip: String,
-    pub clipboard_sync: bool,
     pub idle_seconds: u64,
+    pub unlock_secret: String,
 }
 
 impl SettingsState {
@@ -45,11 +45,11 @@ impl SettingsState {
         if let Some(s) = v.get("tailscaleIp").and_then(Value::as_str) {
             self.tailscale_ip = s.to_string();
         }
-        if let Some(b) = v.get("clipboardSync").and_then(Value::as_bool) {
-            self.clipboard_sync = b;
-        }
         if let Some(n) = v.get("idleSeconds").and_then(Value::as_u64) {
             self.idle_seconds = n;
+        }
+        if let Some(s) = v.get("unlockSecret").and_then(Value::as_str) {
+            self.unlock_secret = s.to_string();
         }
     }
 }
@@ -102,8 +102,8 @@ pub struct RailButton {
 pub enum FocusField {
     None,
     TsIp,
-    Pin,
-    Password,
+    Cred,
+    SettingsCred,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +185,6 @@ pub struct UiState {
     pub phase_message: String,
     pub media_reason: String,
     pub media_message: String,
-    pub clipboard_enabled: bool,
     pub settings_open: bool,
     pub wizard_ready: bool,
     /// Last Developer Mode status reported for the just-paired iPhone.
@@ -195,6 +194,9 @@ pub struct UiState {
     pub prepare_msg: String,
     pub wizard_step: u8,
     pub wizard_open: bool,
+    /// Monotonic id of the open wizard instance. Bumped on open and close;
+    /// engine events must echo the current id to touch wizard state.
+    pub wizard_id: u64,
     pub wizard_scroll: f32,
 
     pub usb_devices: Vec<UsbDevice>,
@@ -218,8 +220,14 @@ pub struct UiState {
     pub next_ts_scan: Option<Instant>,
     pub ts_error: Option<String>,
     pub cred_error: Option<String>,
-    pub wizard_pin: String,
-    pub wizard_password: String,
+    /// Single unlock credential typed in the wizard (empty = no password).
+    pub wizard_secret: String,
+    /// Direct credential editor in the settings sheet.
+    pub settings_secret: String,
+    pub settings_secret_original: String,
+    /// Last credential value sent to the engine with `SetUnlockSecret`; used
+    /// to recognise the matching `settings_updated` reply and drop stale ones.
+    pub settings_secret_pending: Option<String>,
     pub focus: FocusField,
     pub focus_since: Instant,
 
@@ -228,6 +236,8 @@ pub struct UiState {
     pub finish_pending: bool,
     pub cable_modal_open: bool,
     pub cable_lead: String,
+    pub confirm_open: bool,
+    pub confirm_kind: Option<ConfirmKind>,
 
     pub overlay_action: OverlayAction,
     pub clip: ClipCard,
@@ -237,6 +247,13 @@ pub struct UiState {
     pub flash_button: Option<(String, Instant)>,
     pub settings_clicked: Option<Instant>,
     pub field_blink: Instant,
+}
+
+/// Which destructive action the yes/no confirmation modal is guarding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmKind {
+    SettingsRepair,
+    CableRepair,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,10 +270,7 @@ impl Default for UiState {
             wizard_done: false,
             has_pairing: false,
             has_unlock: false,
-            settings: SettingsState {
-                clipboard_sync: true,
-                ..Default::default()
-            },
+            settings: SettingsState::default(),
             buttons: Vec::new(),
             connected: false,
             media_running: false,
@@ -265,7 +279,6 @@ impl Default for UiState {
             phase_message: String::new(),
             media_reason: "disconnected".into(),
             media_message: String::new(),
-            clipboard_enabled: true,
             settings_open: false,
             wizard_ready: false,
             developer_mode: None,
@@ -274,6 +287,7 @@ impl Default for UiState {
             prepare_msg: String::new(),
             wizard_step: 1,
             wizard_open: false,
+            wizard_id: 0,
             wizard_scroll: 0.0,
             usb_devices: Vec::new(),
             selected_usb: None,
@@ -295,13 +309,17 @@ impl Default for UiState {
             next_ts_scan: None,
             ts_error: None,
             cred_error: None,
-            wizard_pin: String::new(),
-            wizard_password: String::new(),
+            wizard_secret: String::new(),
+            settings_secret: String::new(),
+            settings_secret_original: String::new(),
+            settings_secret_pending: None,
             focus: FocusField::None,
             focus_since: Instant::now(),
             finish_pending: false,
             cable_modal_open: false,
             cable_lead: "Pilih mau memasangkan ulang atau melanjutkan remote lewat kabel.".into(),
+            confirm_open: false,
+            confirm_kind: None,
             overlay_action: OverlayAction::None,
             clip: ClipCard::default(),
             toasts: Vec::new(),
@@ -380,13 +398,25 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+fn event_wizard_id(v: &Value) -> Option<u64> {
+    v.get("wizardId").and_then(Value::as_u64)
+}
+
 impl UiState {
+    /// True when a wizard-scoped event belongs to the currently open wizard.
+    /// Untagged events (older tests/fixtures) are accepted while open; every
+    /// engine event carries `wizardId` so stale results from a closed wizard
+    /// instance are dropped.
+    fn wizard_event_is_current(&self, ev: &Value) -> bool {
+        self.wizard_open && event_wizard_id(ev).is_none_or(|id| id == self.wizard_id)
+    }
+
     pub fn should_stream(&self) -> bool {
         self.connected && self.media_running
     }
 
     pub fn any_modal_open(&self) -> bool {
-        self.wizard_open || self.cable_modal_open || self.settings_open
+        self.wizard_open || self.cable_modal_open || self.settings_open || self.confirm_open
     }
 
     pub fn device_name(&self) -> &str {
@@ -467,7 +497,7 @@ impl UiState {
                 }
                 "idle" => {
                     title = "Stream dihentikan".into();
-                    sub = "Tidak ada input beberapa saat, jadi stream dimatikan agar iPhone tidak selalu aktif. Tekan Lanjutkan untuk melanjutkan.".into();
+                    sub = "Layar iPhone tidak berubah beberapa saat, jadi stream dimatikan agar iPhone tidak selalu aktif. Tekan Lanjutkan untuk melanjutkan.".into();
                     action_label = "Lanjutkan Stream".into();
                     self.overlay_action = OverlayAction::Resume;
                 }
@@ -550,11 +580,27 @@ impl UiState {
     // ---- settings --------------------------------------------------------
 
     pub fn open_settings(&mut self) {
+        self.sync_settings_credential();
+        self.close_confirm();
         self.settings_open = true;
     }
 
     pub fn close_settings(&mut self) {
         self.settings_open = false;
+        self.focus = FocusField::None;
+    }
+
+    // ---- confirm ---------------------------------------------------------
+
+    pub fn open_confirm(&mut self, kind: ConfirmKind) {
+        self.confirm_kind = Some(kind);
+        self.confirm_open = true;
+        self.focus = FocusField::None;
+    }
+
+    pub fn close_confirm(&mut self) {
+        self.confirm_open = false;
+        self.confirm_kind = None;
     }
 
     // ---- wizard ----------------------------------------------------------
@@ -641,6 +687,7 @@ impl UiState {
 
     pub fn open_wizard_at(&mut self, step: u8, now: Instant) -> Vec<Command> {
         self.close_settings();
+        self.close_confirm();
         self.cable_modal_open = false;
         self.finish_pending = false;
         self.pair_error = None;
@@ -656,10 +703,12 @@ impl UiState {
         {
             self.selected_usb = Some(self.settings.udid.clone());
         }
+        self.wizard_id = self.wizard_id.wrapping_add(1);
+        let wizard_id = self.wizard_id;
         self.wizard_open = true;
         self.render_usb_selection();
         self.apply_tailscale_selection();
-        let mut cmds = vec![Command::WizardOpen];
+        let mut cmds = vec![Command::WizardOpen { id: wizard_id }];
         cmds.extend(self.set_wizard_step(step, now));
         if step == 1 {
             cmds.extend(self.refresh_usb(now));
@@ -668,9 +717,22 @@ impl UiState {
     }
 
     pub fn close_wizard(&mut self) -> Vec<Command> {
+        self.wizard_id = self.wizard_id.wrapping_add(1);
         self.wizard_open = false;
         self.finish_pending = false;
         self.focus = FocusField::None;
+        // Mirror the engine: closing cancels an in-flight readiness check and
+        // pairing task, so no spinner or pending result survives a reopen.
+        if self.prepare_running {
+            self.prepare_running = false;
+            self.wizard_ready = false;
+        }
+        self.prepare_msg.clear();
+        self.prepare_error.clear();
+        self.pair_running = false;
+        self.pair_cancelled = false;
+        self.pair_progress = None;
+        self.close_confirm();
         vec![Command::WizardClose]
     }
 
@@ -757,10 +819,21 @@ impl UiState {
         (String::new(), String::new(), ip)
     }
 
-    // PIN / password live on the state so the renderer can mask them.
+    // Single unlock credential lives on the state so the renderer can mask it.
     pub fn pin_clear(&mut self) {
-        self.wizard_pin.clear();
-        self.wizard_password.clear();
+        self.wizard_secret.clear();
+    }
+
+    /// Syncs the settings credential editor with the engine snapshot.
+    pub fn sync_settings_credential(&mut self) {
+        self.settings_secret_original = self.settings.unlock_secret.clone();
+        self.settings_secret = self.settings.unlock_secret.clone();
+    }
+
+    /// True when the settings credential field differs from the stored one,
+    /// flipping the sheet CTA from "Selesai" to "Simpan".
+    pub fn settings_credential_dirty(&self) -> bool {
+        self.settings_secret != self.settings_secret_original
     }
 
     pub fn focus_field(&mut self, field: FocusField, now: Instant) {
@@ -779,15 +852,15 @@ impl UiState {
                     changed = true;
                 }
             }
-            FocusField::Pin => {
-                if ch.is_ascii_digit() && self.wizard_pin.chars().count() < 8 {
-                    self.wizard_pin.push(ch);
+            FocusField::Cred => {
+                if !ch.is_control() {
+                    self.wizard_secret.push(ch);
                     changed = true;
                 }
             }
-            FocusField::Password => {
+            FocusField::SettingsCred => {
                 if !ch.is_control() {
-                    self.wizard_password.push(ch);
+                    self.settings_secret.push(ch);
                     changed = true;
                 }
             }
@@ -808,11 +881,11 @@ impl UiState {
                     changed = true;
                 }
             }
-            FocusField::Pin => {
-                changed = self.wizard_pin.pop().is_some();
+            FocusField::Cred => {
+                changed = self.wizard_secret.pop().is_some();
             }
-            FocusField::Password => {
-                changed = self.wizard_password.pop().is_some();
+            FocusField::SettingsCred => {
+                changed = self.settings_secret.pop().is_some();
             }
             FocusField::None => {}
         }
@@ -984,6 +1057,7 @@ impl UiState {
         let mapped = match phase {
             "start" | "progress" => "progress",
             "done" => "done",
+            "cancelled" => "cancelled",
             _ => "error",
         };
         let mut value = json!({
@@ -1047,7 +1121,7 @@ impl UiState {
                 self.usb_force_extras = true;
             }
             "pair_progress" => {
-                if self.wizard_open {
+                if self.wizard_event_is_current(ev) && !self.pair_cancelled {
                     let stage = str_field(ev, "stage");
                     let message = str_field(ev, "message");
                     let text = if stage.is_empty() { "Memproses…" } else { stage };
@@ -1059,14 +1133,14 @@ impl UiState {
             }
             "pair_done" => cmds = self.on_pair_done(ev, now),
             "wizard_prepare_progress" => {
-                if self.wizard_open {
+                if self.wizard_event_is_current(ev) {
                     self.prepare_running = true;
                     self.prepare_error.clear();
                     self.prepare_msg = str_field(ev, "message").to_string();
                 }
             }
             "wizard_ready" => {
-                if self.wizard_open {
+                if self.wizard_event_is_current(ev) {
                     self.wizard_ready = true;
                     self.developer_mode = Some(true);
                     self.prepare_running = false;
@@ -1074,7 +1148,7 @@ impl UiState {
                 }
             }
             "wizard_prepare_error" => {
-                if self.wizard_open {
+                if self.wizard_event_is_current(ev) {
                     self.wizard_ready = false;
                     self.prepare_running = false;
                     let msg = str_field(ev, "message");
@@ -1086,6 +1160,9 @@ impl UiState {
                 }
             }
             "pair_error" => {
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.pair_running = false;
                 let msg = str_field(ev, "message");
                 let msg = if msg.is_empty() {
@@ -1150,6 +1227,9 @@ impl UiState {
                 self.ts_force_extras = true;
             }
             "wizard_error" => {
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.finish_pending = false;
                 let field = str_field(ev, "field");
                 let msg = str_field(ev, "message");
@@ -1190,7 +1270,16 @@ impl UiState {
                 }
                 self.wizard_done = true;
                 self.has_pairing = true;
-                self.has_unlock = true;
+                self.has_unlock = ev
+                    .get("hasUnlock")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.settings.unlock_secret.is_empty());
+                // A completion from an older wizard instance that raced with
+                // close/reopen must not close the new wizard or clear its
+                // pending Finish; only the global settings above land.
+                if !self.wizard_event_is_current(ev) {
+                    return cmds;
+                }
                 self.wizard_ready = false;
                 self.prepare_running = false;
                 self.prepare_error.clear();
@@ -1247,6 +1336,14 @@ impl UiState {
                 self.transport = None;
                 self.media_reason = "disconnected".into();
                 self.media_message.clear();
+                // The session is gone: no cable prompt, cable re-pair
+                // confirmation or stale transfer card may linger over an idle
+                // window.
+                self.cable_modal_open = false;
+                if self.confirm_kind == Some(ConfirmKind::CableRepair) {
+                    self.close_confirm();
+                }
+                self.hide_clip_card();
                 if let Some(r) = ev.get("reason").and_then(Value::as_str) {
                     if !r.is_empty() {
                         self.toast(r, ToastKind::Info, now);
@@ -1271,10 +1368,17 @@ impl UiState {
                     .map(str::to_string)
                     .unwrap_or_default();
                 if !self.media_running
-                    && (self.media_reason == "stalled" || self.media_reason == "error")
+                    && matches!(
+                        self.media_reason.as_str(),
+                        "stalled" | "error" | "reconnecting" | "disconnected"
+                    )
                 {
                     self.connected = false;
                     self.transport = None;
+                    // These reasons mean the session is tearing down; the
+                    // engine drops its late upload/clipboard events, so the
+                    // progress card must not stay frozen as active.
+                    self.hide_clip_card();
                 }
             }
             "clipboard" => self.on_clipboard_event(ev, now),
@@ -1283,18 +1387,6 @@ impl UiState {
                 if let Some(n) = ev.get("seconds").and_then(Value::as_u64) {
                     self.settings.idle_seconds = n;
                 }
-            }
-            "clipboard_state" => {
-                self.clipboard_enabled = ev.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                self.toast(
-                    if self.clipboard_enabled {
-                        "Sinkron clipboard diaktifkan."
-                    } else {
-                        "Sinkron clipboard dimatikan."
-                    },
-                    ToastKind::Info,
-                    now,
-                );
             }
             "notice" => {
                 let kind = str_field(ev, "kind");
@@ -1314,6 +1406,39 @@ impl UiState {
                     _ => self.toast(message, ToastKind::Info, now),
                 }
             }
+            "settings_updated" => {
+                if let Some(has) = ev.get("hasUnlock").and_then(Value::as_bool) {
+                    self.has_unlock = has;
+                }
+                if let Some(s) = ev.get("unlockSecret").and_then(Value::as_str) {
+                    self.settings.unlock_secret = s.to_string();
+                    let matches_pending = self
+                        .settings_secret_pending
+                        .as_deref()
+                        .map(|p| p.trim() == s);
+                    if matches_pending == Some(true) {
+                        self.settings_secret_pending = None;
+                    }
+                    if matches_pending == Some(false) {
+                        // Reply for an older save while a newer one is in
+                        // flight: the engine now stores `s`, but the newer
+                        // edit stays in the editor and the sheet stays open.
+                        self.settings_secret_original = s.to_string();
+                        return cmds;
+                    }
+                    if self.settings_secret.trim() != s {
+                        // The save landed, but the field was edited again
+                        // while waiting for the reply; keep the newer edit
+                        // and its dirty state instead of clobbering it.
+                        self.settings_secret_original = s.to_string();
+                        return cmds;
+                    }
+                    self.settings_secret = s.to_string();
+                    self.settings_secret_original = s.to_string();
+                }
+                self.close_settings();
+                self.toast("Kredensial unlock disimpan.", ToastKind::Success, now);
+            }
             "cable_detected" => {
                 // The wizard owns the stage: a cable plugged while the user
                 // is in wizard (including settings shortcuts and repair) must
@@ -1321,6 +1446,11 @@ impl UiState {
                 if self.wizard_open {
                     return cmds;
                 }
+                // The cable prompt sits above the settings sheet; close the
+                // sheet and any confirm so modals never stack.
+                self.close_settings();
+                self.close_confirm();
+                self.focus = FocusField::None;
                 self.cable_modal_open = true;
                 let name = str_field(ev, "name");
                 let name = if name.is_empty() { "iPhone" } else { name };
@@ -1330,6 +1460,9 @@ impl UiState {
             }
             "cable_gone" => {
                 self.cable_modal_open = false;
+                if self.confirm_kind == Some(ConfirmKind::CableRepair) {
+                    self.close_confirm();
+                }
             }
             _ => {}
         }
@@ -1353,17 +1486,21 @@ impl UiState {
         self.pair_error = None;
         self.usb_scan_pending = false;
         self.next_usb_scan = None;
+        self.usb_devices.clear();
+        self.selected_usb = None;
         self.ts_scan_pending = false;
         self.next_ts_scan = None;
+        self.ts_devices.clear();
         self.ts_touched = false;
         self.selected_ts = None;
         self.ts_ip.clear();
         self.ts_error = None;
         self.cred_error = None;
-        self.wizard_pin.clear();
-        self.wizard_password.clear();
+        self.wizard_secret.clear();
         self.focus = FocusField::None;
         self.cable_modal_open = false;
+        self.hide_clip_card();
+        self.close_confirm();
     }
 
     fn on_init_state(&mut self, ev: &Value, now: Instant) -> Vec<Command> {
@@ -1372,10 +1509,7 @@ impl UiState {
         self.has_pairing = ev.get("hasPairing").and_then(Value::as_bool).unwrap_or(false);
         self.has_unlock = ev.get("hasUnlock").and_then(Value::as_bool).unwrap_or(false);
         if let Some(s) = ev.get("settings") {
-            self.settings = SettingsState {
-                clipboard_sync: true,
-                ..Default::default()
-            };
+            self.settings = SettingsState::default();
             self.settings.merge(s);
         }
         self.buttons = parse_buttons(ev);
@@ -1397,7 +1531,7 @@ impl UiState {
             "disconnected".into()
         };
         self.media_message.clear();
-        self.clipboard_enabled = self.settings.clipboard_sync;
+        self.sync_settings_credential();
         if !self.wizard_done {
             self.open_wizard_at(1, now)
         } else {
@@ -1406,10 +1540,10 @@ impl UiState {
     }
 
     fn on_pair_done(&mut self, ev: &Value, now: Instant) -> Vec<Command> {
-        let cancelled = self.pair_cancelled;
-        self.pair_running = false;
-        self.pair_cancelled = false;
-        self.pair_progress = None;
+        // `pair_done` is only emitted after the engine committed the pairing
+        // (a cancel that wins engine-side arrives as `pair_error`). A cancel
+        // click that raced the completion must not leave the wizard stuck on
+        // step 1 while the engine already saved records and runs prepare.
         let device_name = str_field(ev, "deviceName");
         let product_type = str_field(ev, "productType");
         let udid = str_field(ev, "udid");
@@ -1427,15 +1561,27 @@ impl UiState {
         if !warnings.is_empty() {
             self.toast(&warnings, ToastKind::Warn, now);
         }
-        if cancelled || !self.wizard_open {
-            // The pairing result arrived after the wizard was closed or
-            // cancelled. Keep the remembered device identity, but never
-            // reopen or advance a closed wizard.
+        if !self.wizard_open {
+            // The pairing result arrived after the wizard was closed. Keep
+            // the remembered device identity, but never reopen or advance a
+            // closed wizard.
+            self.pair_running = false;
+            self.pair_cancelled = false;
+            self.pair_progress = None;
             self.wizard_ready = false;
             self.prepare_running = false;
             self.developer_mode = None;
             return Vec::new();
         }
+        if !self.wizard_event_is_current(ev) {
+            // Committed result from a previous wizard instance. Settings and
+            // pairing identity were synced above; never touch the new
+            // wizard's step/spinner state.
+            return Vec::new();
+        }
+        self.pair_running = false;
+        self.pair_cancelled = false;
+        self.pair_progress = None;
         self.pair_error = None;
         self.developer_mode = ev.get("developerMode").and_then(Value::as_bool);
         self.wizard_ready = false;
@@ -1875,7 +2021,10 @@ mod tests {
 
     #[test]
     fn begin_finish_blocks_double_submit_until_a_result_arrives() {
-        let mut s = UiState::default();
+        let mut s = UiState {
+            wizard_open: true,
+            ..Default::default()
+        };
         let now = Instant::now();
         assert!(s.begin_finish());
         assert!(!s.begin_finish());
@@ -1927,13 +2076,13 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_pair_done_does_not_advance_an_open_wizard() {
+    fn pair_done_after_cancel_click_advances_because_engine_committed() {
         let mut s = UiState {
             wizard_open: true,
+            wizard_step: 1,
             ..Default::default()
         };
         let now = Instant::now();
-        let step = s.wizard_step;
         s.pair_running = true;
         s.pair_cancelled = true;
         let cmds = s.on_engine_event(
@@ -1947,11 +2096,11 @@ mod tests {
             }),
             now,
         );
-        assert!(cmds.is_empty());
+        assert_eq!(s.wizard_step, 2);
+        assert!(cmds.is_empty(), "engine owns prepare; UI only advances");
         assert!(!s.pair_cancelled);
-        assert!(!s.prepare_running);
-        assert_eq!(s.wizard_step, step);
-        assert_eq!(s.developer_mode, None);
+        assert!(s.prepare_running);
+        assert_eq!(s.developer_mode, Some(true));
         assert_eq!(s.settings.udid, "U1");
     }
 
@@ -1978,6 +2127,225 @@ mod tests {
         assert!(!s.prepare_running);
         s.on_engine_event("pair_error", &json!({"message":"boom"}), now);
         assert_eq!(s.pair_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn wizard_id_filters_stale_events_after_close_and_reopen() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        let cmds = s.open_wizard_at(1, now);
+        let first_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::WizardOpen { id } => Some(*id),
+                _ => None,
+            })
+            .expect("wizard open carries an id");
+        assert!(first_id > 0);
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"wizardId": first_id, "stage":"trust", "message":"ok"}),
+            now,
+        );
+        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
+
+        let _ = s.close_wizard();
+        let cmds = s.open_wizard_at(1, now);
+        let second_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::WizardOpen { id } => Some(*id),
+                _ => None,
+            })
+            .expect("reopened wizard carries a new id");
+        assert_ne!(first_id, second_id);
+        assert!(s.pair_progress.is_none());
+        s.wizard_ready = false;
+
+        s.pair_running = true;
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"wizardId": first_id, "stage":"stale", "message":"old"}),
+            now,
+        );
+        assert!(s.pair_progress.is_none(), "stale progress dropped");
+        s.on_engine_event(
+            "wizard_prepare_progress",
+            &json!({"wizardId": first_id, "message":"old"}),
+            now,
+        );
+        assert!(!s.prepare_running);
+        assert!(s.prepare_msg.is_empty());
+        s.on_engine_event("wizard_ready", &json!({"wizardId": first_id}), now);
+        assert!(!s.wizard_ready);
+        s.on_engine_event(
+            "wizard_prepare_error",
+            &json!({"wizardId": first_id, "message":"old"}),
+            now,
+        );
+        assert!(!s.prepare_running);
+        assert!(s.prepare_error.is_empty());
+        s.on_engine_event(
+            "pair_error",
+            &json!({"wizardId": first_id, "message":"old"}),
+            now,
+        );
+        assert!(s.pair_error.is_none());
+        assert!(s.pair_running, "stale pair_error must not clear the live flag");
+        assert!(s.begin_finish());
+        s.on_engine_event(
+            "wizard_error",
+            &json!({"wizardId": first_id, "field":"secret", "message":"old"}),
+            now,
+        );
+        assert!(s.finish_pending, "stale wizard_error must not clear pending");
+        assert_eq!(s.wizard_step, 1);
+        assert!(s.cred_error.is_none());
+
+        // A committed pairing from the previous wizard syncs device identity
+        // but must not touch the reopened wizard's step or spinner.
+        let cmds = s.on_engine_event(
+            "pair_done",
+            &json!({
+                "wizardId": first_id,
+                "udid":"U9",
+                "deviceName":"iPhone 9",
+                "productType":"iPhone18,1"
+            }),
+            now,
+        );
+        assert!(cmds.is_empty());
+        assert_eq!(s.wizard_step, 1);
+        assert!(s.pair_running, "stale pair_done must not stop current pairing");
+        assert_eq!(s.settings.udid, "U9");
+        assert_eq!(s.settings.device_name, "iPhone 9");
+        assert!(s.has_pairing);
+
+        // Events tagged with the current id still land normally.
+        s.on_engine_event("wizard_ready", &json!({"wizardId": second_id}), now);
+        assert!(s.wizard_ready);
+        s.on_engine_event(
+            "pair_error",
+            &json!({"wizardId": second_id, "message":"boom"}),
+            now,
+        );
+        assert_eq!(s.pair_error.as_deref(), Some("boom"));
+        assert!(!s.pair_running);
+    }
+
+    #[test]
+    fn stale_wizard_done_does_not_close_a_reopened_wizard() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        let cmds = s.open_wizard_at(1, now);
+        let first_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::WizardOpen { id } => Some(*id),
+                _ => None,
+            })
+            .expect("wizard open carries an id");
+        let _ = s.close_wizard();
+        let cmds = s.open_wizard_at(1, now);
+        let second_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::WizardOpen { id } => Some(*id),
+                _ => None,
+            })
+            .expect("reopened wizard carries an id");
+        assert_ne!(first_id, second_id);
+        s.prepare_running = true;
+        s.finish_pending = true;
+        s.has_pairing = false;
+
+        let cmds = s.on_engine_event(
+            "wizard_done",
+            &json!({
+                "wizardId": first_id,
+                "settings": {"deviceName": "iPhone Old"},
+                "buttons": [],
+                "hasUnlock": true
+            }),
+            now,
+        );
+        assert!(cmds.is_empty());
+        assert!(s.wizard_open, "stale completion must not close the new wizard");
+        assert_eq!(s.wizard_id, second_id);
+        assert!(s.prepare_running);
+        assert!(s.finish_pending);
+        assert_eq!(s.settings.device_name, "iPhone Old");
+        assert!(s.wizard_done);
+        assert!(s.has_pairing);
+        assert!(s.has_unlock);
+
+        // The current wizard's completion still closes normally.
+        let cmds = s.on_engine_event(
+            "wizard_done",
+            &json!({"wizardId": second_id, "settings": {}, "buttons": []}),
+            now,
+        );
+        assert!(cmds.iter().any(|c| matches!(c, Command::WizardClose)));
+        assert!(!s.wizard_open);
+        assert!(!s.prepare_running);
+        assert!(!s.finish_pending);
+    }
+
+    #[test]
+    fn stale_settings_updated_does_not_clobber_a_newer_credential_edit() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.settings.unlock_secret = "1234".into();
+        s.sync_settings_credential();
+        s.settings_secret = "hunter2".into();
+        s.settings_secret_pending = Some("hunter2".into());
+
+        // User keeps typing while the save is in flight. The reply confirms
+        // "hunter2" was stored, but the newer field contents stay editable.
+        s.settings_secret = "hunter2x".into();
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "hunter2"}),
+            now,
+        );
+        assert!(s.settings_open);
+        assert_eq!(s.settings_secret, "hunter2x");
+        assert_eq!(s.settings_secret_original, "hunter2");
+        assert_eq!(s.settings.unlock_secret, "hunter2");
+        assert!(s.settings_credential_dirty());
+        assert!(s.settings_secret_pending.is_none());
+        assert!(s.has_unlock);
+
+        // A second save's reply for an older value while the latest save is
+        // pending must not overwrite the editor or close the sheet.
+        s.settings_secret_pending = Some("hunter2y".into());
+        s.settings_secret = "hunter2y".into();
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "hunter3"}),
+            now,
+        );
+        assert!(s.settings_open);
+        assert_eq!(s.settings_secret, "hunter2y");
+        assert_eq!(s.settings_secret_original, "hunter3");
+        assert_eq!(
+            s.settings_secret_pending.as_deref(),
+            Some("hunter2y"),
+            "the pending newer save survives an older reply"
+        );
+        assert!(s.settings_credential_dirty());
+
+        // The matching reply closes the sheet and normalizes the field.
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "hunter2y"}),
+            now,
+        );
+        assert!(!s.settings_open);
+        assert_eq!(s.settings_secret, "hunter2y");
+        assert_eq!(s.settings_secret_original, "hunter2y");
+        assert!(!s.settings_credential_dirty());
     }
 
     #[test]
@@ -2021,7 +2389,7 @@ mod tests {
         let cmds = s.open_wizard_at(1, now);
         assert!(s.wizard_open);
         assert!(!s.cable_modal_open);
-        assert!(cmds.iter().any(|c| matches!(c, Command::WizardOpen)));
+        assert!(cmds.iter().any(|c| matches!(c, Command::WizardOpen { .. })));
 
         s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
         assert!(!s.cable_modal_open, "cable must not stack over an open wizard");
@@ -2035,7 +2403,7 @@ mod tests {
         let mut s = UiState {
             wizard_open: true,
             finish_pending: true,
-            focus: FocusField::Pin,
+            focus: FocusField::Cred,
             ..Default::default()
         };
         let cmds = s.close_wizard();
@@ -2044,5 +2412,273 @@ mod tests {
         assert!(!s.wizard_open);
         assert!(!s.finish_pending);
         assert_eq!(s.focus, FocusField::None);
+    }
+
+    #[test]
+    fn pair_progress_after_cancel_is_ignored_until_pair_done_clears_it() {
+        let mut s = UiState {
+            wizard_open: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        s.pair_running = true;
+        s.pair_cancelled = true;
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"stage":"late","message":"must not paint"}),
+            now,
+        );
+        assert!(s.pair_progress.is_none(), "late progress after cancel is dropped");
+        // pair_done consumes the cancel flag and reports no further progress.
+        s.on_engine_event(
+            "pair_done",
+            &json!({"udid":"U1","deviceName":"iPhone","productType":"iPhone15,5"}),
+            now,
+        );
+        assert!(!s.pair_cancelled);
+        assert!(!s.pair_running);
+        assert!(s.pair_progress.is_none());
+        // A fresh wizard open + progress after the cancel clears lands again.
+        s.on_engine_event(
+            "pair_progress",
+            &json!({"stage":"trust","message":"Menunggu Trust"}),
+            now,
+        );
+        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
+    }
+
+    #[test]
+    fn settings_updated_closes_sheet_and_clears_dirty_flag() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.settings.unlock_secret = "1234".into();
+        s.sync_settings_credential();
+        s.settings_secret = "hunter2".into();
+        assert!(s.settings_credential_dirty());
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "hunter2"}),
+            now,
+        );
+        assert!(!s.settings_open);
+        assert!(!s.settings_credential_dirty());
+        assert_eq!(s.settings_secret, "hunter2");
+        assert_eq!(s.settings_secret_original, "hunter2");
+        assert!(s.has_unlock);
+        // A validation error is only a notice: the sheet stays open and the
+        // edited value remains ready to fix.
+        s.open_settings();
+        s.settings_secret = "12".into();
+        assert!(s.settings_credential_dirty());
+        s.on_engine_event(
+            "notice",
+            &json!({"kind":"error","message":"PIN angka harus 4-8 digit."}),
+            now,
+        );
+        assert!(s.settings_open);
+        assert!(s.settings_credential_dirty());
+        assert_eq!(s.settings_secret, "12");
+    }
+
+    #[test]
+    fn cable_detected_closes_settings_and_confirm_and_ignores_open_wizard() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.open_confirm(ConfirmKind::SettingsRepair);
+        s.focus_field(FocusField::SettingsCred, now);
+        s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+        assert!(s.cable_modal_open);
+        assert!(!s.settings_open, "cable prompt closes the settings sheet");
+        assert!(!s.confirm_open && s.confirm_kind.is_none());
+        assert_eq!(s.focus, FocusField::None);
+        assert!(s.cable_lead.contains("Widew"));
+
+        // While the wizard is open the cable event is ignored entirely.
+        s.cable_modal_open = false;
+        s.wizard_open = true;
+        s.open_settings();
+        s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+        assert!(!s.cable_modal_open);
+        assert!(s.settings_open, "ignored cable event leaves other modals alone");
+    }
+
+    #[test]
+    fn cable_disconnect_and_gone_clear_only_cable_confirmation() {
+        let now = Instant::now();
+        for event in ["cable_gone", "disconnected"] {
+            let mut s = UiState::default();
+            s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+            s.open_confirm(ConfirmKind::CableRepair);
+            assert!(s.cable_modal_open && s.confirm_open);
+            s.on_engine_event(event, &json!({}), now);
+            assert!(!s.cable_modal_open, "{event}");
+            assert!(!s.confirm_open, "{event} clears cable repair confirm");
+            assert!(s.confirm_kind.is_none(), "{event}");
+        }
+        // A settings repair confirm is not a cable confirm and is not
+        // silently dropped by cable_gone.
+        let mut s = UiState::default();
+        s.open_confirm(ConfirmKind::SettingsRepair);
+        s.on_engine_event("cable_gone", &json!({}), Instant::now());
+        assert!(s.confirm_open);
+        assert_eq!(s.confirm_kind, Some(ConfirmKind::SettingsRepair));
+    }
+
+    #[test]
+    fn confirm_modal_open_and_close_roundtrip() {
+        let mut s = UiState::default();
+        s.focus_field(FocusField::Cred, Instant::now());
+        s.open_confirm(ConfirmKind::CableRepair);
+        assert!(s.confirm_open);
+        assert_eq!(s.confirm_kind, Some(ConfirmKind::CableRepair));
+        assert_eq!(s.focus, FocusField::None);
+        s.close_confirm();
+        assert!(!s.confirm_open);
+        assert_eq!(s.confirm_kind, None);
+    }
+
+    #[test]
+    fn clip_card_hides_on_teardown_reasons_but_survives_pause() {
+        let now = Instant::now();
+        let mut s = UiState {
+            connected: true,
+            transport: Some("wifi".into()),
+            ..Default::default()
+        };
+        s.clip.visible = true;
+        s.clip.active = true;
+        s.clip.hide_at = Some(now + Duration::from_secs(5));
+        s.on_engine_event("media_state", &json!({"running":false,"reason":"paused"}), now);
+        assert!(s.clip.visible, "paused keeps the transfer card");
+        assert!(s.clip.active);
+        s.on_engine_event("media_state", &json!({"running":false,"reason":"idle"}), now);
+        assert!(s.clip.visible, "idle keeps the transfer card");
+        for reason in ["stalled", "error", "reconnecting", "disconnected"] {
+            s.connected = true;
+            s.transport = Some("wifi".into());
+            s.clip.visible = true;
+            s.clip.active = true;
+            s.clip.hide_at = Some(now + Duration::from_secs(5));
+            s.on_engine_event(
+                "media_state",
+                &json!({"running":false,"reason":reason}),
+                now,
+            );
+            assert!(!s.clip.visible, "{reason} hides clip card");
+            assert!(!s.clip.active, "{reason}");
+            assert!(s.clip.hide_at.is_none(), "{reason}");
+            assert!(!s.connected, "{reason}");
+            assert!(s.transport.is_none(), "{reason}");
+        }
+        // Disconnected event also clears an active card.
+        s.clip.visible = true;
+        s.clip.active = true;
+        s.on_engine_event("disconnected", &json!({"reason":"x"}), now);
+        assert!(!s.clip.visible);
+        assert!(!s.clip.active);
+    }
+
+    #[test]
+    fn init_state_clears_cached_scan_lists_and_wizard_transients() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.usb_devices.push(UsbDevice {
+            udid: "U1".into(),
+            name: "iPhone".into(),
+        });
+        s.selected_usb = Some("U1".into());
+        s.ts_devices.push(TailscaleDevice {
+            hostname: "iphone".into(),
+            dns_name: "iphone.ts.net".into(),
+            ip: "100.64.0.1".into(),
+        });
+        s.selected_ts = Some("100.64.0.1".into());
+        s.ts_ip = "100.64.0.1".into();
+        s.wizard_open = true;
+        s.wizard_ready = true;
+        s.prepare_running = true;
+        s.pair_running = true;
+        s.pair_cancelled = true;
+        s.pair_progress = Some(ProgressBox {
+            stage: "trust".into(),
+            message: "wait".into(),
+        });
+        s.cable_modal_open = true;
+        s.open_confirm(ConfirmKind::CableRepair);
+        s.clip.visible = true;
+        s.clip.active = true;
+
+        s.on_engine_event(
+            "init_state",
+            &json!({
+                "wizardDone": false,
+                "hasPairing": false,
+                "settings": {},
+                "buttons": [],
+                "connected": false,
+                "mediaRunning": false
+            }),
+            now,
+        );
+        assert!(s.usb_devices.is_empty());
+        assert!(s.selected_usb.is_none());
+        assert!(s.ts_devices.is_empty());
+        assert!(s.selected_ts.is_none());
+        assert!(s.ts_ip.is_empty());
+        assert!(!s.wizard_ready);
+        assert!(!s.prepare_running);
+        assert!(!s.pair_running);
+        assert!(!s.pair_cancelled);
+        assert!(s.pair_progress.is_none());
+        assert!(!s.cable_modal_open);
+        assert!(!s.confirm_open);
+        assert!(!s.clip.visible);
+        assert!(s.wizard_open, "fresh wizard reopens at step 1");
+        assert_eq!(s.wizard_step, 1);
+    }
+
+    #[test]
+    fn close_wizard_clears_inflight_prepare_and_pair_state_only_when_running() {
+        let mut s = UiState {
+            wizard_open: true,
+            wizard_ready: true,
+            ..Default::default()
+        };
+        // Idle ready flag survives closing (only in-flight work is invalidated).
+        let cmds = s.close_wizard();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], Command::WizardClose));
+        assert!(s.wizard_ready);
+        assert!(!s.wizard_open);
+
+        let mut s = UiState {
+            wizard_open: true,
+            wizard_ready: true,
+            prepare_running: true,
+            prepare_msg: "checking".into(),
+            prepare_error: "old".into(),
+            pair_running: true,
+            pair_cancelled: true,
+            pair_progress: Some(ProgressBox {
+                stage: "trust".into(),
+                message: "wait".into(),
+            }),
+            ..Default::default()
+        };
+        s.open_confirm(ConfirmKind::CableRepair);
+        let cmds = s.close_wizard();
+        assert_eq!(cmds.len(), 1, "only WizardClose; no separate CancelPair");
+        assert!(matches!(cmds[0], Command::WizardClose));
+        assert!(!s.wizard_open);
+        assert!(!s.prepare_running);
+        assert!(!s.wizard_ready, "in-flight prepare invalidates ready");
+        assert!(s.prepare_msg.is_empty());
+        assert!(s.prepare_error.is_empty());
+        assert!(!s.pair_running);
+        assert!(!s.pair_cancelled);
+        assert!(s.pair_progress.is_none());
+        assert!(!s.confirm_open && s.confirm_kind.is_none());
     }
 }

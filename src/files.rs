@@ -340,11 +340,19 @@ pub async fn upload_file(
     remote_path: &str,
     transfer: &mut Transfer<'_>,
 ) -> Result<u64, String> {
+    const CANCELLED: &str = "Dibatalkan.";
+    let cancelled = || (transfer.is_cancelled)();
+    if cancelled() {
+        return Err(CANCELLED.to_string());
+    }
     let size = std::fs::metadata(local)
         .map_err(|e| format!("Baca file sumber gagal: {e}"))?
         .len();
     if size > MAX_FILE_SIZE {
         return Err(format!("File ({size} B) melebihi batas 1 GiB."));
+    }
+    if cancelled() {
+        return Err(CANCELLED.to_string());
     }
     let mut source = File::open(local).map_err(|e| format!("Buka file sumber gagal: {e}"))?;
     let inline = if size == 0 {
@@ -358,14 +366,23 @@ pub async fn upload_file(
     } else {
         None
     };
+    if cancelled() {
+        return Err(CANCELLED.to_string());
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let mut service = FileService::connect(session, domain).await?;
+    if cancelled() {
+        return Err(CANCELLED.to_string());
+    }
     let stream = service
         .propose_file(remote_path, size, inline.as_deref(), now)
         .await?;
+    if cancelled() {
+        return Err(CANCELLED.to_string());
+    }
     match (stream, inline) {
         (None, Some(bytes)) => {
             let written = bytes.len() as u64;
@@ -375,15 +392,21 @@ pub async fn upload_file(
         (None, None) => Ok(0),
         (Some((_token, file_id)), _) => {
             let mut data = service.open_data(session).await?;
+            if cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             // Uploads send token 0: the response token belongs to downloads.
             data.write_all(&data_header(0, file_id, size))
                 .await
                 .map_err(|e| format!("Tulis header unggah gagal: {e}"))?;
+            if cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut sent: u64 = 0;
             while sent < size {
-                if (transfer.is_cancelled)() {
-                    return Err("Dibatalkan.".to_string());
+                if cancelled() {
+                    return Err(CANCELLED.to_string());
                 }
                 let want = (size - sent).min(buf.len() as u64) as usize;
                 let n = source
@@ -398,13 +421,22 @@ pub async fn upload_file(
                 sent += n as u64;
                 (transfer.on_progress)(sent, size);
             }
+            if cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             data.flush()
                 .await
                 .map_err(|e| format!("Flush data unggah gagal: {e}"))?;
+            if cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             let mut confirm = [0u8; UPLOAD_CONFIRM_LEN];
             data.read_exact(&mut confirm)
                 .await
                 .map_err(|e| format!("Konfirmasi unggah gagal: {e}"))?;
+            if cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             if !upload_confirmation_ok(&confirm) {
                 return Err("Konfirmasi unggah tidak valid.".to_string());
             }
@@ -421,9 +453,19 @@ pub async fn upload_to_ifluent(
     file_name: &str,
     transfer: &mut Transfer<'_>,
 ) -> Result<u64, String> {
+    let cancelled = || (transfer.is_cancelled)();
+    if cancelled() {
+        return Err("Dibatalkan.".to_string());
+    }
     let domain = Domain::temporary();
     let mut service = FileService::connect(session, &domain).await?;
+    if cancelled() {
+        return Err("Dibatalkan.".to_string());
+    }
     service.ensure_directory("iFluent").await?;
+    if cancelled() {
+        return Err("Dibatalkan.".to_string());
+    }
     drop(service);
     let remote = format!("iFluent/{file_name}");
     upload_file(session, &domain, local, &remote, transfer).await

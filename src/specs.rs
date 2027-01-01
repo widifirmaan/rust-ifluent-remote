@@ -81,6 +81,7 @@ pub fn for_product(product_type: &str) -> DeviceSpec {
 
 fn lookup(product: &str) -> Option<DeviceSpec> {
     Some(match product {
+        "iPhone19,4" => DeviceSpec { name: "iPhone Duo", inches: 7.6f32, width_px: 1878, height_px: 2670, radius_pt: 79.27f32, point_width: 626f32, tablet: false },
         "iPhone19,3" => DeviceSpec { name: "iPhone 18 Pro Max", inches: 6.9f32, width_px: 1320, height_px: 2868, radius_pt: 62f32, point_width: 440f32, tablet: false },
         "iPhone19,7" => DeviceSpec { name: "iPhone 18 Pro Max", inches: 6.9f32, width_px: 1320, height_px: 2868, radius_pt: 62f32, point_width: 440f32, tablet: false },
         "iPhone19,2" => DeviceSpec { name: "iPhone 18 Pro", inches: 6.3f32, width_px: 1206, height_px: 2622, radius_pt: 62f32, point_width: 402f32, tablet: false },
@@ -271,6 +272,22 @@ mod tests {
         assert!(ipad.tablet);
         assert!((ipad.inches - 11.0).abs() < 1e-4);
         assert!((ipad.corner_ratio() - 30.0 / 834.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn iphone_duo_and_18_pro_resolve() {
+        let duo = for_product("iPhone19,4");
+        assert_eq!(duo.name, "iPhone Duo");
+        assert!((duo.inches - 7.6).abs() < 1e-4);
+        assert_eq!((duo.width_px, duo.height_px), (1878, 2670));
+        // Inner display corner radius is not published; the ratio follows
+        // the measured cover display (59 pt / 466 pt).
+        assert!((duo.corner_ratio() - 59.0 / 466.0).abs() < 1e-4);
+        let pro = for_product("iPhone19,2");
+        let pro_max = for_product("iPhone19,7");
+        assert_eq!(pro.name, "iPhone 18 Pro");
+        assert_eq!(pro_max.name, "iPhone 18 Pro Max");
+        assert!(duo.inches > pro_max.inches && pro_max.inches > pro.inches);
     }
 
     #[test]

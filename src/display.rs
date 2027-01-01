@@ -230,8 +230,10 @@ fn build_video_offer(
 /// supervisor to tear the session down and reconnect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaEvent {
-    /// The device stopped sending datagrams for `STALL_SECS`.
-    Stalled,
+    /// The device stopped sending datagrams for `STALL_SECS`. Tagged with
+    /// the session generation so a watchdog from a torn-down session cannot
+    /// tear down the next one.
+    Stalled { generation: u64 },
 }
 
 /// Negotiated per-stream fields from the device's `streamConfig` answer.
@@ -359,6 +361,7 @@ pub async fn start(
     video: VideoBus,
     rotation: Arc<AtomicI32>,
     events: UnboundedSender<MediaEvent>,
+    generation: u64,
 ) -> Result<MediaHandle, String> {
     let display_info = input::query_display_info(session).await?;
     rotation.store(display_info.rotation, Ordering::Relaxed);
@@ -513,6 +516,7 @@ pub async fn start(
             video_shared.clone(),
             events,
             stop_rx.clone(),
+            generation,
         )),
         tokio::spawn(audio_recv_loop(
             audio_udp.clone(),
@@ -927,6 +931,7 @@ async fn watchdog_loop(
     shared: Arc<Mutex<VideoShared>>,
     events: UnboundedSender<MediaEvent>,
     mut stop: watch::Receiver<bool>,
+    generation: u64,
 ) {
     let start = tokio::time::Instant::now() + WATCHDOG_INTERVAL;
     let mut ticker = tokio::time::interval_at(start, WATCHDOG_INTERVAL);
@@ -939,7 +944,7 @@ async fn watchdog_loop(
         let last = shared.lock().ok().and_then(|s| s.last_datagram);
         let Some(last) = last else { continue };
         if last.elapsed().as_secs_f64() >= STALL_SECS {
-            let _ = events.send(MediaEvent::Stalled);
+            let _ = events.send(MediaEvent::Stalled { generation });
             break;
         }
     }

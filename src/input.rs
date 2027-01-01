@@ -566,17 +566,11 @@ impl Hid {
         self.home_press(UNLOCK_CLICK_MS).await?;
         tokio::time::sleep(std::time::Duration::from_millis(UNLOCK_PROMPT_SETTLE_MS)).await;
         if secret.is_empty() {
-            return Ok("Layar dibangunkan. Tidak ada PIN/password tersimpan untuk membuka kunci.".to_string());
+            return Ok(String::new());
         }
-        let report = self.type_text(secret).await?;
+        self.type_text(secret).await?;
         self.key(KEY_RETURN, false).await?;
-        if report.skipped > 0 {
-            return Ok(format!(
-                "Kunci dikirim ({} karakter, {} karakter non-ASCII dilewati). Periksa layar iPhone.",
-                report.typed, report.skipped
-            ));
-        }
-        Ok(format!("Kunci dikirim ({} karakter) lalu Return. Periksa layar iPhone.", report.typed))
+        Ok(String::new())
     }
 
     /// Startup automation: unlock the device, then step brightness and volume
@@ -586,12 +580,12 @@ impl Hid {
     /// presses. iOS has 16 brightness steps; 16 bounded presses each is enough
     /// to saturate both levels regardless of the starting value. A press below
     /// the floor is a no-op.
-    pub async fn startup_setup(&mut self, secret: &str) -> Result<String, String> {
-        let message = self.unlock(secret).await?;
+    pub async fn startup_setup(&mut self, secret: &str) -> Result<(), String> {
+        self.unlock(secret).await?;
         for id in startup_press_sequence() {
             self.press_button(id).await?;
         }
-        Ok(format!("{message} Kecerahan dan volume diturunkan ke minimum."))
+        Ok(())
     }
 }
 

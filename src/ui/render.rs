@@ -53,8 +53,7 @@ pub enum ResizeDir {
 pub enum SettingsRowKind {
     Repair,
     Tailscale,
-    Pin,
-    Password,
+    Cred,
     IdleTimeout,
 }
 
@@ -65,7 +64,6 @@ pub enum HitAction {
     Overlay,
     RailButton(String),
     Unlock,
-    ClipToggle,
     SettingsToggle,
     SettingsRow(SettingsRowKind),
     SettingsClose,
@@ -88,6 +86,8 @@ pub enum HitAction {
     ClipCancel,
     CableUsb,
     CableRepair,
+    ConfirmYes,
+    ConfirmNo,
     Resize(ResizeDir),
 }
 
@@ -124,6 +124,59 @@ pub(super) struct Geo {
     pub stage_w: f32,
     pub stage_h: f32,
     pub radius: f32,
+}
+
+/// Integer stage rectangle in window pixels. Every stage layer (video,
+/// wizard, cable modal, settings, confirm) uploads into a pixmap of exactly
+/// this size and origin, so the rounded mask, stroke and hit rect agree to
+/// the pixel instead of clipping fractional edges into black bars.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StagePx {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl StagePx {
+    pub fn rect(&self) -> tiny_skia::Rect {
+        rect_ltrb(
+            self.x as f32,
+            self.y as f32,
+            (self.x + self.w as i32) as f32,
+            (self.y + self.h as i32) as f32,
+        )
+    }
+
+    pub fn hit(&self) -> [f32; 4] {
+        [self.x as f32, self.y as f32, self.w as f32, self.h as f32]
+    }
+
+    pub fn origin(&self) -> (f32, f32) {
+        (self.x as f32, self.y as f32)
+    }
+}
+
+impl Geo {
+    pub(super) fn stage_px(&self) -> StagePx {
+        let l = self.ctx.x(self.stage_x).round() as i32;
+        let t = self.ctx.y(self.stage_y).round() as i32;
+        let r = (self.ctx.x(self.stage_x) + self.ctx.l(self.stage_w)).round() as i32;
+        let b = (self.ctx.y(self.stage_y) + self.ctx.l(self.stage_h)).round() as i32;
+        StagePx {
+            x: l,
+            y: t,
+            w: (r - l).max(1) as u32,
+            h: (b - t).max(1) as u32,
+        }
+    }
+
+    /// Corner radius in stage pixels, derived from the device's corner ratio
+    /// and clipped by the actual rounded stage size.
+    pub(super) fn stage_radius(&self, px: &StagePx) -> f32 {
+        let short = self.stage_w.min(self.stage_h).max(1.0);
+        (self.radius / short) * px.w.min(px.h) as f32
+    }
 }
 
 /// Stage rectangle for the attached device. The diagonal in inches sets the
@@ -178,6 +231,8 @@ pub struct Renderer {
     pub(super) pane_start: Instant,
     pub(super) cable_open_prev: bool,
     pub(super) cable_start: Instant,
+    pub(super) confirm_open_prev: bool,
+    pub(super) confirm_start: Instant,
     pub(super) settings_open_prev: bool,
     pub(super) settings_start: Instant,
     pub(super) clip_visible_prev: bool,
@@ -208,6 +263,8 @@ impl Renderer {
             pane_start: now,
             cable_open_prev: false,
             cable_start: now,
+            confirm_open_prev: false,
+            confirm_start: now,
             settings_open_prev: false,
             settings_start: now,
             clip_visible_prev: false,
@@ -267,6 +324,10 @@ impl Renderer {
             self.cable_start = now;
         }
         self.cable_open_prev = state.cable_modal_open;
+        if state.confirm_open && !self.confirm_open_prev {
+            self.confirm_start = now;
+        }
+        self.confirm_open_prev = state.confirm_open;
         if state.settings_open && !self.settings_open_prev {
             self.settings_start = now;
         }
@@ -300,6 +361,9 @@ impl Renderer {
         if state.cable_modal_open {
             self.draw_cable(pixmap, state, &geo, now, &mut hits);
         }
+        if state.confirm_open {
+            self.draw_confirm(pixmap, state, &geo, now, &mut hits);
+        }
         if !maximized {
             push_resize_hits(vw as f32, vh as f32, &mut hits);
         }
@@ -309,6 +373,8 @@ impl Renderer {
             && now.saturating_duration_since(self.wiz_start).as_secs_f32() < 0.31)
             || (state.cable_modal_open
                 && now.saturating_duration_since(self.cable_start).as_secs_f32() < 0.33)
+            || (state.confirm_open
+                && now.saturating_duration_since(self.confirm_start).as_secs_f32() < 0.23)
             || (state.settings_open
                 && now.saturating_duration_since(self.settings_start).as_secs_f32() < 0.31)
             || (state.clip.visible
@@ -325,14 +391,10 @@ impl Renderer {
             })
             .unwrap_or(CursorKind::Arrow);
 
+        let stage_px = geo.stage_px();
         RenderOutput {
             hits,
-            stage: [
-                geo.ctx.x(geo.stage_x),
-                geo.ctx.y(geo.stage_y),
-                geo.ctx.l(geo.stage_w),
-                geo.ctx.l(geo.stage_h),
-            ],
+            stage: stage_px.hit(),
             vr,
             wizard_scroll_max: scroll_max,
             animating: entry_running,
@@ -354,17 +416,16 @@ impl Renderer {
         hits: &mut Vec<Hit>,
     ) {
         let ctx = geo.ctx;
-        let radius_px = ctx.l(geo.radius);
-        let stage_rect = ctx.r(geo.stage_x, geo.stage_y, geo.stage_w, geo.stage_h);
-        let origin = (stage_rect.left(), stage_rect.top());
-        let sw = (stage_rect.width().round() as u32).max(1);
-        let sh = (stage_rect.height().round() as u32).max(1);
-        let sx = stage_rect.left().round() as i32;
-        let sy = stage_rect.top().round() as i32;
+        let px = geo.stage_px();
+        let stage_rect = px.rect();
+        let radius_px = geo.stage_radius(&px);
+        let origin = px.origin();
+        let sw = px.w;
+        let sh = px.h;
 
         // Stage hit first so stage-local controls pushed later win.
         hits.push(Hit {
-            rect: [stage_rect.left(), stage_rect.top(), stage_rect.width(), stage_rect.height()],
+            rect: px.hit(),
             action: HitAction::Stage,
             cursor: CursorKind::Arrow,
         });
@@ -398,12 +459,11 @@ impl Renderer {
             self.draw_alerts(&mut stage_pix, lctx, geo, state, now);
         }
 
-        let mask_arc = radius_px;
-        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, mask_arc) {
+        if let Some(mask) = paint::rr_mask(sw, sh, 0.0, 0.0, sw as f32, sh as f32, radius_px) {
             stage_pix.apply_mask(&mask);
         }
         let paint = PixmapPaint::default();
-        pixmap.draw_pixmap(sx, sy, stage_pix.as_ref(), &paint, Transform::identity(), None);
+        pixmap.draw_pixmap(px.x, px.y, stage_pix.as_ref(), &paint, Transform::identity(), None);
         paint::stroke_rr(pixmap, stage_rect, radius_px, Color::from_rgba8(255, 255, 255, 51), 1.5 * ctx.s);
 
         self.draw_rail(pixmap, geo, state, hits, false);

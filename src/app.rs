@@ -1,5 +1,5 @@
 //! Application engine: wizard flow, connection supervisor, media lifecycle,
-//! HID input queue, unlock, clipboard toggle and cable detection.
+//! HID input queue, unlock/startup automation, always-on clipboard and cable detection.
 //!
 //! Everything here is driven by `Command` values from the UI and reports back
 //! through the `Emit` callback. The engine never touches windowing APIs.
@@ -86,10 +86,14 @@ pub enum Command {
         tailscale_name: String,
         #[serde(default)]
         tailscale_ip: String,
+        /// Single unlock credential: PIN or full password, empty = none.
         #[serde(default)]
-        pin: String,
+        secret: String,
+    },
+    /// Direct credential edit from the settings sheet.
+    SetUnlockSecret {
         #[serde(default)]
-        password: String,
+        secret: String,
     },
     Connect,
     Disconnect,
@@ -114,9 +118,6 @@ pub enum Command {
         name: String,
     },
     RemoteUnlock,
-    ClipboardToggle {
-        enabled: bool,
-    },
     ClipboardCancel,
     SetIdleSeconds {
         seconds: u64,
@@ -130,8 +131,12 @@ pub enum Command {
     /// races an open wizard.
     Repair,
     /// The UI wizard opened / closed; suppresses the cable prompt while the
-    /// user is in the wizard and re-arms it on close.
-    WizardOpen,
+    /// user is in the wizard and re-arms it on close. `id` identifies this
+    /// open instance so events from a previous wizard cannot land in it.
+    WizardOpen {
+        #[serde(default)]
+        id: u64,
+    },
     WizardClose,
     /// Files dropped from Windows Explorer; uploaded to the iPhone's
     /// `iFluent` folder under the Temporary file-service domain.
@@ -143,6 +148,7 @@ pub enum Command {
 
 enum Internal {
     ConnectDone {
+        epoch: u64,
         transport: Transport,
         result: Result<Session, ConnectError>,
     },
@@ -154,12 +160,223 @@ enum Internal {
         epoch: u64,
         result: Result<(), ConnectError>,
     },
-    UsbList(Result<Vec<usb::UsbDevice>, String>),
-    TailscaleList(Result<Vec<tailscale::TailscaleDevice>, String>),
+    UsbList {
+        epoch: u64,
+        result: Result<Vec<usb::UsbDevice>, String>,
+    },
+    TailscaleList {
+        epoch: u64,
+        result: Result<Vec<tailscale::TailscaleDevice>, String>,
+    },
+    /// HID worker notice tagged with the session generation that produced it.
+    HidNotice {
+        generation: u64,
+        kind: &'static str,
+        message: String,
+    },
+    /// Upload activity from the session generation that started it, routed
+    /// through the engine loop so stale transfers cannot paint over the next
+    /// session or a disconnected UI.
+    Upload {
+        generation: u64,
+        upload_id: u64,
+        message: UploadMessage,
+    },
+    /// Result of a background USB-presence probe for the cable prompt.
+    /// Validated against the cable epoch, session generation and current
+    /// settings before touching the modal, so a slow probe cannot reopen a
+    /// dismissed prompt or race a newly connected USB session.
+    CableProbe {
+        id: u64,
+        epoch: u64,
+        generation: u64,
+        udid: String,
+        present: bool,
+    },
+}
+
+enum UploadMessage {
+    Event {
+        phase: &'static str,
+        done: u64,
+        total: u64,
+        name: String,
+        error: Option<String>,
+    },
     Notice {
         kind: &'static str,
         message: String,
     },
+    /// Sent once when the upload task exits, including early exits where no
+    /// terminal progress event was produced (empty queue, cancellation).
+    Finished,
+}
+
+/// What an upload message owned by the current batch should emit.
+enum UploadOut {
+    Event {
+        phase: &'static str,
+        done: u64,
+        total: u64,
+        name: String,
+        error: Option<String>,
+    },
+    Notice(&'static str, String),
+    None,
+}
+
+/// True while the current batch still blocks a new upload. Terminal events
+/// set `cancel` so a new batch can start immediately even though the id stays
+/// owned until `Finished` lets the trailing notice land.
+fn upload_busy(slot: &Option<ActiveUpload>) -> bool {
+    slot.as_ref()
+        .is_some_and(|u| !u.cancel.load(Ordering::Relaxed))
+}
+
+/// Applies one upload message for `upload_id` to the active batch slot.
+/// Messages from an older/cancelled batch id are dropped (`UploadOut::None`
+/// with no state change). The terminal event sets `cancel` but keeps the id
+/// owned so the task's trailing terminal notice still matches; `Finished`
+/// clears the slot.
+fn apply_upload_message(
+    slot: &mut Option<ActiveUpload>,
+    upload_id: u64,
+    message: UploadMessage,
+) -> UploadOut {
+    let owns_card = slot.as_ref().is_some_and(|u| u.id == upload_id);
+    if !owns_card {
+        return UploadOut::None;
+    }
+    match message {
+        UploadMessage::Event {
+            phase,
+            done,
+            total,
+            name,
+            error,
+        } => {
+            if let Some(u) = slot.as_mut() {
+                u.done = done;
+                u.total = total;
+                if matches!(phase, "done" | "cancelled" | "error") {
+                    u.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            UploadOut::Event {
+                phase,
+                done,
+                total,
+                name,
+                error,
+            }
+        }
+        UploadMessage::Notice { kind, message } => UploadOut::Notice(kind, message),
+        UploadMessage::Finished => {
+            *slot = None;
+            UploadOut::None
+        }
+    }
+}
+
+/// Clears the active upload id first and returns its last known progress so
+/// the caller can settle the card with a cancelled event. Later events from
+/// the winding-down task no longer match any batch id.
+fn cancel_active_upload(slot: &mut Option<ActiveUpload>) -> Option<(u64, u64)> {
+    slot.take().map(|u| {
+        u.cancel.store(true, Ordering::Relaxed);
+        (u.done, u.total)
+    })
+}
+
+fn upload_event_is_current(
+    active_generation: Option<u64>,
+    session_generation: u64,
+    generation: u64,
+) -> bool {
+    active_generation == Some(generation) && session_generation == generation
+}
+
+/// A cancelled/closed pairing task must not keep painting progress into a
+/// freshly reopened wizard.
+fn report_pair_progress(
+    emit: &Emit,
+    cancel: &Arc<AtomicBool>,
+    wizard_id: u64,
+    stage: &str,
+    message: &str,
+) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    emit(
+        "pair_progress",
+        json!({ "wizardId": wizard_id, "stage": stage, "message": message }),
+    );
+}
+
+/// Decision for applying an async USB-presence probe to the cable prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CableProbeAction {
+    Ignore,
+    /// The live session already runs over USB: remember the cable is present
+    /// and dismiss any prompt opened before the transport settled.
+    UsbActive,
+    /// Cable reported attached while on another idle/active transport.
+    Present,
+    /// Cable reported unplugged: clear presence and dismiss the prompt.
+    Absent,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cable_probe_action(
+    epoch_ok: bool,
+    generation_ok: bool,
+    wizard_active: bool,
+    pairing: bool,
+    settings_match: bool,
+    connecting: bool,
+    transport: Option<Transport>,
+    present: bool,
+) -> CableProbeAction {
+    if !epoch_ok || !generation_ok || wizard_active || pairing || !settings_match || connecting {
+        return CableProbeAction::Ignore;
+    }
+    if transport == Some(Transport::Usb) {
+        return CableProbeAction::UsbActive;
+    }
+    if present {
+        CableProbeAction::Present
+    } else {
+        CableProbeAction::Absent
+    }
+}
+
+/// Frame-still screen-idle state for the active session. Fresh frames and the
+/// clipboard keep-awake window extend `last_activity`; PC input does not.
+fn note_stream_activity(
+    media_running: bool,
+    frame_gen: u64,
+    last_frame_gen: &mut u64,
+    last_activity: &mut Instant,
+    awake: bool,
+    now: Instant,
+) {
+    if media_running && frame_gen != *last_frame_gen {
+        *last_frame_gen = frame_gen;
+        *last_activity = now;
+    }
+    if awake {
+        *last_activity = now;
+    }
+}
+
+fn idle_timeout_expired(
+    media_running: bool,
+    idle_seconds: u64,
+    last_activity: Instant,
+    now: Instant,
+) -> bool {
+    media_running && idle_seconds > 0 && now.duration_since(last_activity) >= Duration::from_secs(idle_seconds)
 }
 
 enum HidJob {
@@ -205,11 +422,20 @@ impl ReconnectCtx {
             return;
         }
         let text = ip.to_string();
-        if self.config.get().wifi_ip != text {
-            match self.config.update(|s| s.wifi_ip = text.clone()) {
-                Ok(_) => tracing::info!("IP Wi-Fi iPhone disimpan: {text}"),
-                Err(e) => tracing::warn!("gagal menyimpan IP Wi-Fi iPhone: {e}"),
-            }
+        if self.config.get().wifi_ip == text {
+            return;
+        }
+        // The connect task can finish after a re-pair wipe replaced the
+        // settings with a new host identity; never write the old phone's IP
+        // back into the fresh data tree.
+        let host_id = self.host_id.clone();
+        match self
+            .config
+            .update_if(|s| s.host_id == host_id, |s| s.wifi_ip = text.clone())
+        {
+            Ok(true) => tracing::info!("IP Wi-Fi iPhone disimpan: {text}"),
+            Ok(false) => tracing::warn!("IP Wi-Fi dari sesi lama diabaikan: {text}"),
+            Err(e) => tracing::warn!("gagal menyimpan IP Wi-Fi iPhone: {e}"),
         }
     }
 
@@ -245,13 +471,36 @@ impl ReconnectCtx {
 
 struct Active {
     session: Session,
+    /// Session generation; clipboard, media watchdog and HID notices from an
+    /// older session are dropped instead of touching this one.
+    generation: u64,
     hid: Option<HidHandle>,
     media: Option<MediaHandle>,
     clipboard: Option<ClipboardHandle>,
     awake: Arc<Mutex<SyncAwake>>,
+    /// Baseline for frame-still idle detection: last observed frame counter
+    /// and the last time a fresh frame (or an active clipboard keep-awake
+    /// window) proved the stream was still needed.
+    last_frame_gen: u64,
     last_activity: Instant,
     idle_seconds: u64,
     transport: Transport,
+    /// Monotonic id for upload batches in this session and the batch that
+    /// currently owns the progress card/cancel button. Only that batch's
+    /// events are forwarded, so a winding-down upload (cancelled or
+    /// torn down) cannot paint over a newer one.
+    next_upload_id: u64,
+    active_upload: Option<ActiveUpload>,
+    /// Background Wi-Fi-over-USB wake task for this session; aborted on
+    /// teardown so a stale wake cannot race the next connection.
+    wake_task: Option<JoinHandle<()>>,
+}
+
+struct ActiveUpload {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    done: u64,
+    total: u64,
 }
 
 enum State {
@@ -270,13 +519,25 @@ pub struct Engine {
     rotation: Arc<AtomicI32>,
     media_tx: UnboundedSender<MediaEvent>,
     media_rx: Option<UnboundedReceiver<MediaEvent>>,
-    clip_evt_tx: UnboundedSender<ClipboardEvent>,
-    clip_evt_rx: Option<UnboundedReceiver<ClipboardEvent>>,
+    clip_evt_tx: UnboundedSender<(u64, ClipboardEvent)>,
+    clip_evt_rx: Option<UnboundedReceiver<(u64, ClipboardEvent)>>,
     clip_sig_tx: UnboundedSender<ClipboardSignal>,
     clip_sig_rx: Option<UnboundedReceiver<ClipboardSignal>>,
-    /// Incremented for every live session; clipboard signals from an older
-    /// session are ignored.
+    /// Incremented for every live session and on teardown; clipboard, media
+    /// watchdog and HID events from an older session are ignored.
     session_generation: u64,
+    /// Bumped for every connect attempt and on cancel/teardown; stale
+    /// `ConnectDone` results are dropped.
+    connect_epoch: u64,
+    /// Cancel flag owned by the in-flight connect task. Replaced on every
+    /// attempt, set on disconnect/wipe/re-pair.
+    connect_cancel: Arc<AtomicBool>,
+    /// Bumped for every USB scan; older USB results are dropped so a slow scan
+    /// cannot overwrite a newer list or repopulate a wiped UI. Independent
+    /// from the Tailscale epoch so one list's scan never drops the other's
+    /// reply and leaves its pending flag stuck.
+    usb_scan_epoch: u64,
+    ts_scan_epoch: u64,
     internal_tx: UnboundedSender<Internal>,
     internal_rx: Option<UnboundedReceiver<Internal>>,
     reconnect_at: Option<Instant>,
@@ -290,12 +551,31 @@ pub struct Engine {
     /// pairing gets a fresh flag so a late cancel from the previous wizard
     /// cannot cancel it.
     pair_cancel: Arc<AtomicBool>,
+    /// Handle of the in-flight pairing task, aborted on wizard close and
+    /// re-pair wipe so an exiting attempt cannot overlap the next one.
+    pair_task: Option<JoinHandle<()>>,
     prepare_running: bool,
     prepare_epoch: u64,
+    /// Cancel flag owned by the in-flight wizard readiness check. Set when a
+    /// new pairing starts or data/ is wiped.
+    prepare_cancel: Arc<AtomicBool>,
+    /// Handle of the in-flight readiness-check task, aborted when pairing
+    /// restarts, the wizard closes, or `data/` is wiped.
+    prepare_task: Option<JoinHandle<()>>,
     wizard_ready: bool,
     wizard_paired: bool,
+    /// Identity of the currently open UI wizard; mirrored into every
+    /// wizard-scoped event so stale results are dropped UI-side.
+    wizard_id: u64,
     cable_present: bool,
     cable_modal_open: bool,
+    /// Bumped when the cable-prompt context changes (wizard, disconnect,
+    /// session start/end). Probes carrying an older epoch are dropped.
+    cable_epoch: u64,
+    /// Identity of the latest spawned probe; only its reply clears the
+    /// in-flight flag, so a stale probe cannot unblock a newer one early.
+    cable_probe_id: u64,
+    cable_probe_running: bool,
     /// Mirrors the UI wizard/modal: while true the cable prompt must never
     /// open behind or on top of the wizard.
     wizard_active: bool,
@@ -332,6 +612,10 @@ impl Engine {
             clip_sig_tx,
             clip_sig_rx: Some(clip_sig_rx),
             session_generation: 0,
+            connect_epoch: 0,
+            connect_cancel: Arc::new(AtomicBool::new(false)),
+            usb_scan_epoch: 0,
+            ts_scan_epoch: 0,
             internal_tx,
             internal_rx: Some(internal_rx),
             reconnect_at: None,
@@ -339,12 +623,19 @@ impl Engine {
             pair_running: false,
             pair_epoch: 0,
             pair_cancel: Arc::new(AtomicBool::new(false)),
+            pair_task: None,
+            wizard_id: 0,
             prepare_running: false,
             prepare_epoch: 0,
+            prepare_cancel: Arc::new(AtomicBool::new(false)),
+            prepare_task: None,
             wizard_ready: false,
             wizard_paired: false,
             cable_present: false,
             cable_modal_open: false,
+            cable_epoch: 0,
+            cable_probe_id: 0,
+            cable_probe_running: false,
             wizard_active: false,
             ready: false,
         };
@@ -353,6 +644,16 @@ impl Engine {
 
     fn emit(&self, name: &str, payload: Value) {
         (self.emit)(name, payload);
+    }
+
+    /// Wizard-scoped event tagged with the open wizard instance. The UI
+    /// drops events whose `wizardId` no longer matches, so a late prepare or
+    /// pair result cannot mutate a wizard that was closed and reopened.
+    fn emit_wizard(&self, name: &str, mut payload: Value) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("wizardId".into(), json!(self.wizard_id));
+        }
+        self.emit(name, payload);
     }
 
     fn notice(&self, kind: &'static str, message: impl Into<String>) {
@@ -392,8 +693,8 @@ impl Engine {
                     }
                 }
                 clip = clip_rx.recv() => {
-                    if let Some(ev) = clip {
-                        self.forward_clipboard_event(ev);
+                    if let Some((generation, ev)) = clip {
+                        self.forward_clipboard_event(generation, ev);
                     }
                 }
                 signal = clip_sig_rx.recv() => {
@@ -429,17 +730,25 @@ impl Engine {
             }
             Command::ListUsb => self.spawn_usb_list(),
             Command::PairUsb { udid } => {
-                // Pairing writes new trust records for this host. Never leave a
-                // mirror/stream alive while the iPhone is showing the Trust
-                // dialog: stop the old session first so the prompt cannot pop
-                // up on top of a running mirror.
-                if !self.pair_running
-                    && matches!(self.state, State::Active(_) | State::Connecting { .. })
-                {
-                    tracing::info!("pairing lewat USB dimulai; sesi aktif dihentikan dulu");
-                    self.disconnect("Memasangkan ulang iPhone lewat USB.").await;
+                // Pairing belongs to an open wizard. A delayed command that
+                // arrives after the wizard closed must not start a trust
+                // prompt over a running session in the background.
+                if self.wizard_active {
+                    // Pairing writes new trust records for this host. Never
+                    // leave a mirror/stream alive or a reconnect timer armed
+                    // while the iPhone is showing the Trust dialog: stop the
+                    // old session first so the prompt cannot pop up on top of
+                    // a running mirror or a reconnect racing the pairing.
+                    if !self.pair_running {
+                        self.reconnect_at = None;
+                        self.backoff_attempt = 0;
+                        if matches!(self.state, State::Active(_) | State::Connecting { .. }) {
+                            tracing::info!("pairing lewat USB dimulai; sesi aktif dihentikan dulu");
+                            self.disconnect("Memasangkan ulang iPhone lewat USB.").await;
+                        }
+                    }
+                    self.start_pair(udid.filter(|u| !u.is_empty()));
                 }
-                self.start_pair(udid.filter(|u| !u.is_empty()));
             }
             Command::CancelPair => {
                 self.pair_cancel.store(true, Ordering::Relaxed);
@@ -450,12 +759,12 @@ impl Engine {
                 tailscale_host,
                 tailscale_name,
                 tailscale_ip,
-                pin,
-                password,
+                secret,
             } => {
-                self.finish_wizard(tailscale_host, tailscale_name, tailscale_ip, pin, password)
+                self.finish_wizard(tailscale_host, tailscale_name, tailscale_ip, secret)
                     .await
             }
+            Command::SetUnlockSecret { secret } => self.set_unlock_secret(secret),
             Command::Connect => self.manual_connect(),
             Command::Disconnect => self.disconnect("Diputuskan oleh pengguna.").await,
             Command::Pause => self.stop_media("paused".to_string()).await,
@@ -482,12 +791,11 @@ impl Engine {
             }
             Command::RemoteButton { name } => self.send_hid(HidJob::Button(name)),
             Command::RemoteUnlock => self.unlock().await,
-            Command::ClipboardToggle { enabled } => self.set_clipboard(enabled),
             Command::ClipboardCancel => self.cancel_clipboard(),
             Command::SetIdleSeconds { seconds } => self.set_idle_seconds(seconds),
             Command::CableChoice { action } => self.cable_choice(&action).await,
             Command::Repair => self.wipe_and_restart_wizard().await,
-            Command::WizardOpen => self.on_wizard_open(),
+            Command::WizardOpen { id } => self.on_wizard_open(id),
             Command::WizardClose => self.on_wizard_close(),
             Command::UploadFiles { paths } => self.start_upload(paths),
             Command::Quit => return true,
@@ -512,6 +820,7 @@ impl Engine {
     }
 
     fn emit_init(&self) {
+        // (emit_init remains the single authoritative snapshot for the UI.)
         let secrets = self.vault.load().unwrap_or_default();
         let has_pairing = secrets.rp_pairing().is_some();
         let has_unlock = secrets.unlock_secret().is_some();
@@ -539,6 +848,12 @@ impl Engine {
 
     fn settings_json(&self) -> Value {
         let s = self.config.get();
+        let unlock_secret = self
+            .vault
+            .load()
+            .ok()
+            .and_then(|v| v.unlock_secret().map(str::to_string))
+            .unwrap_or_default();
         json!({
             "deviceName": s.device_name,
             "productType": s.product_type,
@@ -546,27 +861,31 @@ impl Engine {
             "tailscaleHost": s.tailscale_host,
             "tailscaleName": s.tailscale_name,
             "tailscaleIp": s.tailscale_ip,
-            "clipboardSync": s.clipboard_sync,
             "idleSeconds": s.idle_seconds,
+            "unlockSecret": unlock_secret,
         })
     }
 
     // ---- wizard / pairing ------------------------------------------------
 
-    fn spawn_usb_list(&self) {
+    fn spawn_usb_list(&mut self) {
+        self.usb_scan_epoch = self.usb_scan_epoch.wrapping_add(1);
+        let epoch = self.usb_scan_epoch;
         let internal = self.internal_tx.clone();
         tokio::spawn(async move {
             let result = usb::list_usb_devices().await;
-            let _ = internal.send(Internal::UsbList(result));
+            let _ = internal.send(Internal::UsbList { epoch, result });
         });
     }
 
-    fn spawn_tailscale_list(&self) {
+    fn spawn_tailscale_list(&mut self) {
+        self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
+        let epoch = self.ts_scan_epoch;
         let internal = self.internal_tx.clone();
         let tools = self.config.paths().tools.clone();
         tokio::spawn(async move {
             let result = tailscale::list_devices(&tools).await;
-            let _ = internal.send(Internal::TailscaleList(result));
+            let _ = internal.send(Internal::TailscaleList { epoch, result });
         });
     }
 
@@ -575,14 +894,31 @@ impl Engine {
             self.notice("info", "Pemasangan sedang berlangsung. Tunggu atau batalkan dulu.");
             return;
         }
+        // An armed reconnect timer must never fire into a pairing session.
+        self.reconnect_at = None;
+        self.backoff_attempt = 0;
+        // Pairing supersedes any pending cable prompt/probe: the wizard owns
+        // the stage and an in-flight probe reply must not reopen the modal.
+        self.invalidate_cable_probe();
+        self.close_cable_modal();
         self.pair_running = true;
         // A fresh pairing invalidates any earlier readiness check or pairing
         // task: the wizard must run the Developer Mode / DDI gate again, and a
-        // late `WizardPrepareDone` must not mark the new pairing ready.
-        self.wizard_paired = true;
+        // late `WizardPrepareDone` must not mark the new pairing ready. Mark
+        // the pairing fresh only once it actually succeeds, so a cancelled or
+        // failed attempt does not leave the readiness gate armed.
+        self.wizard_paired = false;
         self.wizard_ready = false;
         self.prepare_running = false;
+        self.prepare_cancel.store(true, Ordering::Relaxed);
+        self.prepare_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(task) = self.prepare_task.take() {
+            task.abort();
+        }
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+        if let Some(task) = self.pair_task.take() {
+            task.abort();
+        }
 
         self.pair_epoch = self.pair_epoch.wrapping_add(1);
         let pair_epoch = self.pair_epoch;
@@ -592,9 +928,12 @@ impl Engine {
         let sending_host = self.sending_host.clone();
         let internal = self.internal_tx.clone();
         let emit = self.emit.clone();
-        tokio::spawn(async move {
+        let wizard_id = self.wizard_id;
+        let task = tokio::spawn(async move {
+            let progress_cancel = cancel.clone();
+            let progress_emit = emit.clone();
             let progress = move |stage: &str, message: &str| {
-                emit("pair_progress", json!({ "stage": stage, "message": message }));
+                report_pair_progress(&progress_emit, &progress_cancel, wizard_id, stage, message);
             };
             let result = usb::pair(&host_id, &sending_host, udid.as_deref(), cancel, progress).await;
             let _ = internal.send(Internal::PairDone {
@@ -602,6 +941,7 @@ impl Engine {
                 result,
             });
         });
+        self.pair_task = Some(task);
     }
 
     /// Runs the wizard's readiness gate: Developer Mode must be on, the DDI is
@@ -609,18 +949,20 @@ impl Engine {
     /// advertise every CoreDevice service. The wizard cannot finish until this
     /// succeeds.
     fn start_wizard_prepare(&mut self) {
-        if self.prepare_running {
+        if !self.wizard_active || self.prepare_running || self.pair_running {
+            // Readiness checks only run for the open wizard and never
+            // alongside a pairing that is still writing trust records.
             return;
         }
         let Some(secrets) = self.vault.load().ok() else {
-            self.emit(
+            self.emit_wizard(
                 "wizard_prepare_error",
                 json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
             );
             return;
         };
         let (Some(rp), Some(pair_record)) = (secrets.rp_pairing(), secrets.pair_record()) else {
-            self.emit(
+            self.emit_wizard(
                 "wizard_prepare_error",
                 json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
             );
@@ -628,7 +970,7 @@ impl Engine {
         };
         let settings = self.config.get();
         if settings.udid.is_empty() {
-            self.emit(
+            self.emit_wizard(
                 "wizard_prepare_error",
                 json!({ "message": "Belum ada iPhone yang dipasangkan. Pasangkan lewat USB dulu." }),
             );
@@ -636,6 +978,12 @@ impl Engine {
         }
         self.prepare_running = true;
         self.wizard_ready = false;
+        self.prepare_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.prepare_cancel = cancel.clone();
+        if let Some(task) = self.prepare_task.take() {
+            task.abort();
+        }
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
         let epoch = self.prepare_epoch;
         let udid = settings.udid;
@@ -645,13 +993,18 @@ impl Engine {
         let config = self.config.clone();
         let internal = self.internal_tx.clone();
         let emit = self.emit.clone();
-        tokio::spawn(async move {
+        let wizard_id = self.wizard_id;
+        let task = tokio::spawn(async move {
             let progress: Progress = Arc::new({
                 let emit = emit.clone();
+                let cancel = cancel.clone();
                 move |message: &str| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     emit(
                         "wizard_prepare_progress",
-                        json!({ "message": message }),
+                        json!({ "wizardId": wizard_id, "message": message }),
                     );
                 }
             });
@@ -663,10 +1016,32 @@ impl Engine {
                 &ddi_root,
                 &config,
                 &progress,
+                &cancel,
             )
             .await;
             let _ = internal.send(Internal::WizardPrepareDone { epoch, result });
         });
+        self.prepare_task = Some(task);
+    }
+
+    /// Records a successful pairing: marks the wizard as freshly paired,
+    /// saves trust records/settings, and emits `pair_done` with warnings.
+    fn record_pair_done(&mut self, info: &usb::PairedInfo) {
+        self.wizard_paired = true;
+        self.save_pairing(info);
+        let warnings = usb::pairing_warnings(info.developer_mode, info.product_version.as_deref());
+        self.emit_wizard(
+            "pair_done",
+            json!({
+                "purpose": "wizard",
+                "udid": info.udid,
+                "deviceName": info.device_name,
+                "productType": info.product_type,
+                "developerMode": info.developer_mode,
+                "productVersion": info.product_version,
+                "warnings": warnings,
+            }),
+        );
     }
 
     fn save_pairing(&self, info: &usb::PairedInfo) {
@@ -685,34 +1060,28 @@ impl Engine {
         }
     }
 
+    /// Finishes onboarding/settings wizard. Returns without touching data/
+    /// when the wizard was closed before this command reached the engine.
     async fn finish_wizard(
         &mut self,
         tailscale_host: String,
         tailscale_name: String,
         tailscale_ip: String,
-        pin: String,
-        password: String,
+        secret: String,
     ) {
-        let pin = pin.trim().to_string();
-        if !pin.is_empty()
-            && (pin.len() < 4 || pin.len() > 8 || !pin.chars().all(|c| c.is_ascii_digit()))
-        {
-            self.emit(
-                "wizard_error",
-                json!({ "field": "pin", "message": "PIN harus 4–8 digit angka." }),
-            );
+        if !self.wizard_active {
             return;
         }
-        if pin.is_empty() && password.is_empty() {
-            self.emit(
-                "wizard_error",
-                json!({ "field": "password", "message": "Isi minimal PIN atau password untuk auto unlock." }),
-            );
-            return;
-        }
+        let secret = match validate_unlock_secret(&secret) {
+            Ok(s) => s,
+            Err(message) => {
+                self.emit_wizard("wizard_error", json!({ "field": "secret", "message": message }));
+                return;
+            }
+        };
         let tailscale_ip = tailscale_ip.trim().to_string();
         if !tailscale_ip.is_empty() && tailscale_ip.parse::<IpAddr>().is_err() {
-            self.emit(
+            self.emit_wizard(
                 "wizard_error",
                 json!({ "field": "tailscaleIp", "message": "Alamat IP Tailscale tidak valid." }),
             );
@@ -721,15 +1090,15 @@ impl Engine {
         let mut secrets = match self.vault.load() {
             Ok(s) => s,
             Err(e) => {
-                self.emit(
+                self.emit_wizard(
                     "wizard_error",
-                    json!({ "field": "pin", "message": format!("data/secrets.enc tidak bisa dibaca: {e}. Pairing ulang untuk memulihkan.") }),
+                    json!({ "field": "secret", "message": format!("data/secrets.enc tidak bisa dibaca: {e}. Pairing ulang untuk memulihkan.") }),
                 );
                 return;
             }
         };
         if secrets.rp_pairing().is_none() {
-            self.emit(
+            self.emit_wizard(
                 "wizard_error",
                 json!({ "field": "pairing", "message": "Pairing iPhone lewat USB dulu sebelum menyelesaikan wizard." }),
             );
@@ -739,7 +1108,7 @@ impl Engine {
         // pairing. Once the wizard is done, the settings shortcuts may change
         // Tailscale / PIN / password without re-running the USB check.
         if (self.wizard_paired || !self.config.get().wizard_done) && !self.wizard_ready {
-            self.emit(
+            self.emit_wizard(
                 "wizard_error",
                 json!({ "field": "readiness", "message": "Selesaikan langkah Developer Mode: tekan \"Periksa & siapkan iPhone\" sampai semua layanan remote siap." }),
             );
@@ -747,12 +1116,11 @@ impl Engine {
         }
         let was_done = self.config.get().wizard_done;
         let freshly_paired = self.wizard_paired;
-        secrets.pin = pin;
-        secrets.password = password;
+        secrets.set_unlock_secret(&secret);
         if let Err(e) = self.vault.save(&secrets) {
-            self.emit(
+            self.emit_wizard(
                 "wizard_error",
-                json!({ "field": "pin", "message": format!("Gagal menyimpan data/ terenkripsi: {e}") }),
+                json!({ "field": "secret", "message": format!("Gagal menyimpan data/ terenkripsi: {e}") }),
             );
             return;
         }
@@ -762,18 +1130,27 @@ impl Engine {
             s.tailscale_ip = tailscale_ip;
             s.wizard_done = true;
         }) {
-            self.emit(
+            self.emit_wizard(
                 "wizard_error",
-                json!({ "field": "pin", "message": format!("Gagal menyimpan pengaturan: {e}") }),
+                json!({ "field": "secret", "message": format!("Gagal menyimpan pengaturan: {e}") }),
             );
             return;
         }
         self.wizard_paired = false;
         self.wizard_ready = false;
-        self.wizard_active = false;
+        // Keep `wizard_active` set until the UI processes `wizard_done` and
+        // sends `WizardClose`; otherwise the cable poll could open a prompt
+        // while the wizard is still on screen and the UI would ignore it.
         self.cable_present = false;
         let buttons = input::buttons_for(&self.config.get().product_type);
-        self.emit("wizard_done", json!({ "settings": self.settings_json(), "buttons": buttons }));
+        self.emit_wizard(
+            "wizard_done",
+            json!({
+                "settings": self.settings_json(),
+                "buttons": buttons,
+                "hasUnlock": !secret.is_empty(),
+            }),
+        );
         // Editing Tailscale / PIN / password from settings keeps the live
         // session untouched: the pairing records did not change. Fresh
         // onboarding or a new pairing tears down the old session so the next
@@ -789,10 +1166,43 @@ impl Engine {
         self.begin_connect();
     }
 
+    fn set_unlock_secret(&mut self, secret: String) {
+        let secret = match validate_unlock_secret(&secret) {
+            Ok(s) => s,
+            Err(message) => {
+                self.notice("error", message);
+                return;
+            }
+        };
+        let mut secrets = match self.vault.load() {
+            Ok(s) => s,
+            Err(e) => {
+                self.notice("error", format!("data/secrets.enc tidak bisa dibaca: {e}"));
+                return;
+            }
+        };
+        secrets.set_unlock_secret(&secret);
+        if let Err(e) = self.vault.save(&secrets) {
+            self.notice("error", format!("Gagal menyimpan data/ terenkripsi: {e}"));
+            return;
+        }
+        self.emit(
+            "settings_updated",
+            json!({
+                "hasUnlock": !secret.is_empty(),
+                "unlockSecret": secret,
+            }),
+        );
+    }
+
     // ---- connect / reconnect / teardown ----------------------------------
 
     fn begin_connect(&mut self) {
         if !matches!(self.state, State::Idle) {
+            return;
+        }
+        // Pairing owns the device/USB path until it commits or is cancelled.
+        if self.pair_running {
             return;
         }
         let settings = self.config.get();
@@ -827,39 +1237,59 @@ impl Engine {
         let internal = self.internal_tx.clone();
         let emit = self.emit.clone();
         self.reconnect_at = None;
+        self.connect_epoch = self.connect_epoch.wrapping_add(1);
+        let epoch = self.connect_epoch;
+        self.connect_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.connect_cancel = cancel.clone();
         self.emit(
             "status",
             json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone..." }),
         );
         let task = tokio::spawn(async move {
-            emit(
-                "status",
-                json!({ "phase": "connecting", "message": "Memeriksa kabel USB..." }),
-            );
+            let cancelled = || cancel.load(Ordering::Relaxed);
+            let status = |phase: &str, message: String| {
+                if !cancelled() {
+                    emit("status", json!({ "phase": phase, "message": message }));
+                }
+            };
+            status("connecting", "Memeriksa kabel USB...".into());
             let usb_attached = usb::usb_present(&ctx.udid).await;
+            if cancelled() {
+                return;
+            }
             // While the paired cable is attached, USB is the only candidate:
             // falling through to Wi-Fi/Tailscale would silently demote a live
             // cable session and hide a broken USB tunnel behind a retry loop.
             let plan = connect_plan(usb_attached, ctx.tailscale_ip.is_some());
-            let progress = status_progress(emit.clone());
+            let progress = status_progress_cancellable(emit.clone(), cancel.clone());
             let mut failures: Vec<(Transport, ConnectError)> = Vec::new();
             let mut connected: Option<(Transport, Session)> = None;
             for transport in plan {
+                if cancelled() {
+                    return;
+                }
                 match transport {
-                    Transport::Usb => emit(
-                        "status",
-                        json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone lewat kabel USB..." }),
+                    Transport::Usb => status(
+                        "connecting",
+                        "Menghubungkan ke iPhone lewat kabel USB...".into(),
                     ),
-                    Transport::Wifi => emit(
-                        "status",
-                        json!({ "phase": "wifi", "message": "Mencari iPhone di Wi-Fi lokal..." }),
+                    Transport::Wifi => status(
+                        "wifi",
+                        "Mencari iPhone di Wi-Fi lokal...".into(),
                     ),
-                    Transport::Tailscale => emit(
-                        "status",
-                        json!({ "phase": "tailscale", "message": format!("Mencoba Tailscale {}...", ctx.tailscale_ip.map(|ip| ip.to_string()).unwrap_or_default()) }),
+                    Transport::Tailscale => status(
+                        "tailscale",
+                        format!(
+                            "Mencoba Tailscale {}...",
+                            ctx.tailscale_ip.map(|ip| ip.to_string()).unwrap_or_default()
+                        ),
                     ),
                 }
                 let attempt = ctx.connect(transport).await;
+                if cancelled() {
+                    return;
+                }
                 match attempt {
                     Ok(session) => {
                         connected = Some((transport, session));
@@ -870,8 +1300,15 @@ impl Engine {
             }
             let (transport, result) = match connected {
                 Some((transport, session)) => {
-                    let result =
-                        prepare_session(session, transport, &ctx, &ddi_root, &progress).await;
+                    let result = prepare_session(
+                        session,
+                        transport,
+                        &ctx,
+                        &ddi_root,
+                        &progress,
+                        &cancel,
+                    )
+                    .await;
                     (transport, result)
                 }
                 None => {
@@ -880,13 +1317,20 @@ impl Engine {
                     (transport, Err(error))
                 }
             };
-            let _ = internal.send(Internal::ConnectDone { transport, result });
+            if cancelled() {
+                return;
+            }
+            let _ = internal.send(Internal::ConnectDone {
+                epoch,
+                transport,
+                result,
+            });
         });
         self.state = State::Connecting { task };
     }
 
     fn schedule_reconnect(&mut self) {
-        if !self.config.get().wizard_done {
+        if !self.config.get().wizard_done || self.pair_running {
             return;
         }
         if !matches!(self.state, State::Idle) {
@@ -908,7 +1352,7 @@ impl Engine {
     }
 
     fn manual_connect(&mut self) {
-        if !matches!(self.state, State::Idle) {
+        if !matches!(self.state, State::Idle) || self.pair_running || self.wizard_active {
             return;
         }
         let settings = self.config.get();
@@ -925,52 +1369,71 @@ impl Engine {
         let reason = reason.into();
         self.reconnect_at = None;
         self.backoff_attempt = 0;
+        let cable_was_open = self.cable_modal_open;
         self.cable_modal_open = false;
+        self.invalidate_cable_probe();
+        // `cable_present` is intentionally retained: a manual disconnect
+        // while the cable stays attached must not immediately re-prompt the
+        // cable choice modal on the next poll. Wizard open/close re-arms it
+        // and a probe reporting the cable gone clears it.
+        self.connect_cancel.store(true, Ordering::Relaxed);
+        self.connect_epoch = self.connect_epoch.wrapping_add(1);
         let state = std::mem::replace(&mut self.state, State::Idle);
         match state {
             State::Connecting { task } => task.abort(),
             State::Active(active) => teardown(*active).await,
             State::Idle => {}
         }
-        self.drain_media_events();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.drain_stale_events();
+        if cable_was_open {
+            self.emit("cable_gone", json!({}));
+        }
         self.emit("media_state", json!({ "running": false, "reason": "disconnected" }));
         self.emit("disconnected", json!({ "reason": reason }));
         self.emit("status", json!({ "phase": "idle", "message": "Tidak terhubung." }));
     }
 
     async fn start_active(&mut self, session: Session, transport: Transport) -> Result<(), String> {
+        self.session_generation = self.session_generation.wrapping_add(1);
+        let generation = self.session_generation;
+        self.invalidate_cable_probe();
+        self.close_cable_modal();
+        // Discard queued events from the previous session before the new
+        // components exist; draining after display::start could swallow a
+        // fresh stall from the new watchdog.
+        self.drain_stale_events();
         let media = display::start(
             &session,
             self.video.clone(),
             self.rotation.clone(),
             self.media_tx.clone(),
+            generation,
         )
         .await
         .map_err(|e| format!("Stream layar gagal dimulai: {e}"))?;
-        self.drain_media_events();
         let settings = self.config.get();
-        self.session_generation = self.session_generation.wrapping_add(1);
-        let generation = self.session_generation;
-        let clipboard = if settings.clipboard_sync {
-            Some(clipboard::start(
-                session.clone(),
-                self.config.paths().clipboard.clone(),
-                self.clip_evt_tx.clone(),
-                generation,
-                self.clip_sig_tx.clone(),
-            ))
-        } else {
-            None
-        };
+        let clipboard = Some(clipboard::start(
+            session.clone(),
+            self.config.paths().clipboard.clone(),
+            self.clip_evt_tx.clone(),
+            generation,
+            self.clip_sig_tx.clone(),
+        ));
         let mut active = Active {
+            generation,
             hid: None,
             media: Some(media),
             clipboard,
             awake: Arc::new(Mutex::new(SyncAwake::default())),
+            last_frame_gen: self.video.frame_generation(),
             last_activity: Instant::now(),
             idle_seconds: settings.idle_seconds,
             transport,
             session,
+            next_upload_id: 0,
+            active_upload: None,
+            wake_task: None,
         };
         self.spawn_hid(&mut active);
         let name = if settings.device_name.is_empty() {
@@ -987,7 +1450,9 @@ impl Engine {
         self.state = State::Active(Box::new(active));
         self.backoff_attempt = 0;
         if transport == Transport::Usb {
-            self.spawn_usb_wifi_wake();
+            if let State::Active(active) = &mut self.state {
+                Self::spawn_usb_wifi_wake(&self.vault, &self.config, &self.sending_host, active);
+            }
         }
         self.queue_startup_setup();
         Ok(())
@@ -995,39 +1460,39 @@ impl Engine {
 
     /// While a USB tunnel is live, enable iOS Wi-Fi lockdown and wake the
     /// Remote Pairing Wi-Fi listener in the background so unplugging the
-    /// cable can fall straight into local Wi-Fi.
-    fn spawn_usb_wifi_wake(&self) {
-        let Some(rp) = self.vault.load().ok().and_then(|s| s.rp_pairing()) else {
+    /// cable can fall straight into local Wi-Fi. The task is stored on the
+    /// session and aborted by teardown so it cannot outlive it.
+    fn spawn_usb_wifi_wake(
+        vault: &Vault,
+        config: &ConfigStore,
+        sending_host: &str,
+        active: &mut Active,
+    ) {
+        let Some(rp) = vault.load().ok().and_then(|s| s.rp_pairing()) else {
             return;
         };
-        let settings = self.config.get();
+        let settings = config.get();
         if settings.udid.is_empty() {
             return;
         }
         let udid = settings.udid;
-        let sending_host = self.sending_host.clone();
-        tokio::spawn(async move {
+        let sending_host = sending_host.to_string();
+        let task = tokio::spawn(async move {
             if usb::wake_wifi_over_usb(&udid, &rp, &sending_host).await {
                 tracing::info!("Wi-Fi lockdown & Remote Pairing siap lewat USB untuk {udid}");
             } else {
                 tracing::debug!("wake Wi-Fi lewat USB tidak terkonfirmasi untuk {udid}");
             }
         });
+        active.wake_task = Some(task);
     }
 
-    /// Queues the automatic unlock + brightness/volume floor routine whenever
-    /// a paired session becomes active. Skipped quietly when no unlock secret
-    /// is stored (the manual unlock path explains how to set one).
+    /// Queues the automatic wake/unlock + brightness/volume floor routine
+    /// whenever a paired session becomes active. A device without a stored
+    /// unlock secret still wakes, clicks Home for the prompt, and gets dimmed
+    /// and muted; the secret is simply empty.
     fn queue_startup_setup(&mut self) {
-        let secret = self
-            .vault
-            .load()
-            .ok()
-            .and_then(|s| s.unlock_secret().map(str::to_string));
-        let Some(secret) = secret else {
-            tracing::info!("startup automation dilewati: tidak ada PIN/password tersimpan");
-            return;
-        };
+        let secret = startup_secret(&self.vault);
         if let State::Active(active) = &self.state {
             if let Some(hid) = &active.hid {
                 let _ = hid.tx.send(HidJob::Startup { secret });
@@ -1042,6 +1507,7 @@ impl Engine {
             rx,
             self.internal_tx.clone(),
             active.awake.clone(),
+            active.generation,
         ));
         active.hid = Some(HidHandle { tx, task });
     }
@@ -1052,12 +1518,31 @@ impl Engine {
         }
     }
 
+    fn drain_clipboard_events(&mut self) {
+        if let Some(rx) = self.clip_evt_rx.as_mut() {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = self.clip_sig_rx.as_mut() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    fn drain_stale_events(&mut self) {
+        self.drain_media_events();
+        self.drain_clipboard_events();
+    }
+
     // ---- media -----------------------------------------------------------
 
     async fn handle_media(&mut self, event: MediaEvent) {
         match event {
-            MediaEvent::Stalled => {
-                let active_media = matches!(&self.state, State::Active(a) if a.media.is_some());
+            MediaEvent::Stalled { generation } => {
+                let active_media = matches!(
+                    &self.state,
+                    State::Active(a) if a.media.is_some()
+                        && a.generation == generation
+                        && self.session_generation == generation
+                );
                 if !active_media {
                     return;
                 }
@@ -1070,7 +1555,10 @@ impl Engine {
                 if let State::Active(active) = state {
                     teardown(*active).await;
                 }
-                self.drain_media_events();
+                self.session_generation = self.session_generation.wrapping_add(1);
+                self.invalidate_cable_probe();
+                self.close_cable_modal();
+                self.drain_stale_events();
                 self.schedule_reconnect();
             }
         }
@@ -1088,6 +1576,9 @@ impl Engine {
         };
         stop_hid(hid, &awake).await;
         media.stop().await;
+        // The watchdog is joined inside media.stop, but its last message may
+        // already sit in the channel; clear it so a paused session cannot
+        // consume a stale same-generation stall after resume.
         self.drain_media_events();
         self.emit("media_state", json!({ "running": false, "reason": reason }));
         tracing::debug!("media stream dihentikan: {reason}");
@@ -1107,20 +1598,35 @@ impl Engine {
             self.state = State::Active(active);
             return true;
         }
+        // Drop any late stall queued by the stopped watchdog before the new
+        // display is started; draining afterwards would eat a fresh event.
+        self.drain_media_events();
         let started = display::start(
             &active.session,
             self.video.clone(),
             self.rotation.clone(),
             self.media_tx.clone(),
+            active.generation,
         )
         .await;
         match started {
             Ok(media) => {
-                self.drain_media_events();
                 let mut active = active;
                 active.media = Some(media);
+                active.last_frame_gen = self.video.frame_generation();
                 active.last_activity = Instant::now();
                 self.spawn_hid(&mut active);
+                // Resuming the stream must also wake/unlock the iPhone; the
+                // user already pressed Lanjutkan, so this needs no extra step.
+                let secret = self
+                    .vault
+                    .load()
+                    .ok()
+                    .and_then(|s| s.unlock_secret().map(str::to_string))
+                    .unwrap_or_default();
+                if let Some(hid) = &active.hid {
+                    let _ = hid.tx.send(HidJob::Unlock { secret });
+                }
                 self.emit("media_state", json!({ "running": true, "reason": "resumed" }));
                 self.emit(
                     "status",
@@ -1136,7 +1642,10 @@ impl Engine {
                 );
                 self.emit("media_state", json!({ "running": false, "reason": "error", "message": e }));
                 teardown(*active).await;
-                self.drain_media_events();
+                self.session_generation = self.session_generation.wrapping_add(1);
+                self.invalidate_cable_probe();
+                self.close_cable_modal();
+                self.drain_stale_events();
                 self.schedule_reconnect();
                 false
             }
@@ -1145,24 +1654,35 @@ impl Engine {
 
     async fn tick(&mut self) {
         if let Some(at) = self.reconnect_at {
-            if Instant::now() >= at {
+            // A reconnect timer must not start a tunnel behind an open wizard;
+            // keep it armed and fire once the wizard closes.
+            if Instant::now() >= at && !self.wizard_active {
                 self.reconnect_at = None;
-                if matches!(self.state, State::Idle) {
+                if matches!(self.state, State::Idle) && !self.pair_running {
                     self.begin_connect();
                 }
             }
         }
+        let frame_gen = self.video.frame_generation();
         if let State::Active(a) = &mut self.state {
-            // A running clipboard transfer keeps the stream (and therefore the
-            // HID auth gate the keep-awake pulses need) alive.
-            if awake_active(&a.awake, Instant::now()) {
-                a.last_activity = Instant::now();
-            }
+            let now = Instant::now();
+            // Screen timeout follows frame arrival, not PC input: a still
+            // stream times out even while the user clicks around. A running
+            // clipboard transfer still extends the screen-on window.
+            let awake = awake_active(&a.awake, now);
+            note_stream_activity(
+                a.media.is_some(),
+                frame_gen,
+                &mut a.last_frame_gen,
+                &mut a.last_activity,
+                awake,
+                now,
+            );
         }
         let idle = match &self.state {
             // 0 means the stream stays on until the user pauses or disconnects.
-            State::Active(a) if a.media.is_some() && a.idle_seconds > 0 => {
-                a.last_activity.elapsed() >= Duration::from_secs(a.idle_seconds)
+            State::Active(a) => {
+                idle_timeout_expired(a.media.is_some(), a.idle_seconds, a.last_activity, Instant::now())
             }
             _ => false,
         };
@@ -1174,7 +1694,6 @@ impl Engine {
     fn send_hid(&mut self, job: HidJob) {
         let emit = self.emit.clone();
         if let State::Active(active) = &mut self.state {
-            active.last_activity = Instant::now();
             if let Some(hid) = &active.hid {
                 if hid.tx.send(job).is_err() {
                     emit(
@@ -1201,23 +1720,16 @@ impl Engine {
             .vault
             .load()
             .ok()
-            .and_then(|s| s.unlock_secret().map(str::to_string));
-        let Some(secret) = secret else {
-            self.notice(
-                "error",
-                "Belum ada PIN/password tersimpan untuk auto unlock. Pairing ulang lewat USB untuk mengaturnya.",
-            );
-            return;
-        };
+            .and_then(|s| s.unlock_secret().map(str::to_string))
+            .unwrap_or_default();
         if !matches!(self.state, State::Active(_)) {
-            self.notice("info", "Belum terhubung ke iPhone.");
             return;
         }
         let needs_resume = matches!(&self.state, State::Active(a) if a.media.is_none());
-        if needs_resume && !self.resume().await {
-            // resume() already reported the failure and scheduled a reconnect;
-            // HID is auth-gated on a live media stream, so unlocking now would
-            // only fail against a dead session.
+        if needs_resume {
+            // resume() auto-unlocks once the stream is back; a failure has
+            // already reported and scheduled a reconnect.
+            let _ = self.resume().await;
             return;
         }
         self.send_hid(HidJob::Unlock { secret });
@@ -1225,19 +1737,61 @@ impl Engine {
 
     /// Uploads dropped files into the iPhone's `iFluent` folder (Temporary
     /// domain). Progress is emitted as aggregate bytes handed to the data
-    /// port; each file is capped and cancellable only by session loss.
+    /// port; each file is capped and cancelled at the next boundary when the
+    /// session tears down.
     fn start_upload(&mut self, paths: Vec<String>) {
-        let State::Active(active) = &self.state else {
+        if !matches!(self.state, State::Active(_)) {
             self.notice("error", "Belum terhubung ke iPhone. Sambungkan dulu sebelum mengirim file.");
             return;
+        }
+        if let State::Active(active) = &self.state {
+            if upload_busy(&active.active_upload) {
+                self.notice(
+                    "info",
+                    "Unggahan sebelumnya masih berjalan. Tunggu selesai atau batalkan dulu.",
+                );
+                return;
+            }
+        }
+        let (session, generation, internal, upload_id, cancel) = match &mut self.state {
+            State::Active(active) => {
+                let upload_id = active.next_upload_id.wrapping_add(1);
+                active.next_upload_id = upload_id;
+                let cancel = Arc::new(AtomicBool::new(false));
+                active.active_upload = Some(ActiveUpload {
+                    id: upload_id,
+                    cancel: cancel.clone(),
+                    done: 0,
+                    total: 0,
+                });
+                (
+                    active.session.clone(),
+                    active.generation,
+                    self.internal_tx.clone(),
+                    upload_id,
+                    cancel,
+                )
+            }
+            _ => return,
         };
-        let session = active.session.clone();
-        let emit = self.emit.clone();
         let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
         tokio::spawn(async move {
+            let _finish = UploadFinished {
+                internal: internal.clone(),
+                generation,
+                upload_id,
+            };
+            let upload_cancel = cancel;
+            let cancelled = || upload_cancel.load(Ordering::Relaxed);
+            if cancelled() {
+                return;
+            }
             let mut queue: Vec<(PathBuf, String, u64)> = Vec::new();
             let mut total: u64 = 0;
             for path in files {
+                if cancelled() {
+                    return;
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1248,69 +1802,146 @@ impl Engine {
                 match std::fs::metadata(&path) {
                     Ok(meta) if meta.is_file() => {
                         if meta.len() > files::MAX_FILE_SIZE {
-                            emit(
-                                "notice",
-                                json!({ "kind": "error", "message": format!("{name}: ukuran melebihi batas 1 GiB.") }),
+                            send_upload_notice(
+                                &internal,
+                                generation,
+                                upload_id,
+                                "error",
+                                format!("{name}: ukuran melebihi batas 1 GiB."),
                             );
                             continue;
                         }
                         total = total.saturating_add(meta.len());
                         queue.push((path, name, meta.len()));
                     }
-                    Ok(_) => emit(
-                        "notice",
-                        json!({ "kind": "error", "message": format!("{name}: hanya file yang didukung (bukan folder).") }),
+                    Ok(_) => send_upload_notice(
+                        &internal,
+                        generation,
+                        upload_id,
+                        "error",
+                        format!("{name}: hanya file yang didukung (bukan folder)."),
                     ),
-                    Err(e) => emit(
-                        "notice",
-                        json!({ "kind": "error", "message": format!("{name}: tidak bisa dibaca ({e}).") }),
+                    Err(e) => send_upload_notice(
+                        &internal,
+                        generation,
+                        upload_id,
+                        "error",
+                        format!("{name}: tidak bisa dibaca ({e})."),
                     ),
                 }
             }
-            if queue.is_empty() {
+            if queue.is_empty() || cancelled() {
                 return;
             }
             let count = queue.len();
-            emit_upload(&emit, "start", 0, total, &format!("Mengirim {count} file ke iFluent"));
+            send_upload_event(
+                &internal,
+                generation,
+                upload_id,
+                "start",
+                0,
+                total,
+                format!("Mengirim {count} file ke iFluent"),
+                None,
+            );
             let mut sent: u64 = 0;
             let mut ok_count = 0usize;
-            let cancel = || false;
+            let cancel_once = |sent: u64, total: u64, failed_name: &str| {
+                send_upload_event(
+                    &internal,
+                    generation,
+                    upload_id,
+                    "cancelled",
+                    sent,
+                    total,
+                    failed_name.to_string(),
+                    None,
+                );
+                send_upload_notice(
+                    &internal,
+                    generation,
+                    upload_id,
+                    "info",
+                    format!("Unggahan {failed_name} dibatalkan karena sesi berakhir."),
+                );
+            };
             for (path, name, _size) in queue {
+                if cancelled() {
+                    cancel_once(sent, total, &name);
+                    return;
+                }
                 let mut progress = |done: u64, _file_total: u64| {
-                    emit_upload(&emit, "progress", sent.saturating_add(done), total, &name);
+                    if !cancelled() {
+                        send_upload_event(
+                            &internal,
+                            generation,
+                            upload_id,
+                            "progress",
+                            sent.saturating_add(done),
+                            total,
+                            name.clone(),
+                            None,
+                        );
+                    }
                 };
                 let mut transfer = files::Transfer {
-                    is_cancelled: &cancel,
+                    is_cancelled: &cancelled,
                     on_progress: &mut progress,
                 };
                 match files::upload_to_ifluent(&session, &path, &name, &mut transfer).await {
                     Ok(written) => {
                         sent = sent.saturating_add(written);
                         ok_count += 1;
+                        if cancelled() {
+                            cancel_once(sent, total, &name);
+                            return;
+                        }
                     }
                     Err(e) => {
-                        emit(
-                            "upload",
-                            json!({ "phase": "error", "done": sent, "total": total, "name": name, "error": e }),
+                        if cancelled() {
+                            cancel_once(sent, total, &name);
+                            return;
+                        }
+                        send_upload_event(
+                            &internal,
+                            generation,
+                            upload_id,
+                            "error",
+                            sent,
+                            total,
+                            name.clone(),
+                            Some(e.clone()),
                         );
-                        emit(
-                            "notice",
-                            json!({ "kind": "error", "message": format!("Gagal mengirim {name}: {e}") }),
+                        send_upload_notice(
+                            &internal,
+                            generation,
+                            upload_id,
+                            "error",
+                            format!("Gagal mengirim {name}: {e}"),
                         );
                         return;
                     }
                 }
             }
-            emit_upload(
-                &emit,
+            if cancelled() {
+                return;
+            }
+            send_upload_event(
+                &internal,
+                generation,
+                upload_id,
                 "done",
                 total,
                 total,
-                &format!("{ok_count} file tersimpan di folder iFluent (Temporary)"),
+                format!("{ok_count} file tersimpan di folder iFluent (Temporary)"),
+                None,
             );
-            emit(
-                "notice",
-                json!({ "kind": "success", "message": format!("{ok_count} file dikirim ke folder iFluent di iPhone.") }),
+            send_upload_notice(
+                &internal,
+                generation,
+                upload_id,
+                "success",
+                format!("{ok_count} file dikirim ke folder iFluent di iPhone."),
             );
         });
     }
@@ -1333,41 +1964,31 @@ impl Engine {
         self.emit("idle_timeout", json!({ "seconds": seconds }));
     }
 
-    fn set_clipboard(&mut self, enabled: bool) {
-        if let Err(e) = self.config.update(|s| s.clipboard_sync = enabled) {
-            self.notice("error", format!("Gagal menyimpan pengaturan clipboard: {e}"));
+    fn cancel_clipboard(&mut self) {
+        let cancelled_upload = match &mut self.state {
+            State::Active(active) => {
+                if let Some(handle) = &active.clipboard {
+                    handle.cancel();
+                }
+                cancel_active_upload(&mut active.active_upload)
+            }
+            _ => None,
+        };
+        if let Some((done, total)) = cancelled_upload {
+            // Clearing the active upload id first means the winding-down
+            // task's later events are dropped; the card is settled here.
+            self.emit("upload", upload_payload("cancelled", done, total, "", None));
+        }
+    }
+
+    fn forward_clipboard_event(&mut self, generation: u64, event: ClipboardEvent) {
+        let active_generation = match &self.state {
+            State::Active(active) => Some(active.generation),
+            _ => None,
+        };
+        if !clipboard_event_is_current(active_generation, self.session_generation, generation) {
             return;
         }
-        if let State::Active(active) = &mut self.state {
-            if enabled && active.clipboard.is_none() {
-                let generation = self.session_generation;
-                active.clipboard = Some(clipboard::start(
-                    active.session.clone(),
-                    self.config.paths().clipboard.clone(),
-                    self.clip_evt_tx.clone(),
-                    generation,
-                    self.clip_sig_tx.clone(),
-                ));
-            } else if !enabled {
-                if let Some(handle) = active.clipboard.take() {
-                    tokio::spawn(async move {
-                        handle.stop().await;
-                    });
-                }
-            }
-        }
-        self.emit("clipboard_state", json!({ "enabled": enabled }));
-    }
-
-    fn cancel_clipboard(&self) {
-        if let State::Active(active) = &self.state {
-            if let Some(handle) = &active.clipboard {
-                handle.cancel();
-            }
-        }
-    }
-
-    fn forward_clipboard_event(&mut self, event: ClipboardEvent) {
         if let State::Active(active) = &self.state {
             if let Ok(mut awake) = active.awake.lock() {
                 match &event {
@@ -1398,26 +2019,76 @@ impl Engine {
         if let State::Active(active) = state {
             teardown(*active).await;
         }
-        self.drain_media_events();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.invalidate_cable_probe();
+        self.close_cable_modal();
+        self.drain_stale_events();
         self.schedule_reconnect();
     }
 
     // ---- cable -----------------------------------------------------------
 
-    fn on_wizard_open(&mut self) {
+    fn on_wizard_open(&mut self, id: u64) {
+        if id != self.wizard_id {
+            // A new wizard instance supersedes any task still running for the
+            // previous one; its late completion must not land in this wizard.
+            self.cancel_wizard_tasks();
+        }
+        self.wizard_id = id;
         self.wizard_active = true;
+        self.invalidate_cable_probe();
         // Re-arm cable detection after the wizard closes so a cable still
         // attached at that point prompts once, not never.
         self.cable_present = false;
-        if self.cable_modal_open {
-            self.cable_modal_open = false;
-            self.emit("cable_gone", json!({}));
-        }
+        self.close_cable_modal();
     }
 
     fn on_wizard_close(&mut self) {
         self.wizard_active = false;
+        self.invalidate_cable_probe();
         self.cable_present = false;
+        self.close_cable_modal();
+        // A closed wizard must not become ready or finish pairing in the
+        // background. Invalidate any in-flight prepare/pair task so its late
+        // completion cannot arm readiness or save pairing records after the
+        // user walked away; the next open starts from a clean check.
+        self.cancel_wizard_tasks();
+    }
+
+    /// Cancels in-flight pairing and readiness tasks and bumps both epochs so
+    /// their results are dropped. Used when the wizard closes or is replaced
+    /// by a new instance.
+    fn cancel_wizard_tasks(&mut self) {
+        if self.prepare_running {
+            self.prepare_running = false;
+            self.wizard_ready = false;
+            self.prepare_cancel.store(true, Ordering::Relaxed);
+            self.prepare_cancel = Arc::new(AtomicBool::new(false));
+            if let Some(task) = self.prepare_task.take() {
+                task.abort();
+            }
+            self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+        }
+        if self.pair_running {
+            self.pair_cancel.store(true, Ordering::Relaxed);
+            self.pair_cancel = Arc::new(AtomicBool::new(false));
+            if let Some(task) = self.pair_task.take() {
+                task.abort();
+            }
+            self.pair_epoch = self.pair_epoch.wrapping_add(1);
+            self.pair_running = false;
+            self.wizard_paired = false;
+        }
+    }
+
+    /// Invalidates any in-flight cable probe and re-arms detection for the new
+    /// state. Called whenever the modal context changes.
+    fn invalidate_cable_probe(&mut self) {
+        self.cable_epoch = self.cable_epoch.wrapping_add(1);
+        self.cable_probe_running = false;
+    }
+
+    fn close_cable_modal(&mut self) {
         if self.cable_modal_open {
             self.cable_modal_open = false;
             self.emit("cable_gone", json!({}));
@@ -1425,15 +2096,16 @@ impl Engine {
     }
 
     async fn poll_cable(&mut self) {
-        if self.wizard_active {
-            if self.cable_modal_open {
-                self.cable_modal_open = false;
-                self.emit("cable_gone", json!({}));
-            }
+        if self.wizard_active || self.pair_running {
+            self.close_cable_modal();
             return;
         }
         let settings = self.config.get();
         if settings.udid.is_empty() || !settings.wizard_done {
+            // A cleared/re-paired config must not leave a stale cable prompt
+            // covering the fresh wizard.
+            self.cable_present = false;
+            self.close_cable_modal();
             return;
         }
         let transport = match &self.state {
@@ -1442,41 +2114,102 @@ impl Engine {
             // connect task is already choosing USB first when the cable is
             // attached, and prompting here would leave the modal covering a
             // live USB session once the transport settles.
-            State::Connecting { .. } => return,
+            State::Connecting { .. } => {
+                self.close_cable_modal();
+                return;
+            }
             State::Idle => None,
         };
         if transport == Some(Transport::Usb) {
             // The live tunnel already runs over the cable. Dismiss a prompt
             // opened before the transport settled.
             self.cable_present = true;
-            if self.cable_modal_open {
-                self.cable_modal_open = false;
-                self.emit("cable_gone", json!({}));
-            }
+            self.close_cable_modal();
             return;
         }
-        let present = usb::usb_present(&settings.udid).await;
-        if present {
-            if !self.cable_present && !self.cable_modal_open {
-                self.cable_modal_open = true;
-                self.emit(
-                    "cable_detected",
-                    json!({ "udid": settings.udid, "name": settings.device_name }),
-                );
+        // The USB probe is spawned instead of awaited inline: the engine loop
+        // must keep processing commands/events while usbmuxd is queried, and
+        // the reply is revalidated against the epoch/session before use.
+        if self.cable_probe_running {
+            return;
+        }
+        let udid = settings.udid.clone();
+        let generation = self.session_generation;
+        let epoch = self.cable_epoch;
+        self.cable_probe_id = self.cable_probe_id.wrapping_add(1);
+        let id = self.cable_probe_id;
+        self.cable_probe_running = true;
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let present = usb::usb_present(&udid).await;
+            let _ = internal.send(Internal::CableProbe {
+                id,
+                epoch,
+                generation,
+                udid,
+                present,
+            });
+        });
+    }
+
+    fn apply_cable_probe(&mut self, epoch: u64, generation: u64, udid: &str, present: bool) {
+        // Revalidate after the await: the wizard may have opened, the pairing
+        // may have been wiped, or the transport may have settled to USB while
+        // the probe was in flight. Stale states must not open or close modals.
+        let settings_now = self.config.get();
+        let (connecting, transport_now) = match &self.state {
+            State::Active(a) => (false, Some(a.transport)),
+            State::Connecting { .. } => (true, None),
+            State::Idle => (false, None),
+        };
+        let action = cable_probe_action(
+            epoch == self.cable_epoch,
+            generation == self.session_generation,
+            self.wizard_active,
+            self.pair_running,
+            settings_now.udid == udid && settings_now.wizard_done,
+            connecting,
+            transport_now,
+            present,
+        );
+        match action {
+            CableProbeAction::Ignore => {}
+            CableProbeAction::UsbActive => {
+                self.cable_present = true;
+                self.close_cable_modal();
             }
-            self.cable_present = true;
-        } else {
-            self.cable_present = false;
-            if self.cable_modal_open {
-                self.cable_modal_open = false;
-                self.emit("cable_gone", json!({}));
+            CableProbeAction::Present => {
+                if !self.cable_present && !self.cable_modal_open {
+                    self.cable_modal_open = true;
+                    self.emit(
+                        "cable_detected",
+                        json!({ "udid": udid, "name": settings_now.device_name }),
+                    );
+                }
+                self.cable_present = true;
+            }
+            CableProbeAction::Absent => {
+                self.cable_present = false;
+                self.close_cable_modal();
             }
         }
     }
 
     async fn cable_choice(&mut self, action: &str) {
+        // A delayed click must not tear down a live session after the modal
+        // was dismissed (cable unplugged, wizard opened, disconnect).
+        if !self.cable_modal_open || self.wizard_active {
+            return;
+        }
+        self.invalidate_cable_probe();
         match action {
             "usb" => {
+                // A pairing owns the USB link; a delayed "usb" click must not
+                // tear down or reconnect over it. Repair below still cancels
+                // the pairing and wipes, which is its purpose.
+                if self.pair_running {
+                    return;
+                }
                 self.cable_modal_open = false;
                 let settings = self.config.get();
                 if settings.udid.is_empty() {
@@ -1499,13 +2232,19 @@ impl Engine {
                 };
                 let pair_record = secrets.pair_record().unwrap_or_default();
                 self.reconnect_at = None;
+                self.connect_cancel.store(true, Ordering::Relaxed);
+                self.connect_epoch = self.connect_epoch.wrapping_add(1);
+                let epoch = self.connect_epoch;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.connect_cancel = cancel.clone();
                 let state = std::mem::replace(&mut self.state, State::Idle);
                 match state {
                     State::Connecting { task } => task.abort(),
                     State::Active(active) => teardown(*active).await,
                     State::Idle => {}
                 }
-                self.drain_media_events();
+                self.session_generation = self.session_generation.wrapping_add(1);
+                self.drain_stale_events();
                 self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
                 self.emit(
                     "status",
@@ -1524,15 +2263,31 @@ impl Engine {
                 let internal = self.internal_tx.clone();
                 let emit = self.emit.clone();
                 let task = tokio::spawn(async move {
-                    let progress = status_progress(emit.clone());
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    let progress = status_progress_cancellable(emit.clone(), cancel.clone());
+                    if cancelled() {
+                        return;
+                    }
                     let result = match ctx.connect(Transport::Usb).await {
-                        Ok(session) => {
-                            prepare_session(session, Transport::Usb, &ctx, &ddi_root, &progress)
-                                .await
+                        Ok(session) if !cancelled() => {
+                            prepare_session(
+                                session,
+                                Transport::Usb,
+                                &ctx,
+                                &ddi_root,
+                                &progress,
+                                &cancel,
+                            )
+                            .await
                         }
+                        Ok(_) => return,
                         Err(e) => Err(e),
                     };
+                    if cancelled() {
+                        return;
+                    }
                     let _ = internal.send(Internal::ConnectDone {
+                        epoch,
                         transport: Transport::Usb,
                         result,
                     });
@@ -1540,7 +2295,8 @@ impl Engine {
                 self.state = State::Connecting { task };
             }
             "repair" => {
-                self.cable_modal_open = false;
+                // Keep wipe_and_restart_wizard responsible for closing the
+                // modal and notifying the UI; it clears cable state itself.
                 self.wipe_and_restart_wizard().await;
             }
             _ => {}
@@ -1557,14 +2313,28 @@ impl Engine {
         // now stale and its completion is dropped instead of repopulating the
         // freshly wiped data/.
         self.pair_cancel.store(true, Ordering::Relaxed);
+        if let Some(task) = self.pair_task.take() {
+            task.abort();
+        }
         self.pair_epoch = self.pair_epoch.wrapping_add(1);
         self.pair_running = false;
         self.prepare_running = false;
+        self.prepare_cancel.store(true, Ordering::Relaxed);
+        self.prepare_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(task) = self.prepare_task.take() {
+            task.abort();
+        }
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+        self.connect_cancel.store(true, Ordering::Relaxed);
+        self.connect_epoch = self.connect_epoch.wrapping_add(1);
+        self.usb_scan_epoch = self.usb_scan_epoch.wrapping_add(1);
+        self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
         self.wizard_paired = false;
         self.wizard_ready = false;
+        let cable_was_open = self.cable_modal_open;
         self.cable_modal_open = false;
         self.cable_present = false;
+        self.invalidate_cable_probe();
         self.wizard_active = true;
         self.reconnect_at = None;
         self.backoff_attempt = 0;
@@ -1574,7 +2344,11 @@ impl Engine {
             State::Active(active) => teardown(*active).await,
             State::Idle => {}
         }
-        self.drain_media_events();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.drain_stale_events();
+        if cable_was_open {
+            self.emit("cable_gone", json!({}));
+        }
         self.emit("media_state", json!({ "running": false, "reason": "disconnected" }));
         self.emit(
             "disconnected",
@@ -1607,57 +2381,66 @@ impl Engine {
 
     async fn handle_internal(&mut self, event: Internal) {
         match event {
-            Internal::ConnectDone { transport, result } => match result {
-                Ok(session) => {
-                    self.reconnect_at = None;
-                    match self.start_active(session, transport).await {
-                        Ok(()) => {}
-                        Err(e) => {
-                            tracing::warn!("sesi aktif gagal dimulai lewat {}: {e}", transport.label());
-                            self.emit("connection_error", json!({ "message": e }));
-                            self.emit("media_state", json!({ "running": false, "reason": "error" }));
-                            self.state = State::Idle;
-                            self.schedule_reconnect();
+            Internal::ConnectDone {
+                epoch,
+                transport,
+                result,
+            } => {
+                if epoch != self.connect_epoch || !matches!(self.state, State::Connecting { .. }) {
+                    return;
+                }
+                match result {
+                    Ok(session) => {
+                        self.reconnect_at = None;
+                        match self.start_active(session, transport).await {
+                            Ok(()) => {}
+                            Err(e) => {
+                                tracing::warn!("sesi aktif gagal dimulai lewat {}: {e}", transport.label());
+                                self.emit("connection_error", json!({ "message": e }));
+                                self.emit("media_state", json!({ "running": false, "reason": "error" }));
+                                self.state = State::Idle;
+                                self.schedule_reconnect();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("koneksi gagal: {}", e.message);
+                        self.state = State::Idle;
+                        self.emit("connection_error", json!({ "message": e.message }));
+                        match e.kind {
+                            ConnectFailure::Transient => self.schedule_reconnect(),
+                            ConnectFailure::PairingRejected => {
+                                // The device does not accept the stored pairing
+                                // records; backoff retries would loop forever.
+                                self.reconnect_at = None;
+                                self.backoff_attempt = 0;
+                                self.emit(
+                                    "status",
+                                    json!({ "phase": "idle", "message": "Pairing ditolak iPhone. Pasangkan ulang lewat USB (colokkan kabel lalu pilih Pairing ulang)." }),
+                                );
+                                self.emit(
+                                    "media_state",
+                                    json!({ "running": false, "reason": "disconnected" }),
+                                );
+                            }
+                            ConnectFailure::NotReady => {
+                                // Developer Mode / DDI / iOS state cannot change by
+                                // retrying on a timer; wait for the user.
+                                self.reconnect_at = None;
+                                self.backoff_attempt = 0;
+                                self.emit(
+                                    "status",
+                                    json!({ "phase": "idle", "message": "iPhone belum siap untuk remote. Aktifkan Developer Mode di iPhone lalu tekan Hubungkan." }),
+                                );
+                                self.emit(
+                                    "media_state",
+                                    json!({ "running": false, "reason": "disconnected" }),
+                                );
+                            }
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("koneksi gagal: {}", e.message);
-                    self.state = State::Idle;
-                    self.emit("connection_error", json!({ "message": e.message }));
-                    match e.kind {
-                        ConnectFailure::Transient => self.schedule_reconnect(),
-                        ConnectFailure::PairingRejected => {
-                            // The device does not accept the stored pairing
-                            // records; backoff retries would loop forever.
-                            self.reconnect_at = None;
-                            self.backoff_attempt = 0;
-                            self.emit(
-                                "status",
-                                json!({ "phase": "idle", "message": "Pairing ditolak iPhone. Pasangkan ulang lewat USB (colokkan kabel lalu pilih Pairing ulang)." }),
-                            );
-                            self.emit(
-                                "media_state",
-                                json!({ "running": false, "reason": "disconnected" }),
-                            );
-                        }
-                        ConnectFailure::NotReady => {
-                            // Developer Mode / DDI / iOS state cannot change by
-                            // retrying on a timer; wait for the user.
-                            self.reconnect_at = None;
-                            self.backoff_attempt = 0;
-                            self.emit(
-                                "status",
-                                json!({ "phase": "idle", "message": "iPhone belum siap untuk remote. Aktifkan Developer Mode di iPhone lalu tekan Hubungkan." }),
-                            );
-                            self.emit(
-                                "media_state",
-                                json!({ "running": false, "reason": "disconnected" }),
-                            );
-                        }
-                    }
-                }
-            },
+            }
             Internal::PairDone { epoch, result } => {
                 if epoch != self.pair_epoch {
                     // Result from a pairing discarded by a re-pair wipe or
@@ -1666,66 +2449,186 @@ impl Engine {
                     return;
                 }
                 self.pair_running = false;
+                self.pair_task = None;
                 if self.pair_cancel.load(Ordering::Relaxed) {
                     // The user cancelled while the pairing completed. Drop the
                     // result instead of saving records for a closed wizard.
-                    self.emit("pair_error", json!({ "message": "Pemasangan dibatalkan." }));
+                    self.emit_wizard("pair_error", json!({ "message": "Pemasangan dibatalkan." }));
                     return;
                 }
                 match result {
                     Ok(info) => {
-                        self.save_pairing(&info);
-                        let warnings =
-                            usb::pairing_warnings(info.developer_mode, info.product_version.as_deref());
-                        self.emit(
-                            "pair_done",
-                            json!({
-                                "purpose": "wizard",
-                                "udid": info.udid,
-                                "deviceName": info.device_name,
-                                "productType": info.product_type,
-                                "developerMode": info.developer_mode,
-                                "productVersion": info.product_version,
-                                "warnings": warnings,
-                            }),
-                        );
+                        self.record_pair_done(&info);
                         self.start_wizard_prepare();
                     }
                     Err(e) => {
-                        self.emit("pair_error", json!({ "message": e }));
+                        self.emit_wizard("pair_error", json!({ "message": e }));
                     }
                 }
             }
             Internal::WizardPrepareDone { epoch, result } => {
-                if epoch != self.prepare_epoch {
+                if epoch != self.prepare_epoch || self.prepare_cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 self.prepare_running = false;
+                self.prepare_task = None;
                 match result {
                     Ok(()) => {
                         self.wizard_ready = true;
-                        self.emit("wizard_ready", json!({}));
+                        self.emit_wizard("wizard_ready", json!({}));
                     }
                     Err(e) => {
                         self.wizard_ready = false;
-                        self.emit("wizard_prepare_error", json!({ "message": e.message }));
+                        self.emit_wizard("wizard_prepare_error", json!({ "message": e.message }));
                     }
                 }
             }
-            Internal::UsbList(result) => match result {
-                Ok(devices) => self.emit("usb_list", json!({ "devices": devices })),
-                Err(e) => self.emit("usb_error", json!({ "message": e })),
-            },
-            Internal::TailscaleList(result) => match result {
-                Ok(devices) => self.emit("tailscale_list", json!({ "devices": devices })),
-                Err(e) => self.emit("tailscale_error", json!({ "message": e })),
-            },
-            Internal::Notice { kind, message } => self.notice(kind, message),
+            Internal::UsbList { epoch, result } => {
+                if epoch != self.usb_scan_epoch {
+                    return;
+                }
+                match result {
+                    Ok(devices) => self.emit("usb_list", json!({ "devices": devices })),
+                    Err(e) => self.emit("usb_error", json!({ "message": e })),
+                }
+            }
+            Internal::TailscaleList { epoch, result } => {
+                if epoch != self.ts_scan_epoch {
+                    return;
+                }
+                match result {
+                    Ok(devices) => self.emit("tailscale_list", json!({ "devices": devices })),
+                    Err(e) => self.emit("tailscale_error", json!({ "message": e })),
+                }
+            }
+            Internal::HidNotice {
+                generation,
+                kind,
+                message,
+            } => {
+                if generation != self.session_generation
+                    || !matches!(&self.state, State::Active(a) if a.generation == generation)
+                {
+                    return;
+                }
+                self.notice(kind, message);
+            }
+            Internal::Upload {
+                generation,
+                upload_id,
+                message,
+            } => {
+                let active_generation = match &self.state {
+                    State::Active(active) => Some(active.generation),
+                    _ => None,
+                };
+                if !upload_event_is_current(active_generation, self.session_generation, generation) {
+                    return;
+                }
+                let out = {
+                    let State::Active(active) = &mut self.state else {
+                        return;
+                    };
+                    // Only the batch that currently owns the card may update
+                    // it; a cancelled/old task winding down is dropped.
+                    apply_upload_message(&mut active.active_upload, upload_id, message)
+                };
+                match out {
+                    UploadOut::Event {
+                        phase,
+                        done,
+                        total,
+                        name,
+                        error,
+                    } => self.emit(
+                        "upload",
+                        upload_payload(phase, done, total, &name, error.as_deref()),
+                    ),
+                    UploadOut::Notice(kind, message) => self.notice(kind, message),
+                    UploadOut::None => {}
+                }
+            }
+            Internal::CableProbe {
+                id,
+                epoch,
+                generation,
+                udid,
+                present,
+            } => {
+                if id == self.cable_probe_id {
+                    self.cable_probe_running = false;
+                }
+                self.apply_cable_probe(epoch, generation, &udid, present);
+            }
         }
     }
 }
 
-fn emit_upload(emit: &Emit, phase: &str, done: u64, total: u64, name: &str) {
+// Upload event fields mirror the wire/UI payload one-to-one; splitting them
+// into a struct only to satisfy the argument-count lint adds noise.
+#[allow(clippy::too_many_arguments)]
+fn send_upload_event(
+    internal: &UnboundedSender<Internal>,
+    generation: u64,
+    upload_id: u64,
+    phase: &'static str,
+    done: u64,
+    total: u64,
+    name: String,
+    error: Option<String>,
+) {
+    let _ = internal.send(Internal::Upload {
+        generation,
+        upload_id,
+        message: UploadMessage::Event {
+            phase,
+            done,
+            total,
+            name,
+            error,
+        },
+    });
+}
+
+fn send_upload_notice(
+    internal: &UnboundedSender<Internal>,
+    generation: u64,
+    upload_id: u64,
+    kind: &'static str,
+    message: String,
+) {
+    let _ = internal.send(Internal::Upload {
+        generation,
+        upload_id,
+        message: UploadMessage::Notice { kind, message },
+    });
+}
+
+/// Signals the engine that the batch exited so its id can be cleared even on
+/// early returns that never emit a terminal progress event.
+struct UploadFinished {
+    internal: UnboundedSender<Internal>,
+    generation: u64,
+    upload_id: u64,
+}
+
+impl Drop for UploadFinished {
+    fn drop(&mut self) {
+        let _ = self.internal.send(Internal::Upload {
+            generation: self.generation,
+            upload_id: self.upload_id,
+            message: UploadMessage::Finished,
+        });
+    }
+}
+
+fn upload_payload(
+    phase: &str,
+    done: u64,
+    total: u64,
+    name: &str,
+    error: Option<&str>,
+) -> Value {
     let pct = if total > 0 {
         ((done as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u64
     } else if phase == "done" {
@@ -1733,21 +2636,41 @@ fn emit_upload(emit: &Emit, phase: &str, done: u64, total: u64, name: &str) {
     } else {
         0
     };
-    emit(
-        "upload",
-        json!({
-            "phase": phase,
-            "done": done,
-            "total": total,
-            "pct": pct,
-            "name": name,
-        }),
-    );
+    let mut payload = json!({
+        "phase": phase,
+        "done": done,
+        "total": total,
+        "pct": pct,
+        "name": name,
+    });
+    if let Some(error) = error {
+        payload["error"] = json!(error);
+    }
+    payload
 }
 
 /// Finishing the wizard from the settings shortcuts only edits Tailscale /
 /// PIN / password while a live session is already running; that session must
 /// survive. Fresh onboarding or a newly paired device needs a fresh connect.
+/// Validates the single unlock credential field. Empty means "no password".
+/// A numeric-only value must be a 4–8 digit PIN; anything else is treated as
+/// a full password (spaces preserved, control characters rejected).
+fn validate_unlock_secret(secret: &str) -> Result<String, String> {
+    if secret.chars().any(char::is_control) {
+        return Err("PIN/password tidak boleh memuat karakter kontrol.".into());
+    }
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit())
+        && !(4..=8).contains(&trimmed.chars().count())
+    {
+        return Err("PIN angka harus 4-8 digit. Isi password lengkap untuk kunci lain.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn finish_keeps_active(was_done: bool, freshly_paired: bool, active: bool) -> bool {
     was_done && !freshly_paired && active
 }
@@ -1815,8 +2738,13 @@ fn not_ready_message(missing: &[&str], reason: &str) -> String {
 }
 
 /// Progress sink for connection attempts: the status bar behind the wizard.
-fn status_progress(emit: Emit) -> Progress {
+/// Suppressed once the attempt's cancel flag is set so a detached DDI helper
+/// cannot paint progress over the next connection or a reopened wizard.
+fn status_progress_cancellable(emit: Emit, cancel: Arc<AtomicBool>) -> Progress {
     Arc::new(move |message: &str| {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         emit(
             "status",
             json!({ "phase": "connecting", "message": message }),
@@ -1828,6 +2756,7 @@ fn status_progress(emit: Emit) -> Progress {
 /// presses "Periksa & siapkan iPhone": Developer Mode must be on, the DDI must
 /// install from the embedded assets, and a fresh tunnel must advertise every
 /// CoreDevice service.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_wizard_device(
     udid: &str,
     host_id: &str,
@@ -1836,11 +2765,18 @@ async fn prepare_wizard_device(
     ddi_root: &Path,
     config: &Arc<ConfigStore>,
     progress: &Progress,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), ConnectError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ConnectError::transient("Pemeriksaan dibatalkan."));
+    }
     progress("Memeriksa status Developer Mode di iPhone...");
     let state = usb::device_state(udid, pair_record)
         .await
         .map_err(ConnectError::transient)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ConnectError::transient("Pemeriksaan dibatalkan."));
+    }
     let major = state
         .product_version
         .as_deref()
@@ -1873,6 +2809,9 @@ async fn prepare_wizard_device(
             "Koneksi USB ke iPhone gagal: {e}. Pastikan layar terbuka dan kabel terpasang, lalu periksa lagi."
         ))
     })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ConnectError::transient("Pemeriksaan dibatalkan."));
+    }
     let ctx = ReconnectCtx {
         udid: udid.to_string(),
         host_id: host_id.to_string(),
@@ -1881,7 +2820,10 @@ async fn prepare_wizard_device(
         tailscale_ip: None,
         config: config.clone(),
     };
-    prepare_session(session, Transport::Usb, &ctx, ddi_root, progress).await?;
+    prepare_session(session, Transport::Usb, &ctx, ddi_root, progress, cancel).await?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ConnectError::transient("Pemeriksaan dibatalkan."));
+    }
     progress("Semua layanan remote siap.");
     Ok(())
 }
@@ -1896,7 +2838,15 @@ async fn prepare_session(
     ctx: &ReconnectCtx,
     ddi_root: &Path,
     progress: &Progress,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Session, ConnectError> {
+    let check_cancel = || -> Result<(), ConnectError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ConnectError::transient("Koneksi dibatalkan."));
+        }
+        Ok(())
+    };
+    check_cancel()?;
     let missing = session.missing_core_services();
     if missing.is_empty() {
         return Ok(session);
@@ -1909,17 +2859,29 @@ async fn prepare_session(
         )));
     }
     progress("Menyiapkan Developer Disk Image di iPhone...");
-    ensure_ddi(session.clone(), ddi_root.to_path_buf(), false, progress.clone())
-        .await
-        .map_err(|e| {
+    ensure_ddi(
+        session.clone(),
+        ddi_root.to_path_buf(),
+        false,
+        progress.clone(),
+        cancel.clone(),
+    )
+    .await
+    .map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            ConnectError::transient("Koneksi dibatalkan.")
+        } else {
             ConnectError::not_ready(not_ready_message(
                 &missing,
                 &format!("Developer Disk Image gagal dipasang: {e}"),
             ))
-        })?;
+        }
+    })?;
+    check_cancel()?;
     drop(session);
     progress("Menyambung ulang setelah Developer Disk Image terpasang...");
     let session = ctx.reconnect(transport).await?;
+    check_cancel()?;
     let missing = session.missing_core_services();
     if missing.is_empty() {
         return Ok(session);
@@ -1937,17 +2899,29 @@ async fn prepare_session(
     // Installed but not mounted (e.g. after an image-mounter unmount): replace
     // it once before giving up. Reference: cryptexd auto_install_ddi.
     progress("Memasang ulang Developer Disk Image yang tidak termuat...");
-    ensure_ddi(session.clone(), ddi_root.to_path_buf(), true, progress.clone())
-        .await
-        .map_err(|e| {
+    ensure_ddi(
+        session.clone(),
+        ddi_root.to_path_buf(),
+        true,
+        progress.clone(),
+        cancel.clone(),
+    )
+    .await
+    .map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            ConnectError::transient("Koneksi dibatalkan.")
+        } else {
             ConnectError::not_ready(not_ready_message(
                 &missing,
                 &format!("Developer Disk Image gagal dipasang ulang: {e}"),
             ))
-        })?;
+        }
+    })?;
+    check_cancel()?;
     drop(session);
     progress("Menyambung ulang setelah pemasangan ulang Developer Disk Image...");
     let session = ctx.reconnect(transport).await?;
+    check_cancel()?;
     let missing = session.missing_core_services();
     if missing.is_empty() {
         return Ok(session);
@@ -1967,30 +2941,60 @@ async fn ensure_ddi(
     ddi_root: PathBuf,
     replace: bool,
     progress: Progress,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Pemasangan DDI dibatalkan.".to_string());
+    }
+    let helper_cancel = cancel.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if helper_cancel.load(Ordering::Relaxed) {
+            return Err("Pemasangan DDI dibatalkan.".to_string());
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("runtime DDI gagal dibuat: {e}"))?;
-        runtime.block_on(ddi::ensure(&session, &ddi_root, replace, progress.as_ref()))
+        let inner = runtime.block_on(ddi::ensure(
+            &session,
+            &ddi_root,
+            replace,
+            progress.as_ref(),
+            &helper_cancel,
+        ));
+        if helper_cancel.load(Ordering::Relaxed) {
+            return Err("Pemasangan DDI dibatalkan.".to_string());
+        }
+        inner
     })
     .await
-    .map_err(|e| format!("tugas pemasangan DDI gagal: {e}"))?
+    .map_err(|e| format!("tugas pemasangan DDI gagal: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Pemasangan DDI dibatalkan.".to_string());
+    }
+    result
 }
 
-/// Stops a session in a fixed order: cancel the clipboard transfer, clear the
-/// temporary keep-awake window, ask Indigo to press Lock, then stop media.
-/// The lock is best effort because the phone may already be unreachable; the
-/// timeouts keep user-visible disconnect and app close bounded.
+/// Stops a session in a fixed order: signal transfer/wake cancellation, clear
+/// the temporary keep-awake window, press Lock, then stop media. The lock is
+/// best effort because the phone may already be unreachable; the timeouts
+/// keep user-visible disconnect and app close bounded.
 async fn teardown(active: Active) {
     let Active {
         clipboard,
         hid,
         media,
         awake,
+        active_upload,
+        wake_task,
         ..
     } = active;
+    if let Some(upload) = active_upload {
+        upload.cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(task) = wake_task {
+        task.abort();
+    }
     clear_awake(&awake);
     if let Some(clip) = clipboard {
         clip.stop().await;
@@ -1999,6 +3003,28 @@ async fn teardown(active: Active) {
     if let Some(media) = media {
         media.stop().await;
     }
+}
+
+/// Only events from the live session generation may reach the UI. The
+/// clipboard task is stopped on teardown, but an event already buffered in the
+/// channel must never leak into the next session.
+fn clipboard_event_is_current(
+    active_generation: Option<u64>,
+    session_generation: u64,
+    generation: u64,
+) -> bool {
+    active_generation == Some(generation) && session_generation == generation
+}
+
+/// Stored unlock secret for startup automation, or an empty string when the
+/// device has no PIN/password configured so wake/click and level floors still
+/// run.
+fn startup_secret(vault: &Vault) -> String {
+    vault
+        .load()
+        .ok()
+        .and_then(|s| s.unlock_secret().map(str::to_string))
+        .unwrap_or_default()
 }
 
 fn clear_awake(awake: &Arc<Mutex<SyncAwake>>) {
@@ -2063,6 +3089,7 @@ async fn hid_worker(
     mut rx: UnboundedReceiver<HidJob>,
     internal: UnboundedSender<Internal>,
     awake: Arc<Mutex<SyncAwake>>,
+    generation: u64,
 ) {
     let mut hid: Option<Hid> = None;
     let mut retry_at: Option<Instant> = None;
@@ -2138,7 +3165,11 @@ async fn hid_worker(
                 }
                 Err(e) => {
                     retry_at = Some(Instant::now() + HID_RECONNECT_BACKOFF);
-                    let _ = internal.send(Internal::Notice { kind: "error", message: e });
+                    let _ = internal.send(Internal::HidNotice {
+                        generation,
+                        kind: "error",
+                        message: e,
+                    });
                     continue;
                 }
             }
@@ -2164,20 +3195,28 @@ async fn hid_worker(
                 h.press_combo(&modifiers, &name).await.map(|_| None)
             }
             HidJob::Button(name) => h.press_button(&name).await.map(|_| None),
-            HidJob::Unlock { secret } => h.unlock(&secret).await.map(Some),
-            HidJob::Startup { secret } => h.startup_setup(&secret).await.map(Some),
+            HidJob::Unlock { secret } => h.unlock(&secret).await.map(|_| None),
+            HidJob::Startup { secret } => h.startup_setup(&secret).await.map(|_| None),
             HidJob::Lock { .. } => Ok(None),
         };
         match result {
             Ok(Some(message)) => {
-                let _ = internal.send(Internal::Notice { kind: "success", message });
+                let _ = internal.send(Internal::HidNotice {
+                    generation,
+                    kind: "success",
+                    message,
+                });
             }
             Ok(None) => {}
             Err(e) => {
                 // Drop the Indigo connection so the next job reconnects; the
                 // device auth-gates HID on the live media stream.
                 hid = None;
-                let _ = internal.send(Internal::Notice { kind: "error", message: e });
+                let _ = internal.send(Internal::HidNotice {
+                    generation,
+                    kind: "error",
+                    message: e,
+                });
             }
         }
     }
@@ -2189,27 +3228,28 @@ mod tests {
 
     #[test]
     fn command_json_uses_cmd_tag_and_camel_fields() {
-        let c: Command = serde_json::from_str(r#"{"cmd":"finish_wizard","tailscaleHost":"h","pin":"1234"}"#).unwrap();
+        let c: Command =
+            serde_json::from_str(r#"{"cmd":"finish_wizard","tailscaleHost":"h","secret":"1234"}"#).unwrap();
         match c {
             Command::FinishWizard {
                 tailscale_host,
-                pin,
-                password,
+                secret,
                 tailscale_ip,
                 tailscale_name,
             } => {
                 assert_eq!(tailscale_host, "h");
-                assert_eq!(pin, "1234");
-                assert!(password.is_empty());
+                assert_eq!(secret, "1234");
                 assert!(tailscale_ip.is_empty());
                 assert!(tailscale_name.is_empty());
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let c: Command = serde_json::from_str(r#"{"cmd":"set_unlock_secret","secret":"hunter2"}"#).unwrap();
+        assert!(matches!(c, Command::SetUnlockSecret { secret } if secret == "hunter2"));
         let c: Command = serde_json::from_str(r#"{"cmd":"repair"}"#).unwrap();
         assert!(matches!(c, Command::Repair));
         let c: Command = serde_json::from_str(r#"{"cmd":"wizard_open"}"#).unwrap();
-        assert!(matches!(c, Command::WizardOpen));
+        assert!(matches!(c, Command::WizardOpen { id: 0 }));
         let c: Command = serde_json::from_str(r#"{"cmd":"wizard_close"}"#).unwrap();
         assert!(matches!(c, Command::WizardClose));
         let c: Command = serde_json::from_str(r#"{"cmd":"remote_pointer","action":"down","x":0.5,"y":0.25}"#).unwrap();
@@ -2463,7 +3503,10 @@ mod tests {
         assert_eq!(engine.pair_epoch, 1);
         assert!(!engine.wizard_ready);
         assert!(!engine.prepare_running);
-        assert!(engine.wizard_paired);
+        assert!(
+            !engine.wizard_paired,
+            "fresh pairing only counts once PairDone succeeds"
+        );
         assert!(engine.pair_running);
         let first_cancel = engine.pair_cancel.clone();
         assert!(!first_cancel.load(Ordering::Relaxed));
@@ -2511,6 +3554,7 @@ mod tests {
         engine.wizard_paired = true;
         engine.wizard_ready = true;
         engine.prepare_running = true;
+        engine.cable_modal_open = true;
 
         engine
             .handle_command(Command::CableChoice {
@@ -2594,6 +3638,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_connect_done_is_dropped_by_epoch() {
+        let dir = scratch("stale-connect");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        let task = tokio::spawn(async {});
+        engine.state = State::Connecting { task };
+        engine.connect_epoch = 2;
+        engine
+            .handle_internal(Internal::ConnectDone {
+                epoch: 1,
+                transport: Transport::Wifi,
+                result: Err(ConnectError::transient("stale failure")),
+            })
+            .await;
+        assert!(matches!(engine.state, State::Connecting { .. }));
+        assert!(events.lock().unwrap().is_empty());
+        if let State::Connecting { task } = engine.state {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_scan_results_are_dropped_by_epoch() {
+        let dir = scratch("stale-scan");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.usb_scan_epoch = 2;
+        engine.ts_scan_epoch = 2;
+        engine
+            .handle_internal(Internal::UsbList {
+                epoch: 1,
+                result: Ok(Vec::new()),
+            })
+            .await;
+        engine
+            .handle_internal(Internal::TailscaleList {
+                epoch: 1,
+                result: Err("stale".into()),
+            })
+            .await;
+        assert!(events.lock().unwrap().is_empty());
+        engine
+            .handle_internal(Internal::UsbList {
+                epoch: 2,
+                result: Ok(Vec::new()),
+            })
+            .await;
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "usb_list");
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_session_notices_and_clipboard_events_are_dropped() {
+        let dir = scratch("stale-session");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.session_generation = 3;
+        engine
+            .handle_internal(Internal::HidNotice {
+                generation: 2,
+                kind: "error",
+                message: "old".into(),
+            })
+            .await;
+        engine.forward_clipboard_event(
+            2,
+            ClipboardEvent::Notice {
+                kind: "device_remote",
+                message: "old".into(),
+            },
+        );
+        assert!(events.lock().unwrap().is_empty());
+        assert!(clipboard_event_is_current(Some(3), 3, 3));
+        assert!(!clipboard_event_is_current(None, 3, 3));
+        assert!(!clipboard_event_is_current(Some(4), 3, 3));
+        assert!(!clipboard_event_is_current(Some(2), 3, 2));
+        // No active session at generation 3: a matching number must still
+        // not produce a notice.
+        engine
+            .handle_internal(Internal::HidNotice {
+                generation: 3,
+                kind: "error",
+                message: "current".into(),
+            })
+            .await;
+        assert!(events.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_media_stall_is_ignored() {
+        let dir = scratch("stale-stall");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.session_generation = 4;
+        engine.handle_media(MediaEvent::Stalled { generation: 3 }).await;
+        assert!(events.lock().unwrap().is_empty());
+        assert!(matches!(engine.state, State::Idle));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn wizard_open_suppresses_cable_poll_and_wizard_close_rearms() {
         let dir = scratch("wizard-cable");
         let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
@@ -2601,7 +3747,7 @@ mod tests {
         engine.cable_present = true;
         events.lock().unwrap().clear();
 
-        assert!(!engine.handle_command(Command::WizardOpen).await);
+        assert!(!engine.handle_command(Command::WizardOpen { id: 1 }).await);
         assert!(engine.wizard_active);
         assert!(!engine.cable_modal_open);
         assert!(!engine.cable_present);
@@ -2634,6 +3780,853 @@ mod tests {
         assert!(!engine.handle_command(Command::WizardClose).await);
         assert!(!engine.wizard_active);
         assert!(!engine.cable_present);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn active_upload(id: u64, cancel: &Arc<AtomicBool>) -> Option<ActiveUpload> {
+        Some(ActiveUpload {
+            id,
+            cancel: cancel.clone(),
+            done: 0,
+            total: 0,
+        })
+    }
+
+    #[test]
+    fn upload_batch_keeps_terminal_notice_and_drops_stale_ids() {
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let mut slot = active_upload(1, &cancel1);
+        assert!(upload_busy(&slot));
+
+        let out = apply_upload_message(
+            &mut slot,
+            1,
+            UploadMessage::Event {
+                phase: "done",
+                done: 10,
+                total: 10,
+                name: "a.bin".into(),
+                error: None,
+            },
+        );
+        assert!(matches!(out, UploadOut::Event { phase: "done", .. }));
+        // Terminal event frees the slot for a new batch immediately, but the
+        // id stays owned until `Finished` so the trailing notice lands.
+        assert!(!upload_busy(&slot));
+        assert_eq!(slot.as_ref().unwrap().id, 1);
+        assert_eq!(slot.as_ref().unwrap().done, 10);
+        assert_eq!(slot.as_ref().unwrap().total, 10);
+        assert!(cancel1.load(Ordering::Relaxed));
+        let out = apply_upload_message(
+            &mut slot,
+            1,
+            UploadMessage::Notice {
+                kind: "success",
+                message: "ok".into(),
+            },
+        );
+        assert!(matches!(out, UploadOut::Notice("success", msg) if msg == "ok"));
+
+        // A stale id (older task) cannot clear or mutate the current batch.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        slot = active_upload(2, &cancel2);
+        let out = apply_upload_message(&mut slot, 1, UploadMessage::Finished);
+        assert!(matches!(out, UploadOut::None));
+        assert_eq!(slot.as_ref().unwrap().id, 2);
+        let out = apply_upload_message(
+            &mut slot,
+            1,
+            UploadMessage::Notice {
+                kind: "error",
+                message: "old".into(),
+            },
+        );
+        assert!(matches!(out, UploadOut::None));
+        assert!(!cancel2.load(Ordering::Relaxed));
+        assert_eq!(slot.as_ref().unwrap().done, 0);
+
+        // Current batch's Finished clears the slot, and an old id's Finished
+        // arriving later is a no-op.
+        let out = apply_upload_message(&mut slot, 2, UploadMessage::Finished);
+        assert!(matches!(out, UploadOut::None));
+        assert!(slot.is_none());
+        let out = apply_upload_message(&mut slot, 2, UploadMessage::Finished);
+        assert!(matches!(out, UploadOut::None));
+    }
+
+    #[test]
+    fn cancel_active_upload_clears_id_and_marks_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut slot = active_upload(3, &cancel);
+        slot.as_mut().unwrap().done = 4;
+        slot.as_mut().unwrap().total = 8;
+        let progress = cancel_active_upload(&mut slot);
+        assert_eq!(progress, Some((4, 8)));
+        assert!(slot.is_none());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(cancel_active_upload(&mut slot), None);
+    }
+
+    #[test]
+    fn upload_event_requires_matching_session_and_active_generation() {
+        assert!(upload_event_is_current(Some(5), 5, 5));
+        assert!(!upload_event_is_current(None, 5, 5));
+        assert!(!upload_event_is_current(Some(5), 6, 5));
+        assert!(!upload_event_is_current(Some(5), 5, 4));
+    }
+
+    #[test]
+    fn upload_payload_computes_percentage_and_error() {
+        let p = upload_payload("progress", 5, 10, "a.bin", None);
+        assert_eq!(p["phase"], "progress");
+        assert_eq!(p["pct"], 50);
+        assert_eq!(p["name"], "a.bin");
+        assert!(p.get("error").is_none());
+        assert_eq!(upload_payload("done", 0, 0, "", None)["pct"], 100);
+        assert_eq!(upload_payload("cancelled", 0, 0, "", None)["pct"], 0);
+        let p = upload_payload("error", 1, 3, "x", Some("gagal"));
+        assert_eq!(p["pct"], 33);
+        assert_eq!(p["error"], "gagal");
+        // Out-of-range progress is clamped.
+        assert_eq!(upload_payload("progress", 20, 10, "", None)["pct"], 100);
+    }
+
+    #[test]
+    fn pair_progress_is_suppressed_once_cancelled() {
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit: Emit = Arc::new(move |name, payload| {
+            sink.lock().unwrap().push((name.to_string(), payload));
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        report_pair_progress(&emit, &cancel, 7, "trust", "Menunggu Trust");
+        assert_eq!(events.lock().unwrap().len(), 1);
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev[0].0, "pair_progress");
+            assert_eq!(ev[0].1["wizardId"], 7);
+            assert_eq!(ev[0].1["stage"], "trust");
+            assert_eq!(ev[0].1["message"], "Menunggu Trust");
+        }
+        cancel.store(true, Ordering::Relaxed);
+        report_pair_progress(&emit, &cancel, 7, "trust", "late");
+        assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn frame_still_timeout_ignores_same_frame_and_pc_input() {
+        let t0 = Instant::now();
+        let mut last_gen = 0;
+        let mut last_activity = t0;
+        let secs = |n: u64| t0 + Duration::from_secs(n);
+
+        // Same frame generation (no fresh frame) does not extend activity.
+        note_stream_activity(true, 0, &mut last_gen, &mut last_activity, false, secs(10));
+        assert_eq!(last_activity, t0);
+        // A fresh frame extends it.
+        note_stream_activity(true, 1, &mut last_gen, &mut last_activity, false, secs(20));
+        assert_eq!(last_gen, 1);
+        assert_eq!(last_activity, secs(20));
+        // Same fresh frame again without new frame keeps the old timestamp.
+        note_stream_activity(true, 1, &mut last_gen, &mut last_activity, false, secs(30));
+        assert_eq!(last_activity, secs(20));
+        // Active clipboard keep-awake extends even without a new frame.
+        note_stream_activity(true, 1, &mut last_gen, &mut last_activity, true, secs(35));
+        assert_eq!(last_activity, secs(35));
+        // Paused media (no stream) ignores frame counter changes.
+        note_stream_activity(false, 2, &mut last_gen, &mut last_activity, false, secs(40));
+        assert_eq!(last_activity, secs(35));
+        assert_eq!(last_gen, 1);
+
+        let base = secs(100);
+        assert!(!idle_timeout_expired(true, 60, base, base + Duration::from_secs(59)));
+        assert!(idle_timeout_expired(true, 60, base, base + Duration::from_secs(60)));
+        // 0 = always on; paused stream never times out.
+        assert!(!idle_timeout_expired(true, 0, base, base + Duration::from_secs(3600)));
+        assert!(!idle_timeout_expired(false, 60, base, base + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn cable_probe_action_rejects_stale_and_connecting_states() {
+        use CableProbeAction::*;
+        // (epoch_ok, generation_ok, wizard_active, pairing, settings_match, connecting, transport, present)
+        assert_eq!(cable_probe_action(false, true, false, false, true, false, None, true), Ignore);
+        assert_eq!(cable_probe_action(true, false, false, false, true, false, None, true), Ignore);
+        assert_eq!(cable_probe_action(true, true, true, false, true, false, None, true), Ignore);
+        assert_eq!(cable_probe_action(true, true, false, true, true, false, None, true), Ignore);
+        assert_eq!(cable_probe_action(true, true, false, false, false, false, None, true), Ignore);
+        assert_eq!(cable_probe_action(true, true, false, false, true, true, None, true), Ignore);
+        assert_eq!(
+            cable_probe_action(true, true, false, false, true, false, Some(Transport::Usb), false),
+            UsbActive
+        );
+        assert_eq!(
+            cable_probe_action(true, true, false, false, true, false, None, true),
+            Present
+        );
+        assert_eq!(
+            cable_probe_action(true, true, false, false, true, false, Some(Transport::Wifi), false),
+            Absent
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_cable_closes_modal_without_valid_config_or_while_connecting() {
+        let dir = scratch("poll-cable-guard");
+        let (mut engine, events, config, _vault) = engine_with_recording(&dir);
+        engine.cable_present = true;
+        engine.cable_modal_open = true;
+        // Empty udid / wizard not done: clear presence and close the stale
+        // prompt covering the fresh wizard.
+        engine.poll_cable().await;
+        assert!(!engine.cable_modal_open);
+        assert!(!engine.cable_present);
+        assert!(events.lock().unwrap().iter().any(|(n, _)| n == "cable_gone"));
+
+        events.lock().unwrap().clear();
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        engine.cable_present = true;
+        engine.cable_modal_open = true;
+        let task = tokio::spawn(async {});
+        engine.state = State::Connecting { task };
+        engine.poll_cable().await;
+        assert!(!engine.cable_modal_open);
+        assert!(engine.cable_present, "connecting must not clear presence");
+        assert!(events.lock().unwrap().iter().any(|(n, _)| n == "cable_gone"));
+        if let State::Connecting { task } = engine.state {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cable_probe_applies_only_current_context_and_suppresses_duplicates() {
+        let dir = scratch("cable-probe");
+        let (mut engine, events, config, _vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.device_name = "Widew".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        engine.session_generation = 5;
+        engine.cable_epoch = 2;
+
+        // Stale epoch, generation, wizard-active, wrong UDID: all ignored.
+        engine.apply_cable_probe(1, 5, "U1", true);
+        engine.apply_cable_probe(2, 4, "U1", true);
+        engine.wizard_active = true;
+        engine.apply_cable_probe(2, 5, "U1", true);
+        engine.wizard_active = false;
+        engine.apply_cable_probe(2, 5, "OTHER", true);
+        assert!(!engine.cable_present);
+        assert!(!engine.cable_modal_open);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Current probe opens the modal once.
+        engine.apply_cable_probe(2, 5, "U1", true);
+        assert!(engine.cable_present);
+        assert!(engine.cable_modal_open);
+        let detected = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == "cable_detected")
+            .count();
+        assert_eq!(detected, 1);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(n, _)| n == "cable_detected")
+                .unwrap()
+                .1["name"],
+            "Widew"
+        );
+
+        // A duplicate "present" reply while already known is not re-emitted.
+        engine.cable_modal_open = false;
+        engine.apply_cable_probe(2, 5, "U1", true);
+        assert!(!engine.cable_modal_open);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| n == "cable_detected")
+                .count(),
+            1
+        );
+
+        // Unplug closes the prompt and clears presence.
+        engine.cable_modal_open = true;
+        events.lock().unwrap().clear();
+        engine.apply_cable_probe(2, 5, "U1", false);
+        assert!(!engine.cable_present);
+        assert!(!engine.cable_modal_open);
+        assert!(events.lock().unwrap().iter().any(|(n, _)| n == "cable_gone"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_cable_probe_reply_does_not_clear_running_flag_early() {
+        let dir = scratch("cable-probe-id");
+        let (mut engine, events, config, _vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        engine.session_generation = 5;
+        engine.cable_epoch = 2;
+        engine.cable_probe_id = 7;
+        engine.cable_probe_running = true;
+
+        // Older probe id: must not clear the running flag or touch the modal
+        // (stale epoch too).
+        engine
+            .handle_internal(Internal::CableProbe {
+                id: 6,
+                epoch: 1,
+                generation: 5,
+                udid: "U1".into(),
+                present: true,
+            })
+            .await;
+        assert!(engine.cable_probe_running);
+        assert!(!engine.cable_modal_open);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Current probe id clears the flag and applies.
+        engine
+            .handle_internal(Internal::CableProbe {
+                id: 7,
+                epoch: 2,
+                generation: 5,
+                udid: "U1".into(),
+                present: true,
+            })
+            .await;
+        assert!(!engine.cable_probe_running);
+        assert!(engine.cable_modal_open);
+        assert!(engine.cable_present);
+        assert!(events.lock().unwrap().iter().any(|(n, _)| n == "cable_detected"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disconnect_emits_cable_gone_and_retains_presence() {
+        let dir = scratch("disconnect-cable");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.cable_present = true;
+        engine.cable_modal_open = true;
+        engine.session_generation = 4;
+        assert!(!engine.handle_command(Command::Disconnect).await);
+        assert!(!engine.cable_modal_open);
+        assert!(engine.cable_present, "manual disconnect keeps cable presence");
+        assert_eq!(engine.session_generation, 5);
+        let ev = events.lock().unwrap();
+        assert!(ev.iter().any(|(n, _)| n == "cable_gone"));
+        assert!(ev
+            .iter()
+            .any(|(n, p)| n == "disconnected" && p["reason"] == "Diputuskan oleh pengguna."));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cable_choice_requires_an_open_modal_and_closed_wizard() {
+        let dir = scratch("cable-choice-guard");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.cable_modal_open = false;
+        engine.wizard_active = false;
+        assert!(!engine
+            .handle_command(Command::CableChoice {
+                action: "usb".into(),
+            })
+            .await);
+        assert!(events.lock().unwrap().is_empty());
+
+        engine.cable_modal_open = true;
+        engine.wizard_active = true;
+        assert!(!engine
+            .handle_command(Command::CableChoice {
+                action: "usb".into(),
+            })
+            .await);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(engine.cable_modal_open, "guarded choice leaves state alone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn successful_pair_done_records_pairing_once() {
+        let dir = scratch("pair-done-ok");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        engine.wizard_paired = false;
+        engine.wizard_id = 11;
+        let info = paired_info();
+        engine.record_pair_done(&info);
+        assert!(engine.wizard_paired);
+        let settings = config.get();
+        assert_eq!(settings.udid, info.udid);
+        assert_eq!(settings.device_name, info.device_name);
+        assert_eq!(settings.product_type, info.product_type);
+        let secrets = vault.load().unwrap();
+        assert_eq!(secrets.pair_record().unwrap(), vec![1, 2, 3]);
+        assert_eq!(secrets.rp_pairing().unwrap(), vec![4, 5, 6]);
+        let ev = events.lock().unwrap();
+        let done = ev
+            .iter()
+            .find(|(n, _)| n == "pair_done")
+            .expect("pair_done event");
+        assert_eq!(done.1["udid"], info.udid);
+        assert_eq!(done.1["deviceName"], info.device_name);
+        assert_eq!(done.1["developerMode"], true);
+        assert_eq!(done.1["wizardId"], 11);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_secret_validation_accepts_empty_pin_and_password() {
+        assert_eq!(validate_unlock_secret("").unwrap(), "");
+        assert_eq!(validate_unlock_secret("   ").unwrap(), "");
+        assert_eq!(validate_unlock_secret("1234").unwrap(), "1234");
+        assert_eq!(validate_unlock_secret("12345678").unwrap(), "12345678");
+        assert_eq!(validate_unlock_secret(" 1234 ").unwrap(), "1234");
+        assert_eq!(validate_unlock_secret("hunter2").unwrap(), "hunter2");
+        assert_eq!(validate_unlock_secret("correct horse").unwrap(), "correct horse");
+        assert!(validate_unlock_secret("123").is_err());
+        assert!(validate_unlock_secret("123456789").is_err());
+        assert!(validate_unlock_secret("12\n34").is_err());
+        assert!(validate_unlock_secret("pass\tword").is_err());
+    }
+
+    #[tokio::test]
+    async fn set_unlock_secret_saves_single_credential_and_clears_legacy_fields() {
+        let dir = scratch("set-secret");
+        let (mut engine, events, _config, vault) = engine_with_recording(&dir);
+        use crate::vault::Secrets;
+        vault
+            .save(&Secrets {
+                pin: "0000".into(),
+                password: "legacy".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Invalid numeric PIN is rejected with an error notice, no save/emit.
+        assert!(!engine
+            .handle_command(Command::SetUnlockSecret {
+                secret: "12".into(),
+            })
+            .await);
+        assert_eq!(vault.load().unwrap().unlock_secret(), Some("legacy"));
+        {
+            let ev = events.lock().unwrap();
+            assert!(ev
+                .iter()
+                .any(|(n, p)| n == "notice" && p["kind"] == "error"));
+            assert!(!ev.iter().any(|(n, _)| n == "settings_updated"));
+        }
+
+        events.lock().unwrap().clear();
+        assert!(!engine
+            .handle_command(Command::SetUnlockSecret {
+                secret: "hunter2".into(),
+            })
+            .await);
+        let secrets = vault.load().unwrap();
+        assert_eq!(secrets.secret, "hunter2");
+        assert!(secrets.pin.is_empty());
+        assert!(secrets.password.is_empty());
+        assert_eq!(secrets.unlock_secret(), Some("hunter2"));
+        {
+            let ev = events.lock().unwrap();
+            let updated = ev
+                .iter()
+                .find(|(n, _)| n == "settings_updated")
+                .expect("settings_updated");
+            assert_eq!(updated.1["hasUnlock"], true);
+            assert_eq!(updated.1["unlockSecret"], "hunter2");
+        }
+
+        // Empty clears the credential and reports hasUnlock=false.
+        events.lock().unwrap().clear();
+        assert!(!engine
+            .handle_command(Command::SetUnlockSecret {
+                secret: String::new(),
+            })
+            .await);
+        assert_eq!(vault.load().unwrap().unlock_secret(), None);
+        {
+            let ev = events.lock().unwrap();
+            let updated = ev
+                .iter()
+                .find(|(n, _)| n == "settings_updated")
+                .expect("settings_updated");
+            assert_eq!(updated.1["hasUnlock"], false);
+            assert_eq!(updated.1["unlockSecret"], "");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wizard_close_preserves_ready_when_no_prepare_is_running() {
+        let dir = scratch("wizard-close-ready");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.wizard_ready = true;
+        engine.prepare_running = false;
+        engine.pair_epoch = 3;
+        engine.prepare_epoch = 5;
+        engine.wizard_paired = true;
+        assert!(!engine.handle_command(Command::WizardClose).await);
+        assert!(engine.wizard_ready, "idle ready flag survives close");
+        assert!(engine.wizard_paired);
+        assert_eq!(engine.pair_epoch, 3);
+        assert_eq!(engine.prepare_epoch, 5);
+        assert!(events.lock().unwrap().is_empty());
+
+        // In-flight prepare/pair are invalidated and their epochs bumped.
+        engine.prepare_running = true;
+        engine.pair_running = true;
+        assert!(!engine.handle_command(Command::WizardClose).await);
+        assert!(!engine.prepare_running);
+        assert!(!engine.wizard_ready);
+        assert_eq!(engine.prepare_epoch, 6);
+        assert!(!engine.pair_running);
+        assert!(!engine.wizard_paired);
+        assert_eq!(engine.pair_epoch, 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wizard_close_aborts_inflight_pair_and_prepare_tasks() {
+        let dir = scratch("wizard-close-abort");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        let pair_ran = Arc::new(AtomicBool::new(false));
+        let same_pair = pair_ran.clone();
+        engine.pair_running = true;
+        engine.pair_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            same_pair.store(true, Ordering::Relaxed);
+        }));
+        let prepare_ran = Arc::new(AtomicBool::new(false));
+        let same_prepare = prepare_ran.clone();
+        engine.prepare_running = true;
+        engine.prepare_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            same_prepare.store(true, Ordering::Relaxed);
+        }));
+        assert!(!engine.handle_command(Command::WizardClose).await);
+        assert!(engine.pair_task.is_none());
+        assert!(engine.prepare_task.is_none());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!pair_ran.load(Ordering::Relaxed), "pair task was aborted");
+        assert!(!prepare_ran.load(Ordering::Relaxed), "prepare task was aborted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_secret_is_empty_without_credential_and_reads_stored_secret() {
+        use crate::vault::Secrets;
+        let dir = scratch("startup-secret");
+        let paths = crate::paths::AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths).unwrap();
+        assert_eq!(startup_secret(&vault), "");
+        vault
+            .save(&Secrets {
+                secret: "482913".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(startup_secret(&vault), "482913");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed() {
+        let dir = scratch("wizard-id");
+        let (mut engine, events, config, _vault) = engine_with_recording(&dir);
+        assert!(!engine.wizard_active);
+        // A FinishWizard that arrives after the wizard closed must not save
+        // anything or emit an error into the closed UI.
+        assert!(!engine
+            .handle_command(Command::FinishWizard {
+                tailscale_host: "peer".into(),
+                tailscale_name: "iPhone".into(),
+                tailscale_ip: "100.64.0.2".into(),
+                secret: "12".into(),
+            })
+            .await);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(!config.get().wizard_done);
+        assert!(config.get().tailscale_ip.is_empty());
+
+        engine.on_wizard_open(42);
+        assert!(engine.wizard_active);
+        assert_eq!(engine.wizard_id, 42);
+        assert!(!engine
+            .handle_command(Command::FinishWizard {
+                tailscale_host: "peer".into(),
+                tailscale_name: "iPhone".into(),
+                tailscale_ip: "100.64.0.2".into(),
+                secret: "12".into(),
+            })
+            .await);
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].0, "wizard_error");
+            assert_eq!(ev[0].1["wizardId"], 42);
+            assert_eq!(ev[0].1["field"], "secret");
+        }
+        assert!(!config.get().wizard_done);
+        events.lock().unwrap().clear();
+
+        engine.record_pair_done(&paired_info());
+        {
+            let ev = events.lock().unwrap();
+            let done = ev
+                .iter()
+                .find(|(n, _)| n == "pair_done")
+                .expect("pair_done");
+            assert_eq!(done.1["wizardId"], 42);
+        }
+        events.lock().unwrap().clear();
+
+        engine.prepare_running = true;
+        engine.prepare_epoch = 9;
+        engine
+            .handle_internal(Internal::WizardPrepareDone {
+                epoch: 9,
+                result: Ok(()),
+            })
+            .await;
+        assert!(engine.wizard_ready);
+        {
+            let ev = events.lock().unwrap();
+            let ready = ev
+                .iter()
+                .find(|(n, _)| n == "wizard_ready")
+                .expect("wizard_ready");
+            assert_eq!(ready.1["wizardId"], 42);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pair_clears_reconnect_timer_and_connect_refuses_while_pairing() {
+        let dir = scratch("pair-reconnect-guard");
+        let (mut engine, _events, config, _vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+
+        engine.pair_running = true;
+        engine.begin_connect();
+        assert!(
+            matches!(engine.state, State::Idle),
+            "connect must wait for the pairing to finish"
+        );
+        engine.manual_connect();
+        assert!(matches!(engine.state, State::Idle));
+        engine.reconnect_at = None;
+        engine.backoff_attempt = 0;
+        engine.schedule_reconnect();
+        assert!(
+            engine.reconnect_at.is_none(),
+            "reconnect timer must not arm while pairing"
+        );
+        assert_eq!(engine.backoff_attempt, 0);
+        engine.pair_running = false;
+
+        // A PairUsb that arrives while no wizard is open must be ignored and
+        // must not touch the reconnect timer or start a trust prompt.
+        engine.reconnect_at = Some(Instant::now() + Duration::from_secs(30));
+        engine.backoff_attempt = 4;
+        assert!(!engine
+            .handle_command(Command::PairUsb {
+                udid: Some("U1".into()),
+            })
+            .await);
+        assert!(!engine.pair_running);
+        assert_eq!(engine.pair_epoch, 0);
+        assert!(engine.reconnect_at.is_some());
+        assert_eq!(engine.backoff_attempt, 4);
+
+        // With the wizard open the same command clears the timer and starts.
+        assert!(!engine.handle_command(Command::WizardOpen { id: 1 }).await);
+        assert!(!engine
+            .handle_command(Command::PairUsb {
+                udid: Some("U1".into()),
+            })
+            .await);
+        assert!(engine.reconnect_at.is_none());
+        assert_eq!(engine.backoff_attempt, 0);
+        assert!(engine.pair_running);
+        assert_eq!(engine.pair_epoch, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reconnect_timer_holds_while_the_wizard_is_open() {
+        let dir = scratch("reconnect-wizard");
+        let (mut engine, _events, config, vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        vault
+            .save(&crate::vault::Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.reconnect_at = Some(Instant::now() - Duration::from_secs(1));
+
+        engine.wizard_active = true;
+        engine.manual_connect();
+        assert!(matches!(engine.state, State::Idle));
+        engine.tick().await;
+        assert!(
+            engine.reconnect_at.is_some(),
+            "timer stays armed while the wizard is open"
+        );
+        assert!(matches!(engine.state, State::Idle));
+
+        engine.wizard_active = false;
+        engine.tick().await;
+        assert!(engine.reconnect_at.is_none());
+        assert!(matches!(engine.state, State::Connecting { .. }));
+        if let State::Connecting { task } = engine.state {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_and_pairing_guards_block_stale_wizard_work() {
+        let dir = scratch("wizard-guards");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        vault
+            .save(&crate::vault::Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // PrepareDevice with the wizard closed is ignored (no error spam, no
+        // task started).
+        assert!(!engine.handle_command(Command::PrepareDevice).await);
+        assert!(!engine.prepare_running);
+        assert!(events.lock().unwrap().is_empty());
+
+        // While pairing runs, a PrepareDevice click cannot start the
+        // readiness gate over the half-written pairing.
+        engine.wizard_active = true;
+        engine.wizard_id = 3;
+        engine.pair_running = true;
+        assert!(!engine.handle_command(Command::PrepareDevice).await);
+        assert!(!engine.prepare_running);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Cable prompt/probe stay closed while pairing owns the USB link.
+        engine.cable_present = true;
+        engine.cable_modal_open = true;
+        engine.poll_cable().await;
+        assert!(!engine.cable_modal_open);
+        assert_eq!(engine.cable_probe_id, 0, "no probe spawned while pairing");
+        assert!(events.lock().unwrap().iter().any(|(n, _)| n == "cable_gone"));
+        engine.cable_modal_open = true;
+        events.lock().unwrap().clear();
+        engine
+            .handle_command(Command::CableChoice {
+                action: "repair".into(),
+            })
+            .await;
+        assert!(engine.cable_modal_open, "delayed choice ignored while pairing");
+        assert_eq!(engine.pair_epoch, 0);
+
+        // A new wizard instance cancels tasks left from the previous one and
+        // bumps their epochs so late completions cannot land.
+        let task = tokio::spawn(async {});
+        engine.pair_running = false;
+        engine.wizard_paired = true;
+        engine.pair_epoch = 5;
+        engine.pair_running = true;
+        engine.prepare_running = true;
+        engine.wizard_ready = true;
+        engine.prepare_epoch = 8;
+        engine.pair_task = Some(tokio::spawn(async {}));
+        engine.prepare_task = Some(tokio::spawn(async {}));
+        assert!(!engine.handle_command(Command::WizardOpen { id: 4 }).await);
+        assert_eq!(engine.wizard_id, 4);
+        assert_eq!(engine.pair_epoch, 6);
+        assert_eq!(engine.prepare_epoch, 9);
+        assert!(!engine.pair_running);
+        assert!(!engine.prepare_running);
+        assert!(!engine.wizard_paired);
+        assert!(!engine.wizard_ready);
+        assert!(engine.pair_task.is_none());
+        assert!(engine.prepare_task.is_none());
+        task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remember_wifi_ip_ignores_a_stale_host_after_repair() {
+        let dir = scratch("wifi-ip-stale");
+        let paths = crate::paths::AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let config = ConfigStore::open(paths).unwrap();
+        let old_host = config.get().host_id.clone();
+        let ctx = ReconnectCtx {
+            udid: "U1".into(),
+            host_id: old_host,
+            rp: vec![4, 5, 6],
+            pair_record: vec![1, 2, 3],
+            tailscale_ip: None,
+            config: config.clone(),
+        };
+        ctx.remember_wifi_ip("192.168.1.7".parse().unwrap());
+        assert_eq!(config.get().wifi_ip, "192.168.1.7");
+
+        // Re-pair swaps the host identity; a connect task from the old
+        // session finishing late must not restore the old phone's IP into
+        // the fresh data/ tree.
+        let fresh = config.reset().unwrap();
+        ctx.remember_wifi_ip("192.168.1.9".parse().unwrap());
+        assert!(config.get().wifi_ip.is_empty());
+        assert_eq!(config.get().host_id, fresh.host_id);
+
+        // IPv6 addresses are never persisted as the Wi-Fi hint.
+        let new_ctx = ReconnectCtx {
+            host_id: fresh.host_id.clone(),
+            ..ctx
+        };
+        new_ctx.remember_wifi_ip("fe80::1".parse().unwrap());
+        assert!(config.get().wifi_ip.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

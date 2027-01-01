@@ -29,6 +29,10 @@ const KEY_LEN: usize = 32;
 /// so moving the exe + data/ folder keeps every value readable on any PC.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Secrets {
+    /// Single unlock credential: a 4–8 digit PIN or a full password; empty
+    /// means no unlock credential is stored.
+    #[serde(default)]
+    pub secret: String,
     #[serde(default)]
     pub pin: String,
     #[serde(default)]
@@ -47,13 +51,22 @@ impl Secrets {
         decode_b64(&self.rp_pairing_b64)
     }
     pub fn unlock_secret(&self) -> Option<&str> {
-        if !self.password.is_empty() {
+        if !self.secret.is_empty() {
+            Some(&self.secret)
+        } else if !self.password.is_empty() {
             Some(&self.password)
         } else if !self.pin.is_empty() {
             Some(&self.pin)
         } else {
             None
         }
+    }
+
+    pub fn set_unlock_secret(&mut self, secret: &str) {
+        self.secret = secret.to_string();
+        // Clear legacy fields so a later read cannot pick an old credential.
+        self.pin.clear();
+        self.password.clear();
     }
 }
 
@@ -196,6 +209,7 @@ mod tests {
 
     fn sample() -> Secrets {
         Secrets {
+            secret: "123456".into(),
             pin: "123456".into(),
             password: "hunter2".into(),
             pair_record_b64: encode_b64(b"pair-record-bytes"),
@@ -215,6 +229,8 @@ mod tests {
         // Simulates moving exe + data/ to another PC: reopen from disk only.
         let reopened = Vault::open(paths).unwrap();
         let loaded = reopened.load().unwrap();
+        assert_eq!(loaded.secret, "123456");
+        assert_eq!(loaded.unlock_secret(), Some("123456"));
         assert_eq!(loaded.pin, "123456");
         assert_eq!(loaded.password, "hunter2");
         assert_eq!(decode_b64(&loaded.pair_record_b64).unwrap(), b"pair-record-bytes");

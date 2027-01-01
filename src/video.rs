@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 pub struct VideoBus {
     inner: Arc<Mutex<BusState>>,
     generation: Arc<AtomicU64>,
+    /// Advances only when a decoded frame is published. Display, rotation and
+    /// clear updates bump `generation` for the texture cache but must not be
+    /// mistaken for fresh video by the frame-still idle timer.
+    frame_generation: Arc<AtomicU64>,
 }
 
 struct BusState {
@@ -52,6 +56,7 @@ impl VideoBus {
                 display: None,
             })),
             generation: Arc::new(AtomicU64::new(0)),
+            frame_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -95,6 +100,7 @@ impl VideoBus {
                 generation,
             });
         }
+        self.frame_generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn snapshot(&self) -> VideoSnapshot {
@@ -112,6 +118,11 @@ impl VideoBus {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Counter that advances only when a decoded frame is published.
+    pub fn frame_generation(&self) -> u64 {
+        self.frame_generation.load(Ordering::Acquire)
     }
 
     /// Clears the frame and display geometry when a stream stops so a later
@@ -180,7 +191,16 @@ mod tests {
         bus.set_rotation(-90);
         assert_eq!(bus.snapshot().display.unwrap().rotation, -90);
         assert!(bus.generation() > frame.generation);
+        // Frame-still detection must ignore display/rotation/clear updates.
+        let frame_gen = bus.frame_generation();
+        assert_eq!(frame_gen, 1);
+        bus.set_display(1179, 2556, 0);
+        bus.set_rotation(0);
+        assert_eq!(bus.frame_generation(), frame_gen);
+        bus.publish_frame(2, 1, vec![128; 8]);
+        assert_eq!(bus.frame_generation(), frame_gen + 1);
         bus.clear();
+        assert_eq!(bus.frame_generation(), frame_gen + 1);
         let cleared = bus.snapshot();
         assert!(cleared.frame.is_none());
         assert!(cleared.display.is_none());

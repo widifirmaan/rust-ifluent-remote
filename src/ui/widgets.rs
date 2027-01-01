@@ -115,10 +115,24 @@ impl Renderer {
         let ctx = geo.ctx;
         let s = ctx.s;
         let landscape = pix.width() > pix.height();
-        let rail_x = if landscape { 2292.0 } else { 1020.0 };
+        // Half the original gap (portrait 42 -> 21, landscape 52 -> 26),
+        // anchored to the actual device stage right edge so the rail tracks
+        // the dynamic screen size.
+        let gap = if landscape { 26.0 } else { 21.0 };
+        let rail_x = geo.stage_x + geo.stage_w + gap;
         // The rail hangs from the top of the device stage instead of the
         // bottom, so the groups line up with the phone's top edge.
         let mut y = geo.stage_y;
+        // Unlock through brightness (and extra hardware buttons) follow the
+        // live stream and lock out while any modal owns the stage. Settings
+        // stays reachable unless the cable prompt is on top.
+        let controls = state.connected
+            && state.media_running
+            && !state.settings_open
+            && !state.cable_modal_open
+            && !state.wizard_open
+            && !state.confirm_open;
+        let settings_enabled = !state.cable_modal_open && !state.wizard_open && !state.confirm_open;
 
         let mut groups: Vec<Vec<RailItem>> = vec![vec![RailItem {
             symbol: "drag",
@@ -130,15 +144,15 @@ impl Renderer {
         if wizard {
             groups.push(vec![
                 RailItem {
-                    symbol: "minimize",
-                    action: HitAction::Minimize,
+                    symbol: "close",
+                    action: HitAction::WizardClose,
                     enabled: true,
                     alpha: 1.0,
                     flash: false,
                 },
                 RailItem {
-                    symbol: "close",
-                    action: HitAction::WizardClose,
+                    symbol: "minimize",
+                    action: HitAction::Minimize,
                     enabled: true,
                     alpha: 1.0,
                     flash: false,
@@ -147,15 +161,15 @@ impl Renderer {
         } else {
             groups.push(vec![
                 RailItem {
-                    symbol: "minimize",
-                    action: HitAction::Minimize,
+                    symbol: "close",
+                    action: HitAction::Close,
                     enabled: true,
                     alpha: 1.0,
                     flash: false,
                 },
                 RailItem {
-                    symbol: "close",
-                    action: HitAction::Close,
+                    symbol: "minimize",
+                    action: HitAction::Minimize,
                     enabled: true,
                     alpha: 1.0,
                     flash: false,
@@ -165,7 +179,7 @@ impl Renderer {
             let mut home = vec![RailItem {
                 symbol: "unlock",
                 action: HitAction::Unlock,
-                enabled: state.connected,
+                enabled: controls,
                 alpha: 1.0,
                 flash: flash_id == Some("unlock"),
             }];
@@ -176,7 +190,7 @@ impl Renderer {
                 let item = RailItem {
                     symbol: &b.symbol,
                     action: HitAction::RailButton(b.id.clone()),
-                    enabled: state.connected,
+                    enabled: controls,
                     alpha: 1.0,
                     flash: flash_id == Some(b.id.as_str()),
                 };
@@ -191,22 +205,13 @@ impl Renderer {
             groups.push(audio);
             groups.push(brightness);
             groups.push(extra);
-            groups.push(vec![
-                RailItem {
-                    symbol: "clip",
-                    action: HitAction::ClipToggle,
-                    enabled: true,
-                    alpha: if state.clipboard_enabled { 1.0 } else { 0.42 },
-                    flash: false,
-                },
-                RailItem {
-                    symbol: "settings",
-                    action: HitAction::SettingsToggle,
-                    enabled: true,
-                    alpha: 1.0,
-                    flash: false,
-                },
-            ]);
+            groups.push(vec![RailItem {
+                symbol: "settings",
+                action: HitAction::SettingsToggle,
+                enabled: settings_enabled,
+                alpha: 1.0,
+                flash: false,
+            }]);
         }
 
         for group in &groups {
@@ -612,14 +617,14 @@ impl Renderer {
         let device = state.device_name().to_string();
         let conn = state.connection_label();
         let idle = idle_timeout_label(state.settings.idle_seconds);
-        let rows: [(Option<SettingsRowKind>, String, String); 6] = [
+        let rows: [(Option<SettingsRowKind>, String, String); 5] = [
             (Some(SettingsRowKind::Repair), device, "Re-pair".into()),
             (Some(SettingsRowKind::Tailscale), "Tailscale".into(), "Ganti".into()),
-            (Some(SettingsRowKind::Pin), "PIN".into(), "Ubah".into()),
-            (Some(SettingsRowKind::Password), "Password".into(), "Ubah".into()),
+            (Some(SettingsRowKind::Cred), "PIN / Password".into(), String::new()),
             (Some(SettingsRowKind::IdleTimeout), "Hentikan layar".into(), idle),
             (None, "Koneksi".into(), conn),
         ];
+        let cred_focus = state.focus == super::state::FocusField::SettingsCred;
         for (i, (kind, label, action)) in rows.iter().enumerate() {
             let ry = y + i as f32 * 106.0;
             let r = lctx.r(inner_x, ry, inner_w, 86.0);
@@ -630,7 +635,11 @@ impl Renderer {
                 r.bottom() + origin.1,
             );
             let hot = kind.is_some() && self.hovered(rw);
-            let bg: [u8; 4] = if hot { [250, 250, 252, 255] } else { [255, 255, 255, 255] };
+            let bg: [u8; 4] = if hot || (cred_focus && *kind == Some(SettingsRowKind::Cred)) {
+                [250, 250, 252, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
             paint::shadow_rr(
                 pix,
                 r,
@@ -645,6 +654,65 @@ impl Renderer {
                 43.0 * s,
                 Color::from_rgba8(bg[0], bg[1], bg[2], (255.0 * a).round() as u8),
             );
+            if cred_focus && *kind == Some(SettingsRowKind::Cred) {
+                paint::stroke_rr(
+                    pix,
+                    r,
+                    43.0 * s,
+                    Color::from_rgba8(0, 122, 255, (220.0 * a).round() as u8),
+                    2.0 * s,
+                );
+            }
+            if *kind == Some(SettingsRowKind::Cred) {
+                let lab_spec = TextSpec::single(
+                    label.clone(),
+                    28.0 * s,
+                    500,
+                    with_alpha(INK, a),
+                    36.0 * s,
+                );
+                let (_, lh) = self.measure(&lab_spec);
+                self.text.draw(
+                    pix,
+                    &lab_spec,
+                    r.left() + 32.0 * s,
+                    r.top() + (r.height() - lh) / 2.0,
+                );
+                let shown = if state.settings_secret.is_empty() {
+                    "Kosong = tanpa".to_string()
+                } else {
+                    "•".repeat(state.settings_secret.chars().count().min(18))
+                };
+                let shown_color = if state.settings_secret.is_empty() {
+                    with_alpha([110, 110, 122, 255], a)
+                } else {
+                    with_alpha(INK, a)
+                };
+                let val_spec = TextSpec::single(shown, 26.0 * s, 500, shown_color, 34.0 * s);
+                let (vw, vh) = self.measure(&val_spec);
+                let vx = r.right() - 32.0 * s - vw;
+                self.text.draw(
+                    pix,
+                    &val_spec,
+                    vx,
+                    r.top() + (r.height() - vh) / 2.0,
+                );
+                if cred_focus && (now.duration_since(state.field_blink).as_millis() / 530).is_multiple_of(2) {
+                    let caret = rect_ltrb(r.right() - 28.0 * s, r.top() + 24.0 * s, r.right() - 26.0 * s, r.bottom() - 24.0 * s);
+                    paint::fill_rr(pix, caret, 1.0 * s, Color::from_rgba8(0, 122, 255, 230));
+                }
+                hits.push(local_hit(
+                    origin,
+                    s,
+                    inner_x,
+                    ry,
+                    inner_w,
+                    86.0,
+                    HitAction::SettingsRow(SettingsRowKind::Cred),
+                    CursorKind::Hand,
+                ));
+                continue;
+            }
             let act_spec = TextSpec::single(action.clone(), 28.0 * s, 600, with_alpha(BLUE, a), 36.0 * s);
             let (aw, ah) = self.measure(&act_spec);
             let max_label = ((inner_w - 64.0) * s - aw - 20.0 * s).max(0.0);
@@ -672,8 +740,8 @@ impl Renderer {
             }
         }
 
-        // pill: 6 rows (86px, gap 20) + 41px panel-rows margin before the CTA.
-        let pill_y = y + 616.0 + 41.0;
+        // pill: 5 rows (86px, gap 20) + 41px panel-rows margin before the CTA.
+        let pill_y = y + 510.0 + 41.0;
         let pill = lctx.r(inner_x, pill_y, inner_w, 96.0);
         let pw_rect = rect_ltrb(
             pill.left() + origin.0,
@@ -689,7 +757,8 @@ impl Renderer {
             48.0 * s,
             Color::from_rgba8(fill[0], fill[1], fill[2], (255.0 * a).round() as u8),
         );
-        let label = TextSpec::single("Selesai", 30.0 * s, 600, with_alpha([255, 255, 255, 255], a), 36.0 * s);
+        let cta = if state.settings_credential_dirty() { "Simpan" } else { "Selesai" };
+        let label = TextSpec::single(cta, 30.0 * s, 600, with_alpha([255, 255, 255, 255], a), 36.0 * s);
         let (tw, th) = self.measure(&label);
         self.text.draw(pix, &label, pill.left() + (pill.width() - tw) / 2.0, pill.top() + (pill.height() - th) / 2.0);
         hits.push(local_hit(

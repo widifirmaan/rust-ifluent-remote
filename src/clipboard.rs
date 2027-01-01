@@ -287,13 +287,28 @@ impl ClipboardHandle {
     }
 }
 
+/// Generation-tagged clipboard event sink. Events from an older session are
+/// dropped by the engine, so a task that outlives its session can never touch
+/// the next one.
+#[derive(Clone)]
+struct EventSink {
+    tx: UnboundedSender<(u64, ClipboardEvent)>,
+    generation: u64,
+}
+
+impl EventSink {
+    fn send(&self, event: ClipboardEvent) {
+        let _ = self.tx.send((self.generation, event));
+    }
+}
+
 /// Starts the two-way text and file bridge on a cloned session. The returned
 /// handle must be stopped before the session is torn down. `generation`
-/// identifies the session for [`ClipboardSignal`]s.
+/// identifies the session for [`ClipboardSignal`]s and event tagging.
 pub fn start(
     session: Session,
     clipboard_dir: PathBuf,
-    events: UnboundedSender<ClipboardEvent>,
+    events: UnboundedSender<(u64, ClipboardEvent)>,
     generation: u64,
     signals: UnboundedSender<ClipboardSignal>,
 ) -> ClipboardHandle {
@@ -301,6 +316,10 @@ pub fn start(
     let cancel = Arc::new(CancelToken::new());
     let host_sent = Arc::new(Mutex::new(EchoSet::new()));
     let device_applied = Arc::new(Mutex::new(EchoSet::new()));
+    let events = EventSink {
+        tx: events,
+        generation,
+    };
     let task = tokio::spawn(run(
         session,
         clipboard_dir,
@@ -309,7 +328,6 @@ pub fn start(
         host_sent,
         device_applied,
         cancel.clone(),
-        generation,
         signals,
     ));
     ClipboardHandle {
@@ -323,12 +341,11 @@ pub fn start(
 async fn run(
     session: Session,
     clipboard_dir: PathBuf,
-    events: UnboundedSender<ClipboardEvent>,
+    events: EventSink,
     stop: watch::Receiver<bool>,
     host_sent: Arc<Mutex<EchoSet>>,
     device_applied: Arc<Mutex<EchoSet>>,
     cancel: Arc<CancelToken>,
-    generation: u64,
     signals: UnboundedSender<ClipboardSignal>,
 ) {
     tokio::join!(
@@ -348,7 +365,6 @@ async fn run(
             device_applied,
             host_sent,
             cancel,
-            generation,
             signals,
         )
     );
@@ -368,7 +384,7 @@ fn echo_record(set: &Arc<Mutex<EchoSet>>, fp: [u8; 32]) {
 
 async fn host_loop(
     session: Session,
-    events: UnboundedSender<ClipboardEvent>,
+    events: EventSink,
     mut stop: watch::Receiver<bool>,
     host_sent: Arc<Mutex<EchoSet>>,
     device_applied: Arc<Mutex<EchoSet>>,
@@ -430,7 +446,7 @@ async fn host_loop(
             continue;
         }
         let bytes = text.len() as u64;
-        let _ = events.send(ClipboardEvent::Progress {
+        events.send(ClipboardEvent::Progress {
             direction: "host_to_device",
             phase: "start",
             stage: "data",
@@ -447,7 +463,7 @@ async fn host_loop(
         echo_record(&host_sent, fp);
         match result {
             Ok(Ok(())) => {
-                let _ = events.send(ClipboardEvent::Progress {
+                events.send(ClipboardEvent::Progress {
                     direction: "host_to_device",
                     phase: "done",
                     stage: "data",
@@ -455,7 +471,7 @@ async fn host_loop(
                     total: bytes,
                     pct: 100,
                 });
-                let _ = events.send(ClipboardEvent::Synced {
+                events.send(ClipboardEvent::Synced {
                     direction: "host_to_device",
                     kind: "text",
                     bytes,
@@ -463,7 +479,7 @@ async fn host_loop(
                 tracing::debug!("clipboard text -> device ({bytes} B)");
             }
             Ok(Err(e)) => {
-                let _ = events.send(ClipboardEvent::Progress {
+                events.send(ClipboardEvent::Progress {
                     direction: "host_to_device",
                     phase: "error",
                     stage: "data",
@@ -474,7 +490,7 @@ async fn host_loop(
                 tracing::debug!("clipboard set_text failed: {e}");
             }
             Err(_) => {
-                let _ = events.send(ClipboardEvent::Progress {
+                events.send(ClipboardEvent::Progress {
                     direction: "host_to_device",
                     phase: "done",
                     stage: "data",
@@ -489,7 +505,7 @@ async fn host_loop(
 }
 
 fn notice_once(
-    events: &UnboundedSender<ClipboardEvent>,
+    events: &EventSink,
     last_notice_seq: &mut u32,
     seq: u32,
     kind: &'static str,
@@ -497,7 +513,7 @@ fn notice_once(
 ) {
     if *last_notice_seq != seq {
         *last_notice_seq = seq;
-        let _ = events.send(ClipboardEvent::Notice {
+        events.send(ClipboardEvent::Notice {
             kind,
             message: message.to_string(),
         });
@@ -507,7 +523,7 @@ fn notice_once(
 async fn handle_host_files(
     session: &Session,
     paths: &[PathBuf],
-    events: &UnboundedSender<ClipboardEvent>,
+    events: &EventSink,
     stop: &watch::Receiver<bool>,
     host_sent: &Arc<Mutex<EchoSet>>,
     cancel: &Arc<CancelToken>,
@@ -552,7 +568,7 @@ async fn handle_host_files(
         emit_host_error(events, 0, size, "host_file_unknown_type", NOTICE_HOST_FILE_UNKNOWN_TYPE.into());
         return;
     }
-    let _ = events.send(ClipboardEvent::Progress {
+    events.send(ClipboardEvent::Progress {
         direction: "host_to_device",
         phase: "start",
         stage: "data",
@@ -584,7 +600,7 @@ async fn handle_host_file_inline(
     path: &Path,
     size: u64,
     uti: &'static str,
-    events: &UnboundedSender<ClipboardEvent>,
+    events: &EventSink,
     stop: &watch::Receiver<bool>,
     host_sent: &Arc<Mutex<EchoSet>>,
     cancel: &CancelToken,
@@ -656,7 +672,7 @@ async fn handle_host_file_inline(
             if let Some(change) = change {
                 echo_record(host_sent, change_fingerprint(&change));
             }
-            let _ = events.send(ClipboardEvent::Progress {
+            events.send(ClipboardEvent::Progress {
                 direction: "host_to_device",
                 phase: "done",
                 stage: "data",
@@ -664,7 +680,7 @@ async fn handle_host_file_inline(
                 total: size,
                 pct: 100,
             });
-            let _ = events.send(ClipboardEvent::Synced {
+            events.send(ClipboardEvent::Synced {
                 direction: "host_to_device",
                 kind: "file",
                 bytes: size,
@@ -770,13 +786,13 @@ async fn wait_stop(stop: &watch::Receiver<bool>) {
 }
 
 fn emit_host_error(
-    events: &UnboundedSender<ClipboardEvent>,
+    events: &EventSink,
     done: u64,
     total: u64,
     kind: &'static str,
     message: String,
 ) {
-    let _ = events.send(ClipboardEvent::Progress {
+    events.send(ClipboardEvent::Progress {
         direction: "host_to_device",
         phase: "error",
         stage: "data",
@@ -785,16 +801,16 @@ fn emit_host_error(
         pct: progress_pct(done, total),
     });
     tracing::debug!("clipboard host file failed: {message}");
-    let _ = events.send(ClipboardEvent::Notice { kind, message });
+    events.send(ClipboardEvent::Notice { kind, message });
 }
 
 fn emit_cancelled(
-    events: &UnboundedSender<ClipboardEvent>,
+    events: &EventSink,
     direction: &'static str,
     done: u64,
     total: u64,
 ) {
-    let _ = events.send(ClipboardEvent::Progress {
+    events.send(ClipboardEvent::Progress {
         direction,
         phase: "cancelled",
         stage: "data",
@@ -803,7 +819,7 @@ fn emit_cancelled(
         pct: progress_pct(done, total),
     });
     tracing::debug!("clipboard sync cancelled ({direction}) at {done}/{total} B");
-    let _ = events.send(ClipboardEvent::Notice {
+    events.send(ClipboardEvent::Notice {
         kind: "cancelled",
         message: NOTICE_CANCELLED.into(),
     });
@@ -913,7 +929,7 @@ fn with_at(result: DeviceResult, at: Option<ChangeKey>) -> DeviceResult {
 struct DeviceCycle<'a> {
     session: &'a Session,
     clipboard_dir: &'a Path,
-    events: &'a UnboundedSender<ClipboardEvent>,
+    events: &'a EventSink,
     stop: &'a watch::Receiver<bool>,
     device_applied: &'a Arc<Mutex<EchoSet>>,
     host_sent: &'a Arc<Mutex<EchoSet>>,
@@ -929,7 +945,7 @@ impl DeviceCycle<'_> {
         } else {
             0
         };
-        let _ = self.events.send(ClipboardEvent::Progress {
+        self.events.send(ClipboardEvent::Progress {
             direction: "device_to_host",
             phase,
             stage: "data",
@@ -940,7 +956,7 @@ impl DeviceCycle<'_> {
     }
 
     fn emit_notice(&self, kind: &'static str, message: String) {
-        let _ = self.events.send(ClipboardEvent::Notice { kind, message });
+        self.events.send(ClipboardEvent::Notice { kind, message });
     }
 
     fn fail(&self, done: u64, total: u64, kind: &'static str, message: String) -> DeviceResult {
@@ -1074,7 +1090,7 @@ fn publish_incoming(
     }
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or("file");
     cycle.emit_progress("done", bytes, bytes);
-    let _ = cycle.events.send(ClipboardEvent::Synced {
+    cycle.events.send(ClipboardEvent::Synced {
         direction: "device_to_host",
         kind: "file",
         bytes,
@@ -1557,7 +1573,7 @@ async fn receive_file_urls(cycle: &DeviceCycle<'_>, listing: Snapshot) -> Device
     }
     let final_total = if total_known { total } else { done_base };
     cycle.emit_progress("done", final_total, final_total);
-    let _ = cycle.events.send(ClipboardEvent::Synced {
+    cycle.events.send(ClipboardEvent::Synced {
         direction: "device_to_host",
         kind: "file",
         bytes: final_total,
@@ -1581,7 +1597,7 @@ async fn accept_text(cycle: &DeviceCycle<'_>, text: String) -> DeviceResult {
     }
     echo_record(cycle.device_applied, fp);
     cycle.emit_progress("done", bytes, bytes);
-    let _ = cycle.events.send(ClipboardEvent::Synced {
+    cycle.events.send(ClipboardEvent::Synced {
         direction: "device_to_host",
         kind: "text",
         bytes,
@@ -1889,14 +1905,14 @@ async fn process_listing(cycle: &DeviceCycle<'_>, snapshot: Snapshot) -> DeviceR
 async fn device_loop(
     session: Session,
     clipboard_dir: PathBuf,
-    events: UnboundedSender<ClipboardEvent>,
+    events: EventSink,
     mut stop: watch::Receiver<bool>,
     device_applied: Arc<Mutex<EchoSet>>,
     host_sent: Arc<Mutex<EchoSet>>,
     cancel: Arc<CancelToken>,
-    generation: u64,
     signals: UnboundedSender<ClipboardSignal>,
 ) {
+    let generation = events.generation;
     let mut last_key: Option<ChangeKey> = None;
     let mut last_notice_for: Option<ChangeKey> = None;
     let mut baselined = false;

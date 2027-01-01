@@ -33,7 +33,6 @@ pub struct Settings {
     /// Last local Wi-Fi IP that answered for this paired iPhone; tried first
     /// on the next connection before mDNS multicast and the LAN scan.
     pub wifi_ip: String,
-    pub clipboard_sync: bool,
     pub idle_seconds: u64,
     pub wizard_done: bool,
 }
@@ -49,7 +48,6 @@ impl Default for Settings {
             tailscale_name: String::new(),
             tailscale_ip: String::new(),
             wifi_ip: String::new(),
-            clipboard_sync: true,
             idle_seconds: DEFAULT_IDLE_SECONDS,
             wizard_done: false,
         }
@@ -101,6 +99,31 @@ impl ConfigStore {
         }
         self.persist()?;
         Ok(self.get())
+    }
+
+    /// Applies `f` only when `allowed` still holds under the settings lock.
+    /// Background tasks (for example a Wi-Fi connect remembering its IP)
+    /// carry identity from an older session; a `reset()` swaps `host_id`, so
+    /// the stale writer is rejected instead of recreating fields in a wiped
+    /// `data/` tree. Returns whether the update was applied.
+    pub fn update_if<C, F>(&self, allowed: C, f: F) -> Result<bool, String>
+    where
+        C: FnOnce(&Settings) -> bool,
+        F: FnOnce(&mut Settings),
+    {
+        let applied = {
+            let mut guard = self.inner.lock().unwrap();
+            if allowed(&guard) {
+                f(&mut guard);
+                true
+            } else {
+                false
+            }
+        };
+        if applied {
+            self.persist()?;
+        }
+        Ok(applied)
     }
 
     /// Restores defaults with a brand-new host identity and writes them to
@@ -167,7 +190,6 @@ mod tests {
                 s.udid = "00008110-0011223344556677".into();
                 s.device_name = "iPhone".into();
                 s.wizard_done = true;
-                s.clipboard_sync = false;
             })
             .unwrap();
         drop(store);
@@ -175,7 +197,6 @@ mod tests {
         let s = again.get();
         assert_eq!(s.udid, "00008110-0011223344556677");
         assert!(s.wizard_done);
-        assert!(!s.clipboard_sync);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -193,7 +214,6 @@ mod tests {
                 s.tailscale_ip = "100.64.0.2".into();
                 s.wifi_ip = "192.168.1.7".into();
                 s.idle_seconds = 0;
-                s.clipboard_sync = false;
             })
             .unwrap();
         let fresh = store.reset().unwrap();
@@ -203,11 +223,53 @@ mod tests {
         assert!(fresh.wifi_ip.is_empty());
         assert!(!fresh.wizard_done);
         assert_eq!(fresh.idle_seconds, DEFAULT_IDLE_SECONDS);
-        assert!(fresh.clipboard_sync);
         drop(store);
         let reopened = ConfigStore::open(paths).unwrap();
         assert_eq!(reopened.get().host_id, fresh.host_id);
         assert!(reopened.get().udid.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_if_rejects_stale_host_after_reset() {
+        let dir = scratch("update-if");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let store = ConfigStore::open(paths.clone()).unwrap();
+        let old_host = store.get().host_id.clone();
+        assert!(store
+            .update_if(
+                |s| s.host_id == old_host,
+                |s| s.wifi_ip = "192.168.1.7".into(),
+            )
+            .unwrap());
+        assert_eq!(store.get().wifi_ip, "192.168.1.7");
+        let fresh = store.reset().unwrap();
+        assert_ne!(fresh.host_id, old_host);
+        assert!(fresh.wifi_ip.is_empty());
+
+        // A connect task from the previous pairing finishing late must not
+        // recreate the old phone's IP in the fresh settings tree.
+        assert!(!store
+            .update_if(
+                |s| s.host_id == old_host,
+                |s| s.wifi_ip = "192.168.1.7".into(),
+            )
+            .unwrap());
+        assert!(store.get().wifi_ip.is_empty());
+        drop(store);
+        let reopened = ConfigStore::open(paths).unwrap();
+        assert!(reopened.get().wifi_ip.is_empty());
+        assert_eq!(reopened.get().host_id, fresh.host_id);
+
+        // The new pairing identity still accepts its own writes.
+        let new_host = reopened.get().host_id.clone();
+        assert!(reopened
+            .update_if(
+                |s| s.host_id == new_host,
+                |s| s.wifi_ip = "192.168.1.8".into(),
+            )
+            .unwrap());
+        assert_eq!(reopened.get().wifi_ip, "192.168.1.8");
         let _ = fs::remove_dir_all(dir);
     }
 

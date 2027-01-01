@@ -64,14 +64,18 @@ use crate::win;
 
 use render::{CursorKind, HitAction, RenderOutput, Renderer, ResizeDir, SettingsRowKind};
 use state::next_idle_timeout;
-use state::{FocusField, OverlayAction, UiState};
+use state::{ConfirmKind, FocusField, OverlayAction, UiState};
 
 const WM_EVENT: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 16;
 const MIN_W: i32 = 480;
 const MIN_H: i32 = 720;
-const CLOSE_GRACE: Duration = Duration::from_secs(8);
+// Worst-case ordered teardown on close: clipboard stop 2 s, HID lock ack 2 s,
+// HID task join 3 s, media stop 2 s plus up to 1 s per task join. Keep the
+// grace above that budget so the process does not exit before the Lock job
+// reaches the iPhone.
+const CLOSE_GRACE: Duration = Duration::from_secs(15);
 const TOUCH_INTERVAL: Duration = Duration::from_millis(16);
 
 enum Drag {
@@ -507,19 +511,26 @@ impl Shell {
             mi.cbSize = size_of::<MONITORINFO>() as u32;
             let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
             let mut work = rect;
+            let mut have_monitor = false;
             if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
                 work = mi.rcWork;
+                have_monitor = true;
             }
             self.saved_rect = Some(rect);
             self.maximized = true;
+            let fitted = if have_monitor {
+                fit_work_aspect(work, aspect_of(rect))
+            } else {
+                rect
+            };
             unsafe {
                 SetWindowPos(
                     self.hwnd,
                     HWND_TOP,
-                    work.left,
-                    work.top,
-                    work.right - work.left,
-                    work.bottom - work.top,
+                    fitted.left,
+                    fitted.top,
+                    fitted.right - fitted.left,
+                    fitted.bottom - fitted.top,
                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
                 );
             }
@@ -581,14 +592,13 @@ impl Shell {
                     self.state.flash_button = Some(("unlock".to_string(), now));
                 }
             }
-            HitAction::ClipToggle => {
-                self.send(Command::ClipboardToggle {
-                    enabled: !self.state.clipboard_enabled,
-                });
-            }
             HitAction::SettingsToggle => {
                 if self.state.settings_open {
-                    self.state.close_settings();
+                    // Same rule as the sheet's close button/Escape: a dirty
+                    // credential is saved instead of silently discarded.
+                    if let Some(cmd) = settings_close_action(&mut self.state) {
+                        self.send(cmd);
+                    }
                 } else {
                     self.state.open_settings();
                 }
@@ -598,45 +608,47 @@ impl Shell {
                 self.send(Command::SetIdleSeconds { seconds });
             }
             HitAction::SettingsRow(SettingsRowKind::Repair) => {
-                // The engine wipes pairing data and emits the authoritative
-                // init_state that reopens the wizard; opening it locally first
-                // would race a cable prompt against a wizard that is about to
-                // be torn down and rebuilt.
-                self.state.close_settings();
-                self.send(Command::Repair);
+                // Wiping data/ is destructive; confirm first. The engine does
+                // the wipe and emits the authoritative init_state that reopens
+                // the wizard, so the UI never opens a wizard ahead of it.
+                self.state.open_confirm(ConfirmKind::SettingsRepair);
+            }
+            HitAction::SettingsRow(SettingsRowKind::Cred) => {
+                self.state.focus_field(FocusField::SettingsCred, now);
                 unsafe {
                     SetFocus(self.hwnd);
                 }
             }
             HitAction::SettingsRow(kind) => {
-                self.state.close_settings();
                 let step = match kind {
                     SettingsRowKind::Repair => unreachable!("handled above"),
                     SettingsRowKind::Tailscale => 3,
-                    SettingsRowKind::Pin | SettingsRowKind::Password => 4,
-                    SettingsRowKind::IdleTimeout => unreachable!("handled above"),
+                    SettingsRowKind::Cred | SettingsRowKind::IdleTimeout => {
+                        unreachable!("handled above")
+                    }
                 };
                 let cmds = self.state.open_wizard_at(step, now);
                 for cmd in cmds {
                     self.send(cmd);
                 }
-                match kind {
-                    SettingsRowKind::Pin => self.state.focus_field(FocusField::Pin, now),
-                    SettingsRowKind::Password => self.state.focus_field(FocusField::Password, now),
-                    _ => {}
-                }
                 unsafe {
                     SetFocus(self.hwnd);
                 }
             }
-            HitAction::SettingsClose => self.state.close_settings(),
+            HitAction::SettingsClose => {
+                if let Some(cmd) = settings_close_action(&mut self.state) {
+                    self.send(cmd);
+                }
+            }
             HitAction::Minimize => unsafe {
                 ShowWindow(self.hwnd, SW_MINIMIZE);
             },
             HitAction::Close => self.request_close(),
             HitAction::WizardClose => {
-                self.state.pair_cancelled = true;
-                self.send(Command::CancelPair);
+                // `WizardClose` alone bumps the engine's pair/prepare epochs
+                // and cancels both tasks. Sending `CancelPair` first would
+                // let a racing `PairDone` emit a cancel error between the two
+                // commands that can land in a quickly reopened wizard.
                 for cmd in self.state.close_wizard() {
                     self.send(cmd);
                 }
@@ -725,8 +737,7 @@ impl Shell {
                         tailscale_host,
                         tailscale_name,
                         tailscale_ip,
-                        pin: self.state.wizard_pin.trim().to_string(),
-                        password: self.state.wizard_password.clone(),
+                        secret: self.state.wizard_secret.clone(),
                     });
                 }
             }
@@ -742,13 +753,29 @@ impl Shell {
                 });
             }
             HitAction::CableRepair => {
-                // Wipe + restart is authoritative on the engine side: it
-                // removes data/ and emits init_state, which reopens the wizard.
-                self.state.cable_modal_open = false;
-                self.send(Command::CableChoice {
-                    action: "repair".to_string(),
-                });
+                // Re-pair wipes data/; confirm inside the stage before the
+                // engine tears the session down.
+                self.state.open_confirm(ConfirmKind::CableRepair);
             }
+            HitAction::ConfirmYes => match self.state.confirm_kind {
+                Some(ConfirmKind::SettingsRepair) => {
+                    self.state.close_confirm();
+                    self.state.close_settings();
+                    self.send(Command::Repair);
+                    unsafe {
+                        SetFocus(self.hwnd);
+                    }
+                }
+                Some(ConfirmKind::CableRepair) => {
+                    self.state.close_confirm();
+                    self.state.cable_modal_open = false;
+                    self.send(Command::CableChoice {
+                        action: "repair".to_string(),
+                    });
+                }
+                None => self.state.close_confirm(),
+            },
+            HitAction::ConfirmNo => self.state.close_confirm(),
         }
     }
 
@@ -896,30 +923,15 @@ impl Shell {
                 }
                 let dx = cur.x - cursor.x;
                 let dy = cur.y - cursor.y;
-                let mut left = origin.left;
-                let mut top = origin.top;
-                let mut right = origin.right;
-                let mut bottom = origin.bottom;
-                if matches!(dir, ResizeDir::W | ResizeDir::NW | ResizeDir::SW) {
-                    left = (origin.left + dx).min(origin.right - MIN_W);
-                }
-                if matches!(dir, ResizeDir::E | ResizeDir::NE | ResizeDir::SE) {
-                    right = (origin.right + dx).max(origin.left + MIN_W);
-                }
-                if matches!(dir, ResizeDir::N | ResizeDir::NW | ResizeDir::NE) {
-                    top = (origin.top + dy).min(origin.bottom - MIN_H);
-                }
-                if matches!(dir, ResizeDir::S | ResizeDir::SW | ResizeDir::SE) {
-                    bottom = (origin.bottom + dy).max(origin.top + MIN_H);
-                }
+                let rect = resize_aspect(*origin, *dir, dx, dy, aspect_of(*origin));
                 unsafe {
                     SetWindowPos(
                         self.hwnd,
                         null_mut(),
-                        left,
-                        top,
-                        right - left,
-                        bottom - top,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
@@ -969,8 +981,15 @@ impl Shell {
             }
             return;
         }
+        if vk == VK_ESCAPE as u32 && self.state.confirm_open {
+            self.state.close_confirm();
+            self.paint(now);
+            return;
+        }
         if vk == VK_ESCAPE as u32 && self.state.settings_open {
-            self.state.close_settings();
+            if let Some(cmd) = settings_close_action(&mut self.state) {
+                self.send(cmd);
+            }
             self.paint(now);
             return;
         }
@@ -1319,6 +1338,127 @@ fn sending_host() -> String {
         .unwrap_or_else(|| "ifluent-remote".to_string())
 }
 
+/// Closing the settings sheet from the rail toggle, the close button or
+/// Escape. A dirty credential is sent for saving and the sheet stays open
+/// until `settings_updated` confirms (or a validation error keeps it open);
+/// an unchanged field closes locally right away. Returns the command to send.
+fn settings_close_action(state: &mut UiState) -> Option<Command> {
+    if state.settings_credential_dirty() {
+        state.settings_secret_pending = Some(state.settings_secret.clone());
+        Some(Command::SetUnlockSecret {
+            secret: state.settings_secret.clone(),
+        })
+    } else {
+        state.close_settings();
+        None
+    }
+}
+
+const START_ASPECT: f64 = 2.0 / 3.0;
+
+fn aspect_of(rect: RECT) -> f64 {
+    let w = (rect.right - rect.left).max(1) as f64;
+    let h = (rect.bottom - rect.top).max(1) as f64;
+    (w / h).clamp(0.2, 5.0)
+}
+
+/// Fits a window with the given aspect ratio into the work area, using its
+/// full height and deriving the width (or the width when the work area is
+/// narrower than that). Keeps the taskbar and any dock untouched.
+fn fit_work_aspect(work: RECT, aspect: f64) -> RECT {
+    let aspect = aspect.clamp(0.2, 5.0);
+    let work_w = (work.right - work.left).max(1) as f64;
+    let work_h = (work.bottom - work.top).max(1) as f64;
+    let mut h = work_h;
+    let mut w = (h * aspect).round();
+    if w > work_w {
+        w = work_w;
+        h = (w / aspect).round().min(work_h);
+    }
+    let w = w.max(1.0) as i32;
+    let h = h.max(1.0) as i32;
+    let x = work.left + ((work.right - work.left) - w) / 2;
+    let y = work.top + ((work.bottom - work.top) - h) / 2;
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+/// Aspect-locked resize from the window edges and corners. The opposite edge
+/// or corner stays fixed, edges center the orthogonal axis, and the minimum
+/// size is enforced without distorting the ratio.
+fn resize_aspect(origin: RECT, dir: ResizeDir, dx: i32, dy: i32, aspect: f64) -> RECT {
+    let aspect = aspect.clamp(0.2, 5.0);
+    let ow = (origin.right - origin.left).max(1) as f64;
+    let oh = (origin.bottom - origin.top).max(1) as f64;
+    let min_w = MIN_W as f64;
+    let min_h = MIN_H as f64;
+    let wants_w = matches!(dir, ResizeDir::E | ResizeDir::W);
+    let wants_h = matches!(dir, ResizeDir::N | ResizeDir::S);
+    let west = matches!(dir, ResizeDir::W | ResizeDir::NW | ResizeDir::SW);
+    let east = matches!(dir, ResizeDir::E | ResizeDir::NE | ResizeDir::SE);
+    let north = matches!(dir, ResizeDir::N | ResizeDir::NW | ResizeDir::NE);
+    let south = matches!(dir, ResizeDir::S | ResizeDir::SW | ResizeDir::SE);
+    let candidate_w = ow + if east { dx as f64 } else { -dx as f64 };
+    let candidate_h = oh + if south { dy as f64 } else { -dy as f64 };
+    let mut w;
+    let mut h;
+    if wants_w {
+        w = candidate_w;
+        h = w / aspect;
+    } else if wants_h {
+        h = candidate_h;
+        w = h * aspect;
+    } else {
+        let scale_w = (candidate_w / ow - 1.0).abs();
+        let scale_h = (candidate_h / oh - 1.0).abs();
+        if scale_w >= scale_h {
+            w = candidate_w;
+            h = w / aspect;
+        } else {
+            h = candidate_h;
+            w = h * aspect;
+        }
+    }
+    // Both minimum dimensions must hold at the current ratio.
+    let floor_w = min_w.max(min_h * aspect);
+    if w < floor_w {
+        w = floor_w;
+        h = w / aspect;
+    }
+    if h * aspect < floor_w {
+        h = floor_w / aspect;
+        w = h * aspect;
+    }
+    let w = w.round().max(1.0) as i32;
+    let h = h.round().max(1.0) as i32;
+    let left = if west {
+        origin.right - w
+    } else if east {
+        origin.left
+    } else {
+        let cx = origin.left + (origin.right - origin.left) / 2;
+        cx - w / 2
+    };
+    let top = if north {
+        origin.bottom - h
+    } else if south {
+        origin.top
+    } else {
+        let cy = origin.top + (origin.bottom - origin.top) / 2;
+        cy - h / 2
+    };
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 fn initial_rect() -> (i32, i32, i32, i32) {
     let mut work = RECT::default();
     let ok = unsafe {
@@ -1339,13 +1479,13 @@ fn initial_rect() -> (i32, i32, i32, i32) {
             bottom: sh,
         };
     }
-    let work_w = work.right - work.left;
-    let work_h = work.bottom - work.top;
-    let h = ((work_h as f32 * 0.92) as i32).clamp(720, 1080).min(work_h);
-    let w = ((h as f32 * 2.0 / 3.0) as i32).clamp(MIN_W, work_w.max(MIN_W));
-    let x = work.left + (work_w - w) / 2;
-    let y = work.top + (work_h - h) / 2;
-    (x, y, w, h)
+    let rect = fit_work_aspect(work, START_ASPECT);
+    (
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    )
 }
 
 fn fatal(message: &str) -> ! {
@@ -1484,4 +1624,131 @@ pub fn run(
     }
     tracing::info!("UI loop ended, exiting");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    }
+
+    fn size(r: RECT) -> (i32, i32) {
+        (r.right - r.left, r.bottom - r.top)
+    }
+
+    #[test]
+    fn initial_rect_uses_full_work_height_and_keeps_aspect() {
+        let work = rect(0, 0, 1920, 1040);
+        let r = fit_work_aspect(work, START_ASPECT);
+        assert_eq!(size(r), (693, 1040));
+        assert_eq!((r.left, r.top), (613, 0));
+        // Narrow work area: width caps and height shrinks to keep the ratio.
+        let narrow = rect(100, 40, 500, 1040);
+        let r = fit_work_aspect(narrow, START_ASPECT);
+        assert_eq!(size(r), (500, 750));
+        assert_eq!((r.left, r.top), (100, 185));
+    }
+
+    #[test]
+    fn resize_aspect_anchors_opposite_edges_and_corners() {
+        let origin = rect(100, 100, 600, 900);
+        let aspect = aspect_of(origin);
+        // East: left fixed, vertical center fixed, width drives height.
+        let e = resize_aspect(origin, ResizeDir::E, 30, 0, aspect);
+        assert_eq!((e.left, e.top), (100, 78));
+        assert_eq!(size(e), (630, 945));
+        // West: right fixed.
+        let w = resize_aspect(origin, ResizeDir::W, -30, 0, aspect);
+        assert_eq!((w.right, w.top), (700, 78));
+        assert_eq!(size(w), (630, 945));
+        // South: top fixed, horizontal center fixed.
+        let s = resize_aspect(origin, ResizeDir::S, 0, 30, aspect);
+        assert_eq!((s.left, s.top), (90, 100));
+        assert_eq!(size(s), (620, 930));
+        // North: bottom fixed.
+        let n = resize_aspect(origin, ResizeDir::N, 0, -30, aspect);
+        assert_eq!((n.left, n.bottom), (90, 1000));
+        assert_eq!(size(n), (620, 930));
+        // South-east: width delta dominates, opposite corner stays.
+        let se = resize_aspect(origin, ResizeDir::SE, 30, 15, aspect);
+        assert_eq!((se.left, se.top), (100, 100));
+        assert_eq!(size(se), (630, 945));
+        // North-west: bottom-right stays.
+        let nw = resize_aspect(origin, ResizeDir::NW, -30, -15, aspect);
+        assert_eq!((nw.right, nw.bottom), (700, 1000));
+        assert_eq!(size(nw), (630, 945));
+        // Minimum size preserves the ratio without distorting it.
+        let tiny = resize_aspect(origin, ResizeDir::SE, -590, -890, aspect);
+        assert_eq!(size(tiny), (480, 720));
+        // Every edge keeps a 2:3 ratio within rounding.
+        for (dir, dx, dy) in [
+            (ResizeDir::E, 77, 0),
+            (ResizeDir::W, 77, 0),
+            (ResizeDir::N, 0, 61),
+            (ResizeDir::S, 0, 61),
+            (ResizeDir::NE, 40, -20),
+            (ResizeDir::SW, -25, 33),
+        ] {
+            let r = resize_aspect(origin, dir, dx, dy, aspect);
+            let (rw, rh) = size(r);
+            assert!((rw as f64 / rh as f64 - aspect).abs() < 0.002);
+        }
+    }
+
+    #[test]
+    fn closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally() {
+        let now = std::time::Instant::now();
+        let mut state = UiState::default();
+        state.open_settings();
+        state.settings.unlock_secret = "1234".into();
+        state.sync_settings_credential();
+        // Unchanged: close immediately, no command.
+        assert!(settings_close_action(&mut state).is_none());
+        assert!(!state.settings_open);
+
+        // Dirty: send the edited credential and leave the sheet open for the
+        // engine's settings_updated / validation error reply.
+        state.open_settings();
+        state.settings_secret = "hunter2".into();
+        let cmd = settings_close_action(&mut state).expect("dirty field must save");
+        assert!(state.settings_open);
+        match cmd {
+            Command::SetUnlockSecret { secret } => assert_eq!(secret, "hunter2"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // Clearing the stored credential is also a dirty edit.
+        state.settings_secret.clear();
+        assert!(matches!(
+            settings_close_action(&mut state),
+            Some(Command::SetUnlockSecret { secret }) if secret.is_empty()
+        ));
+        // settings_updated confirms the save and clears the dirty flag.
+        state.on_engine_event(
+            "settings_updated",
+            &serde_json::json!({ "hasUnlock": false, "unlockSecret": "" }),
+            now,
+        );
+        assert!(!state.settings_open);
+        assert!(!state.settings_credential_dirty());
+    }
+
+    #[test]
+    fn maximize_fits_work_area_without_covering_taskbar() {
+        let work = rect(0, 0, 1600, 1000);
+        let r = fit_work_aspect(work, START_ASPECT);
+        assert_eq!(size(r), (667, 1000));
+        assert_eq!((r.left, r.top), (466, 0));
+        assert!(r.bottom <= work.bottom && r.right <= work.right);
+        // Landscape aspect uses full height and keeps ratio too.
+        let landscape = fit_work_aspect(work, 16.0 / 9.0);
+        assert_eq!(size(landscape), (1600, 900));
+        assert_eq!((landscape.left, landscape.top), (0, 50));
+    }
 }

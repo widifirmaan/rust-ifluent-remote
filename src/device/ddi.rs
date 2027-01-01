@@ -8,6 +8,7 @@
 //! cryptex persists on the iPhone until a software update.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use idevice::cryptexd::{install_ddi, installed_ddi, Cryptex1Assets, CryptexdClient};
 use idevice::tss::select_cryptex_build_identity;
@@ -88,38 +89,58 @@ pub async fn ensure(
     ddi_root: &Path,
     replace: bool,
     progress: &(dyn Fn(&str) + Send + Sync),
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let check_cancel = || -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            Err("Pemasangan DDI dibatalkan.".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     let mut adapter = session.adapter.clone();
     let mut handshake = session.handshake.clone();
     let installed = installed_ddi(&mut adapter, &mut handshake)
         .await
         .map_err(|e| format!("cryptexd tidak bisa membaca daftar DDI: {e}"))?;
+    check_cancel()?;
     if installed.is_some() && !replace {
         return Ok(());
     }
 
     let assets = load_assets(ddi_root, progress).await?;
+    check_cancel()?;
 
     if installed.is_some() {
-        progress("Memasang ulang Developer Disk Image...");
+        if !cancel.load(Ordering::Relaxed) {
+            progress("Memasang ulang Developer Disk Image...");
+        }
+        check_cancel()?;
         let mut adapter = session.adapter.clone();
         let mut handshake = session.handshake.clone();
         let client = handshake
             .connect::<CryptexdClient<IdeviceSocket>>(&mut adapter)
             .await
             .map_err(|e| format!("cryptexd tidak bisa dihubungi: {e}"))?;
+        check_cancel()?;
         client
             .uninstall(DDI_IDENTIFIER, None)
             .await
             .map_err(|e| format!("gagal melepas DDI lama: {e}"))?;
+        check_cancel()?;
     }
 
-    progress("Memasang Developer Disk Image ke iPhone...");
+    if !cancel.load(Ordering::Relaxed) {
+        progress("Memasang Developer Disk Image ke iPhone...");
+    }
+    check_cancel()?;
     let mut adapter = session.adapter.clone();
     let mut handshake = session.handshake.clone();
     let installed = install_ddi(&mut adapter, &mut handshake, &assets)
         .await
         .map_err(|e| format!("cryptexd menolak pemasangan DDI: {e}"))?;
+    check_cancel()?;
     tracing::info!(
         "Developer Disk Image terpasang: {} {}",
         installed.identifier,
