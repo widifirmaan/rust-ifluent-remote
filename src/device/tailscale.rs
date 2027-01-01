@@ -83,6 +83,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
 }
@@ -91,23 +92,115 @@ fn embedded_cli_path(tools_dir: &Path) -> PathBuf {
     tools_dir.join(EMBEDDED_CLI_NAME)
 }
 
-fn file_matches_embedded(path: &Path) -> bool {
-    match std::fs::read(path) {
-        Ok(existing) => existing.len() == EMBEDDED_CLI.len() && sha256_hex(&existing) == EMBEDDED_CLI_SHA256,
-        Err(_) => false,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbeddedCheck {
+    Match,
+    Mismatch,
+    Cancelled,
+}
+
+const EMBEDDED_CHUNK: usize = 256 * 1024;
+const TAILSCALE_CANCELLED: &str = "Tailscale scan dibatalkan.";
+
+fn is_cancelled(cancel: Option<&watch::Receiver<bool>>) -> bool {
+    cancel.is_some_and(|c| *c.borrow())
+}
+
+/// Hashes in fixed chunks instead of loading 17.8 MB into a Vec, so a cancel
+/// request is observed between chunks instead of after the whole file.
+fn check_embedded(path: &Path, cancel: Option<&watch::Receiver<bool>>) -> EmbeddedCheck {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return EmbeddedCheck::Mismatch;
+    };
+    let Ok(meta) = file.metadata() else {
+        return EmbeddedCheck::Mismatch;
+    };
+    if meta.len() != EMBEDDED_CLI.len() as u64 {
+        return EmbeddedCheck::Mismatch;
     }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; EMBEDDED_CHUNK];
+    loop {
+        if is_cancelled(cancel) {
+            return EmbeddedCheck::Cancelled;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return EmbeddedCheck::Mismatch,
+        }
+    }
+    let digest = hasher.finalize();
+    if hex_lower(digest.as_slice()) == EMBEDDED_CLI_SHA256 {
+        EmbeddedCheck::Match
+    } else {
+        EmbeddedCheck::Mismatch
+    }
+}
+
+fn file_matches_embedded(path: &Path) -> bool {
+    check_embedded(path, None) == EmbeddedCheck::Match
+}
+
+/// Writes `bytes` in chunks, asking `cancelled` before each chunk. Returns
+/// `Ok(false)` when the caller asked to stop, leaving whatever was written for
+/// the caller to delete.
+fn write_chunks(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    chunk: usize,
+    mut cancelled: impl FnMut() -> bool,
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        if cancelled() {
+            return Ok(false);
+        }
+        let end = (off + chunk.max(1)).min(bytes.len());
+        file.write_all(&bytes[off..end])?;
+        off = end;
+    }
+    file.sync_all()?;
+    Ok(true)
 }
 
 /// Writes the embedded CLI into `data/tools/` when missing or stale.
 /// Only writes inside the provided tools directory.
+#[cfg(test)]
 pub fn ensure_embedded(tools_dir: &Path) -> Result<PathBuf, String> {
+    ensure_embedded_inner(tools_dir, None)
+}
+
+fn ensure_embedded_inner(
+    tools_dir: &Path,
+    cancel: Option<&watch::Receiver<bool>>,
+) -> Result<PathBuf, String> {
+    if is_cancelled(cancel) {
+        return Err(TAILSCALE_CANCELLED.to_string());
+    }
+    let target = embedded_cli_path(tools_dir);
+    // Fast path outside the disk lock: hashing 17.8 MB must not stall a
+    // re-pair wipe. If a wipe removes the file right after this check the
+    // caller's spawn fails cleanly and the next scan extracts it again.
+    match check_embedded(&target, cancel) {
+        EmbeddedCheck::Match => return Ok(target),
+        EmbeddedCheck::Cancelled => return Err(TAILSCALE_CANCELLED.to_string()),
+        EmbeddedCheck::Mismatch => {}
+    }
     // A background scan can still be unpacking when a re-pair wipe clears
     // data/; serialize with wipe_data so Windows never sees an open/locked file
     // removal error and the tree is left consistent.
     let _disk = crate::paths::lock_data_disk();
-    let target = embedded_cli_path(tools_dir);
-    if file_matches_embedded(&target) {
-        return Ok(target);
+    if is_cancelled(cancel) {
+        return Err(TAILSCALE_CANCELLED.to_string());
+    }
+    // Another scan may have extracted while this one waited for the lock.
+    match check_embedded(&target, cancel) {
+        EmbeddedCheck::Match => return Ok(target),
+        EmbeddedCheck::Cancelled => return Err(TAILSCALE_CANCELLED.to_string()),
+        EmbeddedCheck::Mismatch => {}
     }
     std::fs::create_dir_all(tools_dir).map_err(|e| {
         format!(
@@ -118,14 +211,50 @@ pub fn ensure_embedded(tools_dir: &Path) -> Result<PathBuf, String> {
     if tmp.exists() {
         let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::write(&tmp, EMBEDDED_CLI).map_err(|e| {
-        format!(
-            "Tidak bisa menulis {EMBEDDED_CLI_NAME} ke data/tools: {e}\nPastikan folder aplikasi bisa ditulis."
-        )
-    })?;
-    if !file_matches_embedded(&tmp) {
+    let write_result = (|| -> Result<bool, String> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| {
+                format!(
+                    "Tidak bisa menulis {EMBEDDED_CLI_NAME} ke data/tools: {e}\nPastikan folder aplikasi bisa ditulis."
+                )
+            })?;
+        write_chunks(&mut file, EMBEDDED_CLI, EMBEDDED_CHUNK, || {
+            is_cancelled(cancel)
+        })
+        .map_err(|e| {
+            format!(
+                "Tidak bisa menulis {EMBEDDED_CLI_NAME} ke data/tools: {e}\nPastikan folder aplikasi bisa ditulis."
+            )
+        })
+    })();
+    match write_result {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TAILSCALE_CANCELLED.to_string());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    match check_embedded(&tmp, cancel) {
+        EmbeddedCheck::Match => {}
+        EmbeddedCheck::Cancelled => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TAILSCALE_CANCELLED.to_string());
+        }
+        EmbeddedCheck::Mismatch => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Salinan tailscale.exe hasil ekstrak tidak cocok dengan hash bawaan.".to_string());
+        }
+    }
+    if is_cancelled(cancel) {
         let _ = std::fs::remove_file(&tmp);
-        return Err("Salinan tailscale.exe hasil ekstrak tidak cocok dengan hash bawaan.".to_string());
+        return Err(TAILSCALE_CANCELLED.to_string());
     }
     if let Err(rename_err) = std::fs::rename(&tmp, &target) {
         // A previous copy can be locked by a still-running status probe.
@@ -245,13 +374,17 @@ async fn find_binary(tools_dir: &Path, cancel: &mut watch::Receiver<bool>) -> Op
     if *cancel.borrow() {
         return None;
     }
-    if let Ok(embedded) = ensure_embedded(tools_dir) {
-        if *cancel.borrow() {
-            return None;
+    match ensure_embedded_inner(tools_dir, Some(cancel)) {
+        Ok(embedded) => {
+            if *cancel.borrow() {
+                return None;
+            }
+            if is_usable_absolute(&embedded) {
+                return Some(embedded);
+            }
         }
-        if is_usable_absolute(&embedded) {
-            return Some(embedded);
-        }
+        Err(e) if e == TAILSCALE_CANCELLED => return None,
+        Err(_) => {}
     }
     for cand in installed_candidates() {
         if *cancel.borrow() {
@@ -458,6 +591,40 @@ mod tests {
         let err = list_devices(&dir, &mut rx).await.unwrap_err();
         assert!(err.contains("dibatalkan"));
         assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_mid_write_removes_partial_temp() {
+        let dir = scratch("cancel-write");
+        let tmp = dir.join("partial.bin");
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .unwrap();
+        // Cancel right after the second chunk so a partial temp file exists.
+        let mut writes = 0usize;
+        let completed = write_chunks(&mut file, &[7u8; 1024], 100, || {
+            writes += 1;
+            writes > 2
+        })
+        .unwrap();
+        assert!(!completed);
+        assert!(tmp.metadata().unwrap().len() > 0);
+        std::fs::remove_file(&tmp).unwrap();
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_ensure_embedded_does_not_create_target() {
+        let dir = scratch("cancel-inner");
+        let (_tx, rx) = watch::channel(true);
+        let err = ensure_embedded_inner(&dir, Some(&rx)).unwrap_err();
+        assert!(err.contains("dibatalkan"), "{err}");
+        assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
+        assert!(!dir.join(format!("{EMBEDDED_CLI_NAME}.tmp")).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -390,23 +390,36 @@ impl Hid {
                 .await
                 .map_err(|e| format!("Shift down gagal: {e}"))?;
         }
-        self.client
+        let result = if let Err(e) = self
+            .client
             .send_keyboard(usage, ButtonState::Down)
             .await
-            .map_err(|e| format!("Tombol down gagal: {e}"))?;
-        tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
-        self.client
-            .send_keyboard(usage, ButtonState::Up)
-            .await
-            .map_err(|e| format!("Tombol up gagal: {e}"))?;
-        if shift {
-            self.client
+        {
+            Err(format!("Tombol down gagal: {e}"))
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
+            match self.client.send_keyboard(usage, ButtonState::Up).await {
+                Err(e) => Err(format!("Tombol up gagal: {e}")),
+                Ok(()) => {
+                    if shift {
+                        self.client
+                            .send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up)
+                            .await
+                            .map_err(|e| format!("Shift up gagal: {e}"))?;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
+                    Ok(())
+                }
+            }
+        };
+        if result.is_err() && shift {
+            // Never leave Shift held on the phone if the key tap failed.
+            let _ = self
+                .client
                 .send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up)
-                .await
-                .map_err(|e| format!("Shift up gagal: {e}"))?;
+                .await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(KEY_GAP_MS)).await;
-        Ok(())
+        result
     }
 
     pub async fn type_text(&mut self, text: &str) -> Result<TypeReport, String> {

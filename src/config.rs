@@ -98,10 +98,14 @@ impl ConfigStore {
     pub fn update<F: FnOnce(&mut Settings)>(&self, f: F) -> Result<Settings, String> {
         // Hold the settings lock across the disk write so two concurrent
         // updates (engine + background connect task) cannot persist out of
-        // order and leave older state on disk.
+        // order and leave older state on disk. Mutate a copy and commit it
+        // only after the atomic write succeeds, so a failed persist leaves
+        // memory and disk consistent with each other.
         let mut guard = self.inner.lock().unwrap();
-        f(&mut guard);
-        self.persist_locked(&guard)?;
+        let mut next = guard.clone();
+        f(&mut next);
+        self.persist_locked(&next)?;
+        *guard = next;
         Ok(guard.clone())
     }
 
@@ -109,7 +113,8 @@ impl ConfigStore {
     /// Background tasks (for example a Wi-Fi connect remembering its IP)
     /// carry identity from an older session; a `reset()` swaps `host_id`, so
     /// the stale writer is rejected instead of recreating fields in a wiped
-    /// `data/` tree. Returns whether the update was applied.
+    /// `data/` tree. Returns whether the update was applied. A failed persist
+    /// leaves both the in-memory settings and the file unchanged.
     pub fn update_if<C, F>(&self, allowed: C, f: F) -> Result<bool, String>
     where
         C: FnOnce(&Settings) -> bool,
@@ -119,20 +124,25 @@ impl ConfigStore {
         if !allowed(&guard) {
             return Ok(false);
         }
-        f(&mut guard);
-        self.persist_locked(&guard)?;
+        let mut next = guard.clone();
+        f(&mut next);
+        self.persist_locked(&next)?;
+        *guard = next;
         Ok(true)
     }
 
     /// Restores defaults with a brand-new host identity and writes them to
-    /// `settings.json`. Used by re-pair after `data/` has been wiped.
+    /// `settings.json`. Used by re-pair after `data/` has been wiped. A failed
+    /// persist keeps the previous host identity so pairing records written
+    /// alongside it stay addressable.
     pub fn reset(&self) -> Result<Settings, String> {
         let mut guard = self.inner.lock().unwrap();
-        *guard = Settings {
+        let next = Settings {
             host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
             ..Settings::default()
         };
-        self.persist_locked(&guard)?;
+        self.persist_locked(&next)?;
+        *guard = next;
         Ok(guard.clone())
     }
 
@@ -284,6 +294,58 @@ mod tests {
         fs::write(paths.settings_file(), legacy).unwrap();
         let migrated = ConfigStore::open(paths).unwrap();
         assert_eq!(migrated.get().idle_seconds, DEFAULT_IDLE_SECONDS);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_persist_leaves_memory_and_disk_unchanged() {
+        let dir = scratch("persist-fail");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let store = ConfigStore::open(paths.clone()).unwrap();
+        store
+            .update(|s| {
+                s.udid = "KEEP".into();
+                s.wifi_ip = "192.168.1.9".into();
+            })
+            .unwrap();
+        let before = store.get();
+        let before_disk = fs::read(paths.settings_file()).unwrap();
+        // Make settings.json unwritable as a file by replacing it with a
+        // directory: the atomic rename fails and nothing may commit in memory.
+        fs::remove_file(paths.settings_file()).unwrap();
+        fs::create_dir_all(paths.settings_file()).unwrap();
+
+        assert!(store.update(|s| s.udid = "NEW".into()).is_err());
+        assert_eq!(store.get().udid, before.udid);
+        assert_eq!(store.get().wifi_ip, before.wifi_ip);
+
+        assert!(store
+            .update_if(
+                |_| true,
+                |s| {
+                    s.udid = "NEW2".into();
+                    s.wifi_ip = "10.0.0.1".into();
+                },
+            )
+            .is_err());
+        assert_eq!(store.get().udid, before.udid);
+        assert_eq!(store.get().wifi_ip, before.wifi_ip);
+
+        assert!(store.reset().is_err());
+        assert_eq!(store.get().host_id, before.host_id);
+        assert_eq!(store.get().udid, before.udid);
+
+        // Restore the file and confirm update_if's predicate is still checked
+        // before any write attempt happens.
+        fs::remove_dir_all(paths.settings_file()).unwrap();
+        fs::write(paths.settings_file(), &before_disk).unwrap();
+        let applied = store
+            .update_if(|s| s.host_id == "other", |s| s.udid = "STALE".into())
+            .unwrap();
+        assert!(!applied);
+        assert_eq!(store.get().udid, before.udid);
+        // No temp files left behind by the failed atomic writes.
+        assert!(fs::read_dir(&paths.tmp).unwrap().next().is_none());
         let _ = fs::remove_dir_all(dir);
     }
 }

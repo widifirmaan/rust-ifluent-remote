@@ -31,7 +31,7 @@ pub fn init(log_file: &Path) -> Result<(), String> {
 pub fn detach() {
     let _disk = lock_data_disk();
     if let Some(sink) = LOG_SINK.get() {
-        sink.detach();
+        sink.detach_locked();
     }
 }
 
@@ -63,11 +63,6 @@ impl SharedFile {
             path: path.to_path_buf(),
             file: Some(file),
         }))))
-    }
-
-    fn detach(&self) {
-        let _disk = lock_data_disk();
-        self.detach_locked();
     }
 
     fn detach_locked(&self) {
@@ -124,5 +119,51 @@ impl<'a> MakeWriter<'a> for SharedFile {
     type Writer = SharedFile;
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn detach_does_not_deadlock_and_writes_reopen() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-logs-detach-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ifluent-remote.log");
+        let shared = SharedFile::open(&file).unwrap();
+        // Other tests in this binary never initialise the global sink, so the
+        // first set succeeds; tolerate a parallel initialiser if one appears.
+        let _ = LOG_SINK.set(shared);
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            detach();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("logging::detach deadlocked on the data disk lock");
+        handle.join().unwrap();
+
+        // The handle was dropped, and the next write lazily reopens the file.
+        let mut sink = LOG_SINK.get().unwrap().clone();
+        sink.write_all(b"after-detach\n").unwrap();
+        sink.flush().unwrap();
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("after-detach"));
+
+        // Wipe path already holds the disk lock; detach_for_wipe must not
+        // re-acquire it.
+        {
+            let _disk = lock_data_disk();
+            detach_for_wipe();
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }

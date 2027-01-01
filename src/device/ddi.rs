@@ -266,6 +266,41 @@ async fn load_assets(
     unpack_embedded(ddi_root, cancel).await
 }
 
+const DDI_WRITE_CHUNK: usize = 256 * 1024;
+
+/// Writes `bytes` in chunks, checking the cancel flag before every chunk so a
+/// re-pair wipe is not blocked behind a multi-hundred-MB synchronous write.
+/// Returns `Ok(false)` when cancelled; the caller removes the staging dir.
+fn write_chunked(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<bool, String> {
+    write_chunked_with(path, bytes, DDI_WRITE_CHUNK, || {
+        cancel.load(Ordering::Relaxed)
+    })
+}
+
+fn write_chunked_with(
+    path: &Path,
+    bytes: &[u8],
+    chunk: usize,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<bool, String> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)
+        .map_err(|e| format!("gagal menulis {}: {e}", path.display()))?;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        if cancelled() {
+            return Ok(false);
+        }
+        let end = (off + chunk.max(1)).min(bytes.len());
+        file.write_all(&bytes[off..end])
+            .map_err(|e| format!("gagal menulis {}: {e}", path.display()))?;
+        off = end;
+    }
+    file.sync_all()
+        .map_err(|e| format!("gagal menulis {}: {e}", path.display()))?;
+    Ok(!cancelled())
+}
+
 /// Writes the embedded DDI into a staging directory inside `data/ddi`, writes
 /// the manifest last and only then swaps the complete cache into place, so an
 /// interrupted extraction never leaves a half cache that looks valid.
@@ -298,12 +333,14 @@ async fn unpack_embedded(
         let staged = (|| -> Result<(), String> {
             for file in &PAYLOAD_FILES {
                 cancel_check(cancel)?;
-                std::fs::write(staging.join(file.name), file.bytes)
-                    .map_err(|e| format!("gagal menulis {}: {e}", file.name))?;
+                if !write_chunked(&staging.join(file.name), file.bytes, cancel)? {
+                    return Err("Pemasangan DDI dibatalkan.".to_string());
+                }
             }
             cancel_check(cancel)?;
-            std::fs::write(staging.join(MANIFEST_NAME), MANIFEST_FILE.bytes)
-                .map_err(|e| format!("gagal menulis {MANIFEST_NAME}: {e}"))?;
+            if !write_chunked(&staging.join(MANIFEST_NAME), MANIFEST_FILE.bytes, cancel)? {
+                return Err("Pemasangan DDI dibatalkan.".to_string());
+            }
             cancel_check(cancel)
         })();
         if let Err(e) = staged {
@@ -311,14 +348,19 @@ async fn unpack_embedded(
             return Err(e);
         }
         if cache_dir.exists() {
-            std::fs::remove_dir_all(&cache_dir)
-                .map_err(|e| format!("cache DDI lama gagal dihapus: {e}"))?;
+            if let Err(e) = std::fs::remove_dir_all(&cache_dir) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(format!("cache DDI lama gagal dihapus: {e}"));
+            }
         }
-        cancel_check(cancel).inspect_err(|_| {
+        if let Err(e) = cancel_check(cancel) {
             let _ = std::fs::remove_dir_all(&staging);
-        })?;
-        std::fs::rename(&staging, &cache_dir)
-            .map_err(|e| format!("cache DDI gagal dipindahkan: {e}"))?;
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&staging, &cache_dir) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("cache DDI gagal dipindahkan: {e}"));
+        }
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_dir_all(&cache_dir);
             return Err("Pemasangan DDI dibatalkan.".to_string());
@@ -447,6 +489,39 @@ mod tests {
         assert!(!ddi_root.join(DDI_BUILD_ID).exists());
         assert!(!ddi_root.join(format!("tmp-{DDI_BUILD_ID}")).exists());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_chunked_stops_on_cancel_between_chunks() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-ddi-write-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("payload.bin");
+
+        // Pre-cancelled: the file is created but no bytes are written.
+        let cancel = AtomicBool::new(true);
+        assert!(!write_chunked(&target, &[1u8; 1024], &cancel).unwrap());
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 0);
+
+        // Cancelled after the second chunk: two chunks are on disk when the
+        // helper observes the flag before the third chunk.
+        let mut checks = 0usize;
+        let completed = write_chunked_with(&target, &[2u8; 4096], 1024, || {
+            checks += 1;
+            checks > 2
+        })
+        .unwrap();
+        assert!(!completed);
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 2048);
+
+        // Not cancelled: full payload written.
+        let done = write_chunked_with(&target, &[3u8; 3000], 1024, || false).unwrap();
+        assert!(done);
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 3000);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -33,7 +33,9 @@ use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
 };
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
@@ -278,6 +280,11 @@ pub fn install_elevated(prereq: Prereq, winget: &Path) -> Result<(), InstallErro
         }
         let wait = WaitForSingleObject(info.hProcess, INSTALL_TIMEOUT.as_millis() as u32);
         if wait == WAIT_TIMEOUT {
+            // Kill the timed-out installer before releasing the handle; leaving
+            // an elevated winget running could still mutate the machine after
+            // the app already reported failure.
+            TerminateProcess(info.hProcess, 1);
+            let _ = WaitForSingleObject(info.hProcess, 5_000);
             CloseHandle(info.hProcess);
             return Err(InstallError::Failed(format!(
                 "winget untuk {} tidak selesai dalam {} detik",

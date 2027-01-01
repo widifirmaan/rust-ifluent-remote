@@ -526,6 +526,10 @@ pub async fn download_file(
             "Ukuran file di iPhone ({total} B) melebihi batas 1 GiB."
         ));
     }
+    // Remove a partial destination on every error path (read/write/sync/
+    // disconnect/cancel). Declared before `out` so the handle is dropped before
+    // the guard removes the file on Windows.
+    let mut partial = PartialFile::new(local);
     let mut out = File::create(local).map_err(|e| format!("Buat file tujuan gagal: {e}"))?;
     let mut remaining = total;
     let mut written: u64 = 0;
@@ -535,9 +539,6 @@ pub async fn download_file(
     ticker.tick().await;
     while remaining > 0 {
         if (transfer.is_cancelled)() {
-            drop(data);
-            drop(out);
-            let _ = std::fs::remove_file(local);
             return Err("Dibatalkan.".to_string());
         }
         let want = remaining.min(buf.len() as u64) as usize;
@@ -550,8 +551,6 @@ pub async fn download_file(
         };
         let n = read.map_err(|e| format!("Baca data unduh gagal: {e}"))?;
         if n == 0 {
-            drop(out);
-            let _ = std::fs::remove_file(local);
             return Err("Koneksi data ditutup sebelum file selesai.".to_string());
         }
         out.write_all(&buf[..n])
@@ -562,7 +561,31 @@ pub async fn download_file(
     }
     out.sync_all()
         .map_err(|e| format!("Flush file tujuan gagal: {e}"))?;
+    partial.keep();
     Ok(written)
+}
+
+struct PartialFile<'a> {
+    path: &'a Path,
+    keep: bool,
+}
+
+impl<'a> PartialFile<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartialFile<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -701,5 +724,32 @@ mod tests {
         assert_eq!(dict.get("command").and_then(|v| v.as_string()), Some("SET"));
         let items = dict.get("items").and_then(|v| v.as_array()).expect("items");
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn partial_file_guard_removes_unfinished_downloads_and_keeps_complete_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "ifluent-partial-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let aborted = dir.join("aborted.bin");
+        {
+            let _guard = PartialFile::new(&aborted);
+            std::fs::write(&aborted, b"partial").unwrap();
+        }
+        assert!(!aborted.exists());
+
+        let complete = dir.join("complete.bin");
+        {
+            let mut guard = PartialFile::new(&complete);
+            std::fs::write(&complete, b"done").unwrap();
+            guard.keep();
+        }
+        assert!(complete.exists());
+        assert_eq!(std::fs::read(&complete).unwrap(), b"done");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

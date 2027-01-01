@@ -156,7 +156,40 @@ impl AppPaths {
     /// re-pair wipe is deleting or recreating the tree (and a wipe cannot
     /// unlink the temp file mid-write).
     pub fn write_atomic(&self, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        if !target.starts_with(&self.data) {
+        // Compare path components after canonicalizing the parent that must
+        // already exist, so a sibling such as `<exe>/data-old/x` cannot pass a
+        // lexical prefix check and a `..` segment cannot escape `data/`.
+        let parent = target.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+        })?;
+        let canonical_parent = fs::canonicalize(parent).or_else(|_| {
+            // The target's parent may not exist yet; canonicalize the deepest
+            // existing ancestor and verify the remaining relative path stays
+            // inside the canonical data root.
+            let data_root = fs::canonicalize(&self.data)?;
+            let rel = parent.strip_prefix(&self.data).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write outside data/",
+                )
+            })?;
+            if rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write outside data/",
+                ));
+            }
+            let mut resolved = data_root;
+            for comp in rel.components() {
+                resolved.push(comp);
+            }
+            Ok::<PathBuf, std::io::Error>(resolved)
+        })?;
+        let data_root = fs::canonicalize(&self.data)?;
+        if !canonical_parent.starts_with(&data_root) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing to write outside data/",
@@ -173,10 +206,15 @@ impl AppPaths {
             .and_then(|n| n.to_str())
             .unwrap_or("state");
         let tmp = self.tmp.join(format!("{file_name}.{stamp}.{seq}.tmp"));
-        {
+        let write_result = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         match fs::rename(&tmp, target) {
             Ok(()) => Ok(()),
@@ -247,6 +285,34 @@ mod tests {
         let inside = paths.settings_file();
         paths.write_atomic(&inside, b"hello").unwrap();
         assert_eq!(fs::read(&inside).unwrap(), b"hello");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_atomic_rejects_parent_traversal_and_sibling_prefix() {
+        let dir = scratch("containment");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let traversal = paths.data.join("sub").join("..").join("..").join("escape.txt");
+        assert!(paths.write_atomic(&traversal, b"x").is_err());
+        let sibling = dir.join("data-old").join("escape.txt");
+        assert!(paths.write_atomic(&sibling, b"x").is_err());
+        assert!(!dir.join("escape.txt").exists());
+        assert!(!dir.join("data-old").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_atomic_cleans_temp_on_rename_failure() {
+        let dir = scratch("rename-fail");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        // A directory at the target path makes rename fail.
+        let target = paths.data.join("blocked");
+        fs::create_dir_all(&target).unwrap();
+        assert!(paths.write_atomic(&target, b"data").is_err());
+        assert!(
+            fs::read_dir(&paths.tmp).unwrap().next().is_none(),
+            "failed rename must remove the temp file"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
