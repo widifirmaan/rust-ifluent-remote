@@ -1393,10 +1393,17 @@ async fn handle_file_offer(
     }
 }
 
+fn local_name_collides(name: &str, used: &[String]) -> bool {
+    // Windows directories are case-insensitive (A.txt and a.txt are one file),
+    // so collision checks must fold case the same way.
+    let folded = name.to_lowercase();
+    used.iter().any(|existing| existing.to_lowercase() == folded)
+}
+
 fn unique_local_name(base: &str, index: usize, used: &[String]) -> String {
     let mut name = safe_name(base, "bin").unwrap_or_else(|| fallback_name("bin"));
     let mut n = index + 1;
-    while used.contains(&name) {
+    while local_name_collides(&name, used) {
         let candidate_base = format!("{n}-{base}");
         name = safe_name(&candidate_base, "bin").unwrap_or_else(|| {
             let fallback = fallback_name("bin");
@@ -2143,6 +2150,22 @@ mod tests {
         assert!(!used.contains(&third));
         let reserved = unique_local_name("CON", 0, &[]);
         assert_eq!(reserved, "_CON.bin");
+    }
+
+    #[test]
+    fn unique_local_names_avoid_windows_case_and_sanitization_collisions() {
+        let mut used = Vec::new();
+        let upper = unique_local_name("Report.TXT", 0, &used);
+        used.push(upper.clone());
+        let lower = unique_local_name("report.txt", 1, &used);
+        assert_eq!(lower, "2-report.txt");
+        assert!(!local_name_collides(&lower, &used));
+        used.push(lower);
+        let sanitized = unique_local_name("Laporan: akhir?.pdf", 2, &used);
+        used.push(sanitized);
+        let duplicate = unique_local_name("Laporan? akhir*.pdf", 3, &used);
+        assert_ne!(duplicate, used[2]);
+        assert!(!local_name_collides(&duplicate, &used));
     }
 
     #[test]

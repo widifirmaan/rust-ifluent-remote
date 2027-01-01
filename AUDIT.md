@@ -889,19 +889,19 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **296 passed, 0 failed** (296 test
+- `cargo test --release` pada tree ini: **297 passed, 0 failed** (297 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
-  dan UI baru).
+  tabrakan nama file clipboard case-insensitive, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.119.424
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.103.040
   byte**, SHA-256
-  `84EE20620FD89C1275E5F3203F2FCD86636116ED3DE54419B1515C2F6D183248`
-  (2027-01-01 16:04:47).
+  `8A84B9B3BF131ECAFCFA6E3395BF3FADAB520283F44794B0911DD05FA14DA412`
+  (2027-01-01 16:16:14).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -988,6 +988,12 @@ sebagai event baru.
   batch di-dedupe case-insensitive oleh `unique_upload_name`.
   `WM_QUERYENDSESSION`/`WM_ENDSESSION` menjalankan teardown berurutan yang sama
   dengan close biasa, dibatasi `CLOSE_GRACE`.
+- **Nama file clipboard Device -> PC tidak saling menimpa.** `unique_local_name`
+  kini memakai `local_name_collides` yang melipat huruf (`to_lowercase`), karena
+  direktori Windows case-insensitive: `Report.TXT` dan `report.txt` (atau nama
+  yang bentrok setelah sanitasi `safe_name`) tidak lagi dianggap berbeda dan
+  batch multi-file tidak menimpa file yang sudah diterima. Test:
+  `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`.
 - **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
   `Local\iFluentRemote-<hash folder exe>` lewat
   `win::acquire_single_instance(exe_dir)` sebelum `AppPaths::init()` menyentuh
@@ -1013,8 +1019,9 @@ sebagai event baru.
   `ui::tests::drops_are_ignored_while_closing_or_modal`,
   `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`,
   `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
-  `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`, serta
-  pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
+  `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`,
+  `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`,
+  serta pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
   `unlock_secret_validation_accepts_empty_pin_and_password`, dan
   `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`.
 - Semua hardening di atas diverifikasi offline (unit test, clippy, build);
