@@ -1078,13 +1078,30 @@ fn transfer_timeout(expected: Option<u64>) -> Duration {
 
 struct Incoming {
     dir: PathBuf,
+    keep: bool,
 }
 
 impl Incoming {
     fn create(clipboard_dir: &Path) -> Result<Self, String> {
         let dir = clipboard_dir.join(format!("{INCOMING_PREFIX}{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).map_err(|e| format!("folder staging clipboard: {e}"))?;
-        Ok(Self { dir })
+        Ok(Self { dir, keep: false })
+    }
+
+    /// Hands the staging folder over to the Windows clipboard, which keeps
+    /// pointing at it until the next copy.
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        // Also runs when the clipboard task is aborted mid-transfer (shutdown,
+        // stop timeout), where no explicit cleanup branch gets to execute.
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -1104,7 +1121,7 @@ fn cleanup_old_incoming(clipboard_dir: &Path, keep: &str) {
 
 fn publish_incoming(
     cycle: &DeviceCycle<'_>,
-    incoming: Incoming,
+    mut incoming: Incoming,
     path: &Path,
     bytes: u64,
     digest: [u8; 32],
@@ -1114,6 +1131,7 @@ fn publish_incoming(
         let _ = fs::remove_dir_all(&incoming.dir);
         return cycle.fail(0, bytes, "host_write_failed", NOTICE_HOST_WRITE_FAILED.into());
     }
+    incoming.keep();
     echo_record(cycle.device_applied, files_fingerprint(&files));
     if let Some(keep) = incoming.dir.file_name().and_then(OsStr::to_str) {
         cleanup_old_incoming(cycle.clipboard_dir, keep);
@@ -1518,7 +1536,7 @@ async fn receive_file_urls(cycle: &DeviceCycle<'_>, listing: Snapshot) -> Device
         }
     };
 
-    let incoming = match Incoming::create(cycle.clipboard_dir) {
+    let mut incoming = match Incoming::create(cycle.clipboard_dir) {
         Ok(incoming) => incoming,
         Err(detail) => {
             return cycle.fail(0, 0, "device_file_error", format!("{NOTICE_DEVICE_FILE_ERROR} {detail}"));
@@ -1604,6 +1622,7 @@ async fn receive_file_urls(cycle: &DeviceCycle<'_>, listing: Snapshot) -> Device
         let _ = fs::remove_dir_all(&incoming.dir);
         return cycle.fail(0, shown_total, "host_write_failed", NOTICE_HOST_WRITE_FAILED.into());
     }
+    incoming.keep();
     echo_record(cycle.device_applied, files_fingerprint(&local_paths));
     if let Some(keep) = incoming.dir.file_name().and_then(OsStr::to_str) {
         cleanup_old_incoming(cycle.clipboard_dir, keep);
@@ -2180,6 +2199,34 @@ mod tests {
         assert!(!used.contains(&third));
         let reserved = unique_local_name("CON", 0, &[]);
         assert_eq!(reserved, "_CON.bin");
+    }
+
+    #[test]
+    fn incoming_staging_dir_is_removed_on_drop_unless_kept() {
+        let root = std::env::temp_dir().join(format!(
+            "ifluent-clipboard-incoming-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dropped = Incoming::create(&root).expect("create incoming");
+        let dropped_dir = dropped.dir.clone();
+        fs::write(dropped_dir.join("partial.bin"), b"partial").unwrap();
+        assert!(dropped_dir.is_dir());
+        drop(dropped);
+        assert!(!dropped_dir.exists(), "aborted staging folder must be removed");
+
+        let mut kept = Incoming::create(&root).expect("create incoming");
+        let kept_dir = kept.dir.clone();
+        fs::write(kept_dir.join("published.bin"), b"published").unwrap();
+        kept.keep();
+        drop(kept);
+        assert!(
+            kept_dir.join("published.bin").is_file(),
+            "published staging folder stays for the clipboard"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
