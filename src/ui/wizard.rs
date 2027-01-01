@@ -1054,9 +1054,24 @@ impl Renderer {
                             let spec = TextSpec::single(shown, 28.0 * s, 500, color, 36.0 * s);
                             let (iw, ih) = self.text.measure(&spec);
                             let ix = rr.right() - 32.0 * s - iw;
-                            self.text.draw(target, &spec, ix, ry * s + (86.0 * s - ih) / 2.0);
+                            let iy = ry * s + (86.0 * s - ih) / 2.0;
+                            if focused && state.field_selected && !text.is_empty() {
+                                let sel = rect_ltrb(
+                                    ix - 2.0 * s,
+                                    iy - 1.0 * s,
+                                    ix + iw + 2.0 * s,
+                                    iy + ih + 1.0 * s,
+                                );
+                                paint::fill_rr(
+                                    target,
+                                    sel,
+                                    5.0 * s,
+                                    Color::from_rgba8(0, 122, 255, 64),
+                                );
+                            }
+                            self.text.draw(target, &spec, ix, iy);
                             trailing_w = iw / s;
-                            if focused {
+                            if focused && !state.field_selected {
                                 let elapsed = now.saturating_duration_since(state.field_blink).as_secs_f32();
                                 if elapsed % 1.06 < 0.53 {
                                     let caret = rect_ltrb(

@@ -889,18 +889,19 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **292 passed, 0 failed** (292 test
+- `cargo test --release` pada tree ini: **296 passed, 0 failed** (296 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
-  single-instance guard, dan UI baru).
+  single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
+  dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.111.232
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.119.424
   byte**, SHA-256
-  `11BCC04698B51C1891CF20A22EBA9F9FC731E80E471A526D61BD4A0A66223F95`
-  (2027-01-01 15:52:57).
+  `84EE20620FD89C1275E5F3203F2FCD86636116ED3DE54419B1515C2F6D183248`
+  (2027-01-01 16:04:47).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -971,11 +972,20 @@ sebagai event baru.
   kontrol dibuang, input dipotong ke `MAX_FIELD_CHARS = 4096`, `TsIp` melakukan
   trim spasi luar, password mempertahankan spasi. Mengetik dan paste berbagi
   batas 4096 sehingga key nyangkut/clipboard raksasa tidak membekukan paint.
-  Validasi unlock menolak karakter non-ASCII selain kontrol dan aturan PIN.
-- **Drop dan shutdown.** `WM_DROPFILES` diabaikan saat `closing`; drop yang
-  melebihi `MAX_DROP_PATHS = 4096` hanya memproses 4096 path pertama dan
-  memunculkan toast peringatan (helper `drop_overflow_warning`). Nama file
-  senama dalam satu batch di-dedupe case-insensitive oleh `unique_upload_name`.
+  Ctrl+A memilih seluruh field (`field_selected`) dengan highlight di wizard
+  dan Settings; ketikan/paste berikutnya mengganti seleksi, Backspace/Delete
+  mengosongkannya, dan Escape/klik di luar field menghapus fokus. Validasi
+  unlock menolak karakter non-ASCII selain kontrol dan aturan PIN.
+- **Chord keyboard dan klik.** `remote_key_chord` mempertahankan Shift untuk
+  named key (Shift+Tab, Shift+panah, Shift+Home/End, Shift+Delete) selain
+  shortcut Ctrl/Win -> Command; AltGr tetap lewat WM_CHAR. Klik pada field
+  mempertahankan fokus/seleksi, sedangkan klik tombol/stage/title bar/backdrop
+  mem-blur field (`click_keeps_field_focus`).
+- **Drop dan shutdown.** `WM_DROPFILES` diabaikan saat `closing` dan saat modal
+  wizard/settings/cable/confirm terbuka (`drop_is_ignored`); drop yang melebihi
+  `MAX_DROP_PATHS = 4096` hanya memproses 4096 path pertama dan memunculkan
+  toast peringatan (helper `drop_overflow_warning`). Nama file senama dalam satu
+  batch di-dedupe case-insensitive oleh `unique_upload_name`.
   `WM_QUERYENDSESSION`/`WM_ENDSESSION` menjalankan teardown berurutan yang sama
   dengan close biasa, dibatasi `CLOSE_GRACE`.
 - **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
@@ -996,7 +1006,11 @@ sebagai event baru.
   `app::tests::upload_names_are_deduped_case_insensitively_without_losing_extensions`,
   `ui::state::tests::type_char_shares_field_cap_and_ignores_controls`,
   `ui::state::tests::paste_strips_controls_and_respects_focus_and_cap`,
+  `ui::state::tests::select_all_replaces_or_clears_the_focused_field`,
   `ui::state::tests::busy_finish_rejection_clears_pending_without_changing_step`,
+  `ui::tests::remote_key_chord_preserves_shift_and_maps_shortcuts`,
+  `ui::tests::clicks_outside_fields_blur_but_field_hits_keep_focus`,
+  `ui::tests::drops_are_ignored_while_closing_or_modal`,
   `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`,
   `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
   `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`, serta

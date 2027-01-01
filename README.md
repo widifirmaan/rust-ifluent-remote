@@ -83,7 +83,7 @@ cargo test --release
 cargo clippy --all-targets -- -D warnings
 ```
 
-The app reads and writes only `data\` next to the executable. Copy the exe and `data\` folder together to move the setup to another PC; delete `data\` to reset to the wizard. Runtime logs go to `data\logs\ifluent-remote.log`. Current verified offline suite: 292 tests passed.
+The app reads and writes only `data\` next to the executable. Copy the exe and `data\` folder together to move the setup to another PC; delete `data\` to reset to the wizard. Runtime logs go to `data\logs\ifluent-remote.log`. Current verified offline suite: 296 tests passed.
 
 ## Platform Limits
 

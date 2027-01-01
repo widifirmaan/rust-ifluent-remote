@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_BACK, VK_CONTROL,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_A, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_V, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -821,6 +821,9 @@ impl Shell {
         self.mouse = Some((x, y));
         let hit = self.hit_at(x, y);
         let action = hit.as_ref().map(|(a, _)| a.clone());
+        if !click_keeps_field_focus(action.as_ref()) && self.state.focus != FocusField::None {
+            self.state.clear_focus();
+        }
         match action {
             None => {
                 if double {
@@ -1011,6 +1014,16 @@ impl Shell {
                         self.paint(now);
                     }
                 }
+                v if v == VK_DELETE as u32 => {
+                    if self.state.delete_forward(now) {
+                        self.paint(now);
+                    }
+                }
+                v if v == VK_A as u32 && ctrl => {
+                    if self.state.select_all(now) {
+                        self.paint(now);
+                    }
+                }
                 v if v == VK_V as u32 && ctrl => {
                     if let Some(text) = win::clipboard_read_text() {
                         if self.state.paste_text(&text, now) {
@@ -1019,7 +1032,7 @@ impl Shell {
                     }
                 }
                 v if v == VK_ESCAPE as u32 => {
-                    self.state.focus = FocusField::None;
+                    self.state.clear_focus();
                     self.paint(now);
                 }
                 _ => {}
@@ -1048,40 +1061,13 @@ impl Shell {
         let alt = is_down(VK_MENU as i32);
         let win_key = is_down(VK_LWIN as i32) || is_down(VK_RWIN as i32);
         let shift = is_down(VK_SHIFT as i32);
-        // AltGr arrives as Ctrl+Alt without Win; let it through as a text
-        // character instead of turning it into a shortcut chord.
-        let altgr = ctrl && alt && !win_key;
-        if (ctrl || alt || win_key) && !altgr {
-            let Some(name) = shortcut_key(vk) else {
-                return;
-            };
-            let mut modifiers = Vec::new();
-            if ctrl || win_key {
-                // iOS hardware keyboards use Command for select all / copy /
-                // paste / cut / undo, while Windows users press Ctrl (or Win).
-                modifiers.push("cmd".to_string());
-            }
-            if alt {
-                modifiers.push("alt".to_string());
-            }
-            if shift {
-                modifiers.push("shift".to_string());
-            }
+        if let Some((name, modifiers)) = remote_key_chord(vk, ctrl, alt, win_key, shift) {
             self.send(Command::RemoteKey {
                 text: None,
                 name: Some(name),
                 modifiers,
             });
-            return;
         }
-        let Some(name) = named_key(vk) else {
-            return;
-        };
-        self.send(Command::RemoteKey {
-            text: None,
-            name: Some(name.to_string()),
-            modifiers: Vec::new(),
-        });
     }
 
     fn on_char(&mut self, wparam: WPARAM, now: Instant) {
@@ -1236,7 +1222,7 @@ impl Shell {
             WM_KILLFOCUS => {
                 self.cancel_drag();
                 if self.state.focus != FocusField::None {
-                    self.state.focus = FocusField::None;
+                    self.state.clear_focus();
                     self.paint(now);
                 }
                 Some(0)
@@ -1270,9 +1256,11 @@ impl Shell {
             }
             WM_DROPFILES => {
                 let hdrop = wparam as HDROP;
-                if self.closing {
-                    // The window is hidden and teardown is in flight; ignore
-                    // late drops instead of starting work on a dying session.
+                if drop_is_ignored(self.closing, self.state.any_modal_open()) {
+                    // Closing teardown or a modal wizard/settings/cable/confirm
+                    // sheet owns the stage; ignore drops instead of starting an
+                    // upload that would fail against a non-active session or
+                    // steal focus behind the modal.
                     unsafe {
                         DragFinish(hdrop);
                     }
@@ -1376,6 +1364,58 @@ fn shortcut_key(vk: u32) -> Option<String> {
         0x20 => Some("space".to_string()),
         other => named_key(other).map(str::to_string),
     }
+}
+
+/// Resolves a non-text key press into the remote key name and modifiers.
+/// Modifier chords become shortcuts (Ctrl/Win -> Command), while plain named
+/// keys still carry Shift so Shift+Tab, Shift+Arrow, Shift+Home/End and
+/// Shift+Delete reach iOS with the same selection behavior as a hardware
+/// keyboard. AltGr (Ctrl+Alt without Win) is left to WM_CHAR for characters.
+fn remote_key_chord(
+    vk: u32,
+    ctrl: bool,
+    alt: bool,
+    win_key: bool,
+    shift: bool,
+) -> Option<(String, Vec<String>)> {
+    let altgr = ctrl && alt && !win_key;
+    if (ctrl || alt || win_key) && !altgr {
+        let name = shortcut_key(vk)?;
+        let mut modifiers = Vec::new();
+        if ctrl || win_key {
+            // iOS hardware keyboards use Command for select all / copy /
+            // paste / cut / undo, while Windows users press Ctrl (or Win).
+            modifiers.push("cmd".to_string());
+        }
+        if alt {
+            modifiers.push("alt".to_string());
+        }
+        if shift {
+            modifiers.push("shift".to_string());
+        }
+        Some((name, modifiers))
+    } else {
+        let name = named_key(vk)?;
+        let mut modifiers = Vec::new();
+        if shift {
+            modifiers.push("shift".to_string());
+        }
+        Some((name.to_string(), modifiers))
+    }
+}
+
+/// A click on a focusable field keeps focus until its action runs; every
+/// other click (buttons, stage, title bar, modal backdrop) blurs it.
+fn click_keeps_field_focus(action: Option<&HitAction>) -> bool {
+    matches!(
+        action,
+        Some(HitAction::Focus(_)) | Some(HitAction::SettingsRow(SettingsRowKind::Cred))
+    )
+}
+
+/// Drops are ignored during close teardown and while a modal owns the stage.
+fn drop_is_ignored(closing: bool, modal_open: bool) -> bool {
+    closing || modal_open
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1891,5 +1931,55 @@ mod tests {
         let landscape = fit_work_aspect(work, 16.0 / 9.0);
         assert_eq!(size(landscape), (1600, 900));
         assert_eq!((landscape.left, landscape.top), (0, 50));
+    }
+
+    #[test]
+    fn remote_key_chord_preserves_shift_and_maps_shortcuts() {
+        assert_eq!(
+            remote_key_chord(VK_TAB as u32, false, false, false, true),
+            Some(("tab".to_string(), vec!["shift".to_string()]))
+        );
+        assert_eq!(
+            remote_key_chord(VK_LEFT as u32, false, false, false, true),
+            Some(("left".to_string(), vec!["shift".to_string()]))
+        );
+        assert_eq!(
+            remote_key_chord(VK_TAB as u32, false, false, false, false),
+            Some(("tab".to_string(), Vec::new()))
+        );
+        assert_eq!(
+            remote_key_chord(0x5A, true, false, false, true),
+            Some((
+                "z".to_string(),
+                vec!["cmd".to_string(), "shift".to_string()]
+            ))
+        );
+        // AltGr does not become a shortcut chord.
+        assert_eq!(
+            remote_key_chord(VK_RETURN as u32, true, true, false, false),
+            Some(("enter".to_string(), Vec::new()))
+        );
+        // Bare letters are typed through WM_CHAR, not as named keys.
+        assert_eq!(remote_key_chord(0x41, false, false, false, false), None);
+    }
+
+    #[test]
+    fn clicks_outside_fields_blur_but_field_hits_keep_focus() {
+        assert!(click_keeps_field_focus(Some(&HitAction::Focus(
+            FocusField::Cred
+        ))));
+        assert!(click_keeps_field_focus(Some(&HitAction::SettingsRow(
+            SettingsRowKind::Cred
+        ))));
+        assert!(!click_keeps_field_focus(Some(&HitAction::Stage)));
+        assert!(!click_keeps_field_focus(Some(&HitAction::Block)));
+        assert!(!click_keeps_field_focus(None));
+    }
+
+    #[test]
+    fn drops_are_ignored_while_closing_or_modal() {
+        assert!(drop_is_ignored(true, false));
+        assert!(drop_is_ignored(false, true));
+        assert!(!drop_is_ignored(false, false));
     }
 }

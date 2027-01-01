@@ -720,13 +720,24 @@ impl Renderer {
                 let val_spec = TextSpec::single(shown, 26.0 * s, 500, shown_color, 34.0 * s);
                 let (vw, vh) = self.measure(&val_spec);
                 let vx = r.right() - 32.0 * s - vw;
-                self.text.draw(
-                    pix,
-                    &val_spec,
-                    vx,
-                    r.top() + (r.height() - vh) / 2.0,
-                );
+                let vy = r.top() + (r.height() - vh) / 2.0;
+                if cred_focus && state.field_selected && !state.settings_secret.is_empty() {
+                    let sel = rect_ltrb(
+                        vx - 2.0 * s,
+                        vy - 1.0 * s,
+                        vx + vw + 2.0 * s,
+                        vy + vh + 1.0 * s,
+                    );
+                    paint::fill_rr(
+                        pix,
+                        sel,
+                        5.0 * s,
+                        Color::from_rgba8(0, 122, 255, (64.0 * a).round() as u8),
+                    );
+                }
+                self.text.draw(pix, &val_spec, vx, vy);
                 if cred_focus
+                    && !state.field_selected
                     && (now.saturating_duration_since(state.field_blink).as_millis() / 530)
                         .is_multiple_of(2)
                 {

@@ -236,6 +236,9 @@ pub struct UiState {
     pub settings_secret_pending: Option<String>,
     pub focus: FocusField,
     pub focus_since: Instant,
+    /// The entire focused field is selected (Ctrl+A): the next typed or
+    /// pasted text replaces it, and Backspace/Delete clear it.
+    pub field_selected: bool,
 
     /// Set when Finish was sent and no `wizard_done`/`wizard_error` came back
     /// yet; blocks a double-click from sending a second FinishWizard.
@@ -321,6 +324,7 @@ impl Default for UiState {
             settings_secret_pending: None,
             focus: FocusField::None,
             focus_since: Instant::now(),
+            field_selected: false,
             finish_pending: false,
             cable_modal_open: false,
             cable_lead: "Pilih mau memasangkan ulang atau melanjutkan remote lewat kabel.".into(),
@@ -407,15 +411,23 @@ fn grow_field(target: &mut String, ch: char) -> bool {
     true
 }
 
-fn append_pasted(target: &mut String, text: &str) -> bool {
+fn insert_pasted(target: &mut String, text: &str, replace_selected: bool) -> bool {
+    let mut clean = text.chars().filter(|c| !c.is_control());
+    if replace_selected {
+        let chars: Vec<char> = clean.take(MAX_FIELD_CHARS).collect();
+        if chars.is_empty() {
+            return false;
+        }
+        target.clear();
+        target.extend(chars);
+        return true;
+    }
     let room = MAX_FIELD_CHARS.saturating_sub(target.chars().count());
     if room == 0 {
         return false;
     }
     let before = target.len();
-    for ch in text.chars().filter(|c| !c.is_control()).take(room) {
-        target.push(ch);
-    }
+    target.extend(clean.by_ref().take(room));
     target.len() != before
 }
 
@@ -633,7 +645,7 @@ impl UiState {
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.settings_secret_pending = None;
-        self.focus = FocusField::None;
+        self.clear_focus();
     }
 
     /// Force-closes the sheet because another modal takes the stage (wizard
@@ -663,7 +675,7 @@ impl UiState {
     pub fn open_confirm(&mut self, kind: ConfirmKind) {
         self.confirm_kind = Some(kind);
         self.confirm_open = true;
-        self.focus = FocusField::None;
+        self.clear_focus();
     }
 
     pub fn close_confirm(&mut self) {
@@ -737,7 +749,7 @@ impl UiState {
     pub fn set_wizard_step(&mut self, step: u8, now: Instant) -> Vec<Command> {
         self.wizard_step = step;
         self.wizard_scroll = 0.0;
-        self.focus = FocusField::None;
+        self.clear_focus();
         let mut cmds = Vec::new();
         if step == 3 {
             self.ts_error = None;
@@ -793,7 +805,7 @@ impl UiState {
         self.wizard_id = self.wizard_id.wrapping_add(1);
         self.wizard_open = false;
         self.finish_pending = false;
-        self.focus = FocusField::None;
+        self.clear_focus();
         // Mirror the engine: closing cancels an in-flight readiness check and
         // pairing task, so no spinner or pending result survives a reopen.
         if self.prepare_running {
@@ -901,12 +913,18 @@ impl UiState {
     // Single unlock credential lives on the state so the renderer can mask it.
     pub fn pin_clear(&mut self) {
         self.wizard_secret.clear();
+        if self.focus == FocusField::Cred {
+            self.field_selected = false;
+        }
     }
 
     /// Syncs the settings credential editor with the engine snapshot.
     pub fn sync_settings_credential(&mut self) {
         self.settings_secret_original = self.settings.unlock_secret.clone();
         self.settings_secret = self.settings.unlock_secret.clone();
+        if self.focus == FocusField::SettingsCred {
+            self.field_selected = false;
+        }
     }
 
     /// True when the settings credential field differs from the stored one,
@@ -915,10 +933,42 @@ impl UiState {
         self.settings_secret != self.settings_secret_original
     }
 
+    fn focused_field_is_empty(&self) -> bool {
+        match self.focus {
+            FocusField::TsIp => self.ts_ip.is_empty(),
+            FocusField::Cred => self.wizard_secret.is_empty(),
+            FocusField::SettingsCred => self.settings_secret.is_empty(),
+            FocusField::None => true,
+        }
+    }
+
+    pub fn clear_focus(&mut self) {
+        self.focus = FocusField::None;
+        self.field_selected = false;
+    }
+
     pub fn focus_field(&mut self, field: FocusField, now: Instant) {
+        if self.focus != field {
+            self.field_selected = false;
+        }
         self.focus = field;
         self.focus_since = now;
         self.field_blink = now;
+    }
+
+    /// Selects the whole focused field (Ctrl+A). Returns true when the
+    /// selection state changed so the shell repaints the highlight.
+    pub fn select_all(&mut self, now: Instant) -> bool {
+        if self.focus == FocusField::None || self.focused_field_is_empty() {
+            self.field_selected = false;
+            return false;
+        }
+        self.field_blink = now;
+        if self.field_selected {
+            return false;
+        }
+        self.field_selected = true;
+        true
     }
 
     pub fn type_char(&mut self, ch: char, now: Instant) -> bool {
@@ -926,21 +976,44 @@ impl UiState {
         if !ch.is_control() {
             match self.focus {
                 FocusField::TsIp => {
-                    if grow_field(&mut self.ts_ip, ch) {
+                    if self.field_selected && !self.ts_ip.is_empty() {
+                        self.ts_ip.clear();
+                        self.ts_ip.push(ch);
                         self.ts_ip_edited();
                         changed = true;
+                    } else {
+                        self.field_selected = false;
+                        if grow_field(&mut self.ts_ip, ch) {
+                            self.ts_ip_edited();
+                            changed = true;
+                        }
                     }
                 }
                 FocusField::Cred => {
-                    changed = grow_field(&mut self.wizard_secret, ch);
+                    if self.field_selected && !self.wizard_secret.is_empty() {
+                        self.wizard_secret.clear();
+                        self.wizard_secret.push(ch);
+                        changed = true;
+                    } else {
+                        self.field_selected = false;
+                        changed = grow_field(&mut self.wizard_secret, ch);
+                    }
                 }
                 FocusField::SettingsCred => {
-                    changed = grow_field(&mut self.settings_secret, ch);
+                    if self.field_selected && !self.settings_secret.is_empty() {
+                        self.settings_secret.clear();
+                        self.settings_secret.push(ch);
+                        changed = true;
+                    } else {
+                        self.field_selected = false;
+                        changed = grow_field(&mut self.settings_secret, ch);
+                    }
                 }
                 FocusField::None => {}
             }
         }
         if changed {
+            self.field_selected = false;
             self.field_blink = now;
         }
         changed
@@ -962,24 +1035,35 @@ impl UiState {
                 if chars.is_empty() {
                     return false;
                 }
-                let current = self.ts_ip.chars().count();
-                let room = MAX_FIELD_CHARS.saturating_sub(current);
-                chars.truncate(room);
-                if !chars.is_empty() {
-                    self.ts_ip.extend(chars);
-                    self.ts_ip_edited();
-                    changed = true;
+                if self.field_selected {
+                    chars.truncate(MAX_FIELD_CHARS);
+                    if !chars.is_empty() {
+                        self.ts_ip.clear();
+                        self.ts_ip.extend(chars);
+                        self.ts_ip_edited();
+                        changed = true;
+                    }
+                } else {
+                    let current = self.ts_ip.chars().count();
+                    let room = MAX_FIELD_CHARS.saturating_sub(current);
+                    chars.truncate(room);
+                    if !chars.is_empty() {
+                        self.ts_ip.extend(chars);
+                        self.ts_ip_edited();
+                        changed = true;
+                    }
                 }
             }
             FocusField::Cred => {
-                changed = append_pasted(&mut self.wizard_secret, text);
+                changed = insert_pasted(&mut self.wizard_secret, text, self.field_selected);
             }
             FocusField::SettingsCred => {
-                changed = append_pasted(&mut self.settings_secret, text);
+                changed = insert_pasted(&mut self.settings_secret, text, self.field_selected);
             }
             FocusField::None => {}
         }
         if changed {
+            self.field_selected = false;
             self.field_blink = now;
         }
         changed
@@ -989,16 +1073,71 @@ impl UiState {
         let mut changed = false;
         match self.focus {
             FocusField::TsIp => {
-                if self.ts_ip.pop().is_some() {
+                if self.field_selected {
+                    self.field_selected = false;
+                    if !self.ts_ip.is_empty() {
+                        self.ts_ip.clear();
+                        self.ts_ip_edited();
+                        changed = true;
+                    }
+                } else if self.ts_ip.pop().is_some() {
                     self.ts_ip_edited();
                     changed = true;
                 }
             }
             FocusField::Cred => {
-                changed = self.wizard_secret.pop().is_some();
+                if self.field_selected {
+                    self.field_selected = false;
+                    changed = !self.wizard_secret.is_empty();
+                    self.wizard_secret.clear();
+                } else {
+                    changed = self.wizard_secret.pop().is_some();
+                }
             }
             FocusField::SettingsCred => {
-                changed = self.settings_secret.pop().is_some();
+                if self.field_selected {
+                    self.field_selected = false;
+                    changed = !self.settings_secret.is_empty();
+                    self.settings_secret.clear();
+                } else {
+                    changed = self.settings_secret.pop().is_some();
+                }
+            }
+            FocusField::None => {}
+        }
+        if changed {
+            self.field_blink = now;
+        }
+        changed
+    }
+
+    /// Forward Delete: with a full-field selection it clears the field; with
+    /// only the trailing caret it behaves like a no-op (Windows users get
+    /// Backspace for the character before the caret).
+    pub fn delete_forward(&mut self, now: Instant) -> bool {
+        if self.focus == FocusField::None {
+            return false;
+        }
+        if !self.field_selected {
+            return false;
+        }
+        self.field_selected = false;
+        let mut changed = false;
+        match self.focus {
+            FocusField::TsIp => {
+                if !self.ts_ip.is_empty() {
+                    self.ts_ip.clear();
+                    self.ts_ip_edited();
+                    changed = true;
+                }
+            }
+            FocusField::Cred => {
+                changed = !self.wizard_secret.is_empty();
+                self.wizard_secret.clear();
+            }
+            FocusField::SettingsCred => {
+                changed = !self.settings_secret.is_empty();
+                self.settings_secret.clear();
             }
             FocusField::None => {}
         }
@@ -1625,7 +1764,7 @@ impl UiState {
                     cmds.push(cmd);
                 }
                 self.close_confirm();
-                self.focus = FocusField::None;
+                self.clear_focus();
                 self.cable_modal_open = true;
                 let name = str_field(ev, "name");
                 let name = if name.is_empty() { "iPhone" } else { name };
@@ -1677,7 +1816,7 @@ impl UiState {
         self.cred_error = None;
         self.wizard_secret.clear();
         self.settings_secret_pending = None;
-        self.focus = FocusField::None;
+        self.clear_focus();
         self.cable_modal_open = false;
         self.usb_present = false;
         self.hide_clip_card();
@@ -3346,5 +3485,63 @@ mod tests {
         assert!(s.selected_ts.is_none());
         assert!(s.ts_devices.is_empty());
         assert_eq!(s.ts_ip, "100.64.0.77");
+    }
+
+    #[test]
+    fn select_all_replaces_or_clears_the_focused_field() {
+        let now = Instant::now();
+        let mut s = UiState::default();
+        s.focus_field(FocusField::TsIp, now);
+        assert!(!s.select_all(now), "empty field has nothing to select");
+        s.ts_ip = "100.64.0.1".into();
+        assert!(s.select_all(now));
+        assert!(s.field_selected);
+        assert!(!s.select_all(now));
+        assert!(s.type_char('5', now));
+        assert_eq!(s.ts_ip, "5");
+        assert!(!s.field_selected);
+
+        // Paste replaces the selection and strips controls/outer spaces.
+        s.ts_ip = "old".into();
+        assert!(s.select_all(now));
+        assert!(s.paste_text(" 100.64.0.2\r\n", now));
+        assert_eq!(s.ts_ip, "100.64.0.2");
+        assert!(!s.field_selected);
+
+        // Backspace and Delete clear selected credentials.
+        s.focus_field(FocusField::Cred, now);
+        s.wizard_secret = "hunter2".into();
+        assert!(s.select_all(now));
+        assert!(s.backspace(now));
+        assert!(s.wizard_secret.is_empty());
+        assert!(!s.field_selected);
+        s.focus_field(FocusField::SettingsCred, now);
+        s.settings_secret = "hunter2".into();
+        assert!(s.select_all(now));
+        assert!(s.delete_forward(now));
+        assert!(s.settings_secret.is_empty());
+        assert!(!s.delete_forward(now));
+
+        // Selection is cleared when focus changes or the field loses focus.
+        s.settings_secret = "abc".into();
+        assert!(s.select_all(now));
+        s.focus_field(FocusField::Cred, now);
+        assert!(!s.field_selected);
+        s.focus_field(FocusField::SettingsCred, now);
+        assert!(s.select_all(now));
+        s.clear_focus();
+        assert_eq!(s.focus, FocusField::None);
+        assert!(!s.field_selected);
+
+        // A selection at the cap can still be replaced, and a control-only
+        // paste leaves the selection intact.
+        s.focus_field(FocusField::Cred, now);
+        s.wizard_secret = "a".repeat(MAX_FIELD_CHARS);
+        assert!(s.select_all(now));
+        assert!(!s.paste_text("\r\n", now));
+        assert!(s.field_selected);
+        assert!(s.paste_text("new", now));
+        assert_eq!(s.wizard_secret, "new");
+        assert!(!s.field_selected);
     }
 }
