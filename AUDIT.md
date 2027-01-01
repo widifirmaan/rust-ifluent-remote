@@ -889,20 +889,20 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **299 passed, 0 failed** (299 test
+- `cargo test --release` pada tree ini: **300 passed, 0 failed** (300 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
-  batas baca clipboard, dan UI baru).
+  batas baca clipboard dan teks host 64 MB, serta UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.119.936
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.100.480
   byte**, SHA-256
-  `4B6AB7820D77DF4856C5F4A7FE293C8DB320DE3D9C996411CC3C29B88B480D79`
-  (2027-01-01 16:26:27).
+  `2C1B786AF3CC84BA3511F08B95EE158E028CF192A1FFF6CA152BA3CB32A5C3DD`
+  (2027-01-01 16:32:26).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -1012,6 +1012,15 @@ sebagai event baru.
   `clipboard::tests::host_file_snapshot_rejects_size_changes_without_reading_beyond_expected`,
   dan `win::tests::text_roundtrip` kini juga memeriksa
   `clipboard_read_text_bounded`.
+- **Teks clipboard PC -> iPhone dibatasi 64 MB.** `clipboard_read_text_limited`
+  memakai `decode_text_within` yang mendekode UTF-16 secara lossy sambil
+  menghitung budget UTF-8 dan berhenti begitu melebihi `MAX_TEXT_BYTES`;
+  clipboard raksasa ditolak dengan notice `Teks di clipboard PC melebihi batas
+  64 MB. Salin teks yang lebih pendek.` tanpa menyalin seluruh teks ke memori,
+  simetris dengan batas 64 MB arah iPhone -> PC. Test:
+  `win::tests::write_then_read_roundtrip` (batas terbatas pada clipboard nyata)
+  dan `win::tests::limited_text_decode_respects_utf8_budget_and_lossy_surrogates`
+  (budget UTF-8, surrogate pair emoji, unpaired surrogate, dan stop di NUL).
 - **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
   `Local\iFluentRemote-<hash folder exe>` lewat
   `win::acquire_single_instance(exe_dir)` sebelum `AppPaths::init()` menyentuh
@@ -1038,6 +1047,7 @@ sebagai event baru.
   `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`,
   `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
   `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`,
+  `win::tests::limited_text_decode_respects_utf8_budget_and_lossy_surrogates`,
   `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`,
   `clipboard::tests::host_file_snapshot_rejects_size_changes_without_reading_beyond_expected`,
   `files::tests::upload_source_rejects_changed_size_and_bounds_inline_reads`,

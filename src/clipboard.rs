@@ -252,6 +252,8 @@ const NOTICE_DEVICE_FILE_MISSING: &str =
 const NOTICE_DEVICE_FILE_UNSUPPORTED: &str =
     "File di clipboard iPhone memakai bentuk payload yang belum didukung (bukan data inline).";
 const NOTICE_DEVICE_FILE_ERROR: &str = "Gagal mengambil file dari clipboard iPhone.";
+const NOTICE_HOST_TEXT_TOO_LARGE: &str =
+    "Teks di clipboard PC melebihi batas 64 MB. Salin teks yang lebih pendek.";
 const NOTICE_DEVICE_IMAGE_MISSING: &str =
     "Gambar di clipboard iPhone tidak tersedia lagi. Salin ulang gambar di iPhone untuk mencoba lagi.";
 const NOTICE_DEVICE_VIDEO_MISSING: &str = "Video di clipboard iPhone tidak tersedia lagi. Salin ulang video di iPhone untuk mencoba lagi.";
@@ -428,15 +430,29 @@ async fn host_loop(
             handle_host_files(&session, &paths, &events, &stop, &host_sent, &cancel).await;
             continue;
         }
-        let Some(text) = win::clipboard_read_text() else {
-            // Text is advertised but unreadable: another process holds the
-            // clipboard open, so keep last_seq and retry on the next tick.
-            if win::clipboard_has_text() {
+        let text = match win::clipboard_read_text_limited(MAX_TEXT_BYTES as usize) {
+            Some(win::ClipboardText::Text(text)) => text,
+            Some(win::ClipboardText::TooLarge) => {
+                last_seq = seq;
+                notice_once(
+                    &events,
+                    &mut last_notice_seq,
+                    seq,
+                    "host_text_too_large",
+                    NOTICE_HOST_TEXT_TOO_LARGE,
+                );
                 continue;
             }
-            last_seq = seq;
-            notice_once(&events, &mut last_notice_seq, seq, "non_text_unsupported", NOTICE_HOST_OTHER);
-            continue;
+            None => {
+                // Text is advertised but unreadable: another process holds the
+                // clipboard open, so keep last_seq and retry on the next tick.
+                if win::clipboard_has_text() {
+                    continue;
+                }
+                last_seq = seq;
+                notice_once(&events, &mut last_notice_seq, seq, "non_text_unsupported", NOTICE_HOST_OTHER);
+                continue;
+            }
         };
         last_seq = seq;
         if text.is_empty() {

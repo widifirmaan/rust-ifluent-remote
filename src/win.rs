@@ -123,9 +123,64 @@ extern "system" {
     fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
 
-/// Reads CF_UNICODETEXT. Returns None when absent or unreadable.
-pub fn clipboard_read_text() -> Option<String> {
-    clipboard_read_text_bounded(usize::MAX)
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClipboardText {
+    Text(String),
+    TooLarge,
+}
+
+/// Decodes UTF-16 text up to the first NUL while enforcing a UTF-8 byte
+/// budget. Returns None as soon as the text would exceed `max_bytes`, so a
+/// huge clipboard payload is never fully copied into memory.
+fn decode_text_within(units: &[u16], max_bytes: usize) -> Option<String> {
+    let mut out = String::new();
+    for decoded in char::decode_utf16(units.iter().copied().take_while(|&unit| unit != 0)) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            return None;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+/// Reads CF_UNICODETEXT with a UTF-8 byte budget. Returns None when absent or
+/// unreadable, and `TooLarge` when the text exceeds `max_bytes` without
+/// copying it.
+pub fn clipboard_read_text_limited(max_bytes: usize) -> Option<ClipboardText> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 } {
+        return None;
+    }
+    if !open_clipboard_retry() {
+        return None;
+    }
+    let result = (|| {
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
+        if handle.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        if size < 2 {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let units = size / 2;
+        let slice = unsafe { std::slice::from_raw_parts(ptr, units) };
+        let decoded = decode_text_within(slice, max_bytes)
+            .map(ClipboardText::Text)
+            .unwrap_or(ClipboardText::TooLarge);
+        unsafe {
+            GlobalUnlock(handle);
+        }
+        Some(decoded)
+    })();
+    unsafe {
+        CloseClipboard();
+    }
+    result
 }
 
 /// Reads at most `max_units` UTF-16 code units from CF_UNICODETEXT. Field paste
@@ -364,7 +419,10 @@ mod tests {
             // Clipboard can be locked by another process in CI; not a code failure.
             return;
         }
-        assert_eq!(clipboard_read_text().as_deref(), Some(sample));
+        assert_eq!(
+            clipboard_read_text_limited(usize::MAX),
+            Some(ClipboardText::Text(sample.to_string()))
+        );
         assert_eq!(clipboard_read_files(), None);
         let long = "abcdefghijklmnopqrstuvwxyz0123456789";
         if clipboard_write_text(long) {
@@ -373,8 +431,40 @@ mod tests {
                 Some("abcdefgh")
             );
             assert_eq!(clipboard_read_text_bounded(0).as_deref(), Some(""));
-            assert_eq!(clipboard_read_text().as_deref(), Some(long));
+            assert_eq!(
+                clipboard_read_text_bounded(usize::MAX).as_deref(),
+                Some(long)
+            );
+            assert_eq!(
+                clipboard_read_text_limited(8),
+                Some(ClipboardText::TooLarge)
+            );
+            assert_eq!(
+                clipboard_read_text_limited(long.len()),
+                Some(ClipboardText::Text(long.to_string()))
+            );
         }
+    }
+
+    #[test]
+    fn limited_text_decode_respects_utf8_budget_and_lossy_surrogates() {
+        let units: Vec<u16> = "aé😀z\0tail".encode_utf16().collect();
+        // Full text is 1 + 2 + 4 + 1 = 8 UTF-8 bytes; anything less rejects it.
+        assert_eq!(decode_text_within(&units, 7), None);
+        assert_eq!(decode_text_within(&units, 8), Some("aé😀z".to_string()));
+        // Stops at the embedded NUL and never counts trailing bytes.
+        assert_eq!(decode_text_within(&units, 100), Some("aé😀z".to_string()));
+        // Unpaired surrogate becomes U+FFFD (3 UTF-8 bytes).
+        assert_eq!(
+            decode_text_within(&[0xD800, b'x' as u16], 4),
+            Some("\u{FFFD}x".to_string())
+        );
+        assert_eq!(decode_text_within(&[0xD800, b'x' as u16], 3), None);
+        assert_eq!(decode_text_within(&[0xD800], 2), None);
+        assert_eq!(
+            decode_text_within(&[0xD800], 3),
+            Some("\u{FFFD}".to_string())
+        );
     }
 
     #[test]
