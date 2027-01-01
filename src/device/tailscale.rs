@@ -93,6 +93,10 @@ fn file_matches_embedded(path: &Path) -> bool {
 /// Writes the embedded CLI into `data/tools/` when missing or stale.
 /// Only writes inside the provided tools directory.
 pub fn ensure_embedded(tools_dir: &Path) -> Result<PathBuf, String> {
+    // A background scan can still be unpacking when a re-pair wipe clears
+    // data/; serialize with wipe_data so Windows never sees an open/locked file
+    // removal error and the tree is left consistent.
+    let _disk = crate::paths::lock_data_disk();
     let target = embedded_cli_path(tools_dir);
     if file_matches_embedded(&target) {
         return Ok(target);

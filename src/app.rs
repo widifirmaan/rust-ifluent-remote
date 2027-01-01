@@ -1205,28 +1205,35 @@ impl Engine {
     }
 
     fn set_unlock_secret(&mut self, secret: String) {
+        let rejected = |engine: &Self, message: String| {
+            engine.notice("error", message.clone());
+            // Explicit failure reply so the settings sheet drops its pending
+            // handshake instead of waiting forever after a rejected save.
+            engine.emit("settings_updated", json!({ "ok": false, "error": message }));
+        };
         let secret = match validate_unlock_secret(&secret) {
             Ok(s) => s,
             Err(message) => {
-                self.notice("error", message);
+                rejected(self, message);
                 return;
             }
         };
         let mut secrets = match self.vault.load() {
             Ok(s) => s,
             Err(e) => {
-                self.notice("error", format!("data/secrets.enc tidak bisa dibaca: {e}"));
+                rejected(self, format!("data/secrets.enc tidak bisa dibaca: {e}"));
                 return;
             }
         };
         secrets.set_unlock_secret(&secret);
         if let Err(e) = self.vault.save(&secrets) {
-            self.notice("error", format!("Gagal menyimpan data/ terenkripsi: {e}"));
+            rejected(self, format!("Gagal menyimpan data/ terenkripsi: {e}"));
             return;
         }
         self.emit(
             "settings_updated",
             json!({
+                "ok": true,
                 "hasUnlock": !secret.is_empty(),
                 "unlockSecret": secret,
             }),
@@ -4665,7 +4672,8 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        // Invalid numeric PIN is rejected with an error notice, no save/emit.
+        // Invalid numeric PIN is rejected with an error notice plus an
+        // explicit failed reply so the sheet can drop its pending handshake.
         assert!(!engine
             .handle_command(Command::SetUnlockSecret {
                 secret: "12".into(),
@@ -4677,7 +4685,12 @@ mod tests {
             assert!(ev
                 .iter()
                 .any(|(n, p)| n == "notice" && p["kind"] == "error"));
-            assert!(!ev.iter().any(|(n, _)| n == "settings_updated"));
+            let rejected = ev
+                .iter()
+                .find(|(n, _)| n == "settings_updated")
+                .expect("failed settings_updated reply");
+            assert_eq!(rejected.1["ok"], false);
+            assert!(rejected.1.get("unlockSecret").is_none());
         }
 
         events.lock().unwrap().clear();

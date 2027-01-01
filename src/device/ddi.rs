@@ -109,7 +109,7 @@ pub async fn ensure(
         return Ok(());
     }
 
-    let assets = load_assets(ddi_root, progress).await?;
+    let assets = load_assets(ddi_root, progress, cancel).await?;
     check_cancel()?;
 
     if installed.is_some() {
@@ -233,55 +233,98 @@ async fn load_verified(dir: &Path) -> Result<Cryptex1Assets, String> {
         .map_err(|e| format!("aset DDI tidak bisa dibaca: {e}"))
 }
 
+fn cancel_check(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("Pemasangan DDI dibatalkan.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 async fn load_assets(
     ddi_root: &Path,
     progress: &(dyn Fn(&str) + Send + Sync),
+    cancel: &AtomicBool,
 ) -> Result<Cryptex1Assets, String> {
+    cancel_check(cancel)?;
     let cache_dir = ddi_root.join(DDI_BUILD_ID);
     if cache_dir.is_dir() {
         match load_verified(&cache_dir).await {
-            Ok(assets) => return Ok(assets),
-            Err(e) => tracing::warn!("cache DDI tidak valid, mengekstrak ulang dari exe: {e}"),
+            Ok(assets) => {
+                cancel_check(cancel)?;
+                return Ok(assets);
+            }
+            Err(e) => {
+                cancel_check(cancel)?;
+                tracing::warn!("cache DDI tidak valid, mengekstrak ulang dari exe: {e}");
+            }
         }
     }
+    cancel_check(cancel)?;
     progress("Menyiapkan Developer Disk Image dari aplikasi...");
-    unpack_embedded(ddi_root).await
+    cancel_check(cancel)?;
+    unpack_embedded(ddi_root, cancel).await
 }
 
 /// Writes the embedded DDI into a staging directory inside `data/ddi`, writes
 /// the manifest last and only then swaps the complete cache into place, so an
 /// interrupted extraction never leaves a half cache that looks valid.
-async fn unpack_embedded(ddi_root: &Path) -> Result<Cryptex1Assets, String> {
+///
+/// The whole mutation runs under `paths::lock_data_disk()` and re-checks the
+/// cancel flag after taking the lock: a re-pair wipe either runs before this
+/// block (the helper then aborts without creating `data/ddi`) or after it (the
+/// wipe removes the finished cache). Cancellation mid-write removes staging.
+async fn unpack_embedded(
+    ddi_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<Cryptex1Assets, String> {
     verify_asset(&MANIFEST_FILE, MANIFEST_FILE.bytes)?;
     validate_manifest(MANIFEST_FILE.bytes, MANIFEST_NAME)?;
     for file in &PAYLOAD_FILES {
         verify_asset(file, file.bytes)?;
     }
-    std::fs::create_dir_all(ddi_root).map_err(|e| format!("folder DDI gagal dibuat: {e}"))?;
-    let staging = ddi_root.join(format!("tmp-{DDI_BUILD_ID}"));
-    if staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    std::fs::create_dir_all(&staging)
-        .map_err(|e| format!("folder ekstraksi DDI gagal dibuat: {e}"))?;
-    let staged = (|| -> Result<(), String> {
-        for file in &PAYLOAD_FILES {
-            std::fs::write(staging.join(file.name), file.bytes)
-                .map_err(|e| format!("gagal menulis {}: {e}", file.name))?;
-        }
-        std::fs::write(staging.join(MANIFEST_NAME), MANIFEST_FILE.bytes)
-            .map_err(|e| format!("gagal menulis {MANIFEST_NAME}: {e}"))
-    })();
-    if let Err(e) = staged {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
     let cache_dir = ddi_root.join(DDI_BUILD_ID);
-    if cache_dir.exists() {
-        std::fs::remove_dir_all(&cache_dir)
-            .map_err(|e| format!("cache DDI lama gagal dihapus: {e}"))?;
+    {
+        let _disk = crate::paths::lock_data_disk();
+        cancel_check(cancel)?;
+        std::fs::create_dir_all(ddi_root).map_err(|e| format!("folder DDI gagal dibuat: {e}"))?;
+        let staging = ddi_root.join(format!("tmp-{DDI_BUILD_ID}"));
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        cancel_check(cancel)?;
+        std::fs::create_dir_all(&staging)
+            .map_err(|e| format!("folder ekstraksi DDI gagal dibuat: {e}"))?;
+        let staged = (|| -> Result<(), String> {
+            for file in &PAYLOAD_FILES {
+                cancel_check(cancel)?;
+                std::fs::write(staging.join(file.name), file.bytes)
+                    .map_err(|e| format!("gagal menulis {}: {e}", file.name))?;
+            }
+            cancel_check(cancel)?;
+            std::fs::write(staging.join(MANIFEST_NAME), MANIFEST_FILE.bytes)
+                .map_err(|e| format!("gagal menulis {MANIFEST_NAME}: {e}"))?;
+            cancel_check(cancel)
+        })();
+        if let Err(e) = staged {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        if cache_dir.exists() {
+            std::fs::remove_dir_all(&cache_dir)
+                .map_err(|e| format!("cache DDI lama gagal dihapus: {e}"))?;
+        }
+        cancel_check(cancel).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&staging);
+        })?;
+        std::fs::rename(&staging, &cache_dir)
+            .map_err(|e| format!("cache DDI gagal dipindahkan: {e}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            return Err("Pemasangan DDI dibatalkan.".to_string());
+        }
     }
-    std::fs::rename(&staging, &cache_dir).map_err(|e| format!("cache DDI gagal dipindahkan: {e}"))?;
+    cancel_check(cancel)?;
     load_verified(&cache_dir).await
 }
 
@@ -376,5 +419,34 @@ mod tests {
         assert!(verify_asset(&file, b"abc").is_ok());
         assert!(verify_asset(&file, b"ab").unwrap_err().contains("ukuran"));
         assert!(verify_asset(&file, b"abd").unwrap_err().contains("checksum"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_extraction_leaves_no_cache_or_staging() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-ddi-cancel-{stamp}"));
+        let ddi_root = dir.join("data").join("ddi");
+        std::fs::create_dir_all(&ddi_root).unwrap();
+
+        // Cancelled before extraction starts: nothing is written.
+        let cancel = AtomicBool::new(true);
+        let err = load_assets(&ddi_root, &|_| {}, &cancel).await.unwrap_err();
+        assert!(err.contains("dibatalkan"), "{err}");
+        assert!(!ddi_root.join(DDI_BUILD_ID).exists());
+        assert!(!ddi_root.join(format!("tmp-{DDI_BUILD_ID}")).exists());
+
+        // Cancelled from the progress callback right before unpack: the helper
+        // must not create the cache or leave staging behind.
+        let cancel = AtomicBool::new(false);
+        let progress = |_: &str| cancel.store(true, Ordering::Relaxed);
+        let err = load_assets(&ddi_root, &progress, &cancel).await.unwrap_err();
+        assert!(err.contains("dibatalkan"), "{err}");
+        assert!(!ddi_root.join(DDI_BUILD_ID).exists());
+        assert!(!ddi_root.join(format!("tmp-{DDI_BUILD_ID}")).exists());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

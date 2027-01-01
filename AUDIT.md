@@ -671,8 +671,23 @@ sebagai event baru.
   tidak diedit lagi selama menunggu, reply lama atau dari editor yang sudah
   ditutup/dibuka ulang hanya memperbarui `settings_secret_original` (dan
   menyinkronkan editor hanya bila tidak dirty), membiarkan edit serta sheet
-  terbuka. Test `stale_settings_updated_does_not_clobber_a_newer_credential_edit`,
-  `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`.
+  terbuka. `SetUnlockSecret` yang ditolak validasi/vault/save selalu mengirim
+  `settings_updated {ok:false, error}`; UI membuang `settings_secret_pending`
+  tanpa menutup sheet atau menimpa edit yang belum tersimpan. Test
+  `stale_settings_updated_does_not_clobber_a_newer_credential_edit`,
+  `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`,
+  `failed_settings_reply_clears_pending_without_closing_the_sheet`.
+- **Disk / wipe vs helper latar.** `paths::lock_data_disk()` (mutex global)
+  menyerialisasi `wipe_data` terhadap penulis `data/`: ekstraksi DDI
+  (`ddi::unpack_embedded` mengambil lock lalu cek ulang cancel; cancel sebelum/
+  saat menulis menghapus staging `tmp-27C47`, cancel setelah rename menghapus
+  cache; `load_assets` memeriksa cancel sebelum/sesudah verifikasi cache),
+  ekstraksi `tailscale.exe` (`ensure_embedded`), dan logger
+  (`SharedFile::write`/`flush` reopen malas, `detach`). `wipe_data` menahan
+  lock selama `logging::detach_for_wipe()` lalu hapus/rebuild `data/`; urutan
+  lock selalu disk lalu sink log (tidak ada `tracing` di dalam lock disk) agar
+  tidak deadlock rekursif. Test
+  `device::ddi::tests::cancelled_extraction_leaves_no_cache_or_staging`.
 - **Modal/UI.** `cable_detected` menutup settings + confirm + focus dan
   diabaikan saat wizard terbuka; `cable_gone`/`disconnected` hanya membersihkan
   confirm `CableRepair`; `pair_done` pada wizard tertutup tidak membuka/
@@ -723,6 +738,7 @@ sebagai event baru.
   `remember_wifi_ip_ignores_a_stale_host_after_repair`,
   `reconnect_timer_holds_while_the_wizard_is_open`,
   `prepare_and_pairing_guards_block_stale_wizard_work`.
+  `device/ddi.rs`: `cancelled_extraction_leaves_no_cache_or_staging`.
   `config.rs`: `update_if_rejects_stale_host_after_reset`.
   `ui/state.rs`: `begin_finish_blocks_double_submit_until_a_result_arrives`,
   `pair_done_with_closed_wizard_keeps_it_closed_and_idle`,
@@ -733,6 +749,7 @@ sebagai event baru.
   `wizard_open_suppresses_cable_modal_and_closes_any_open_prompt`,
   `wizard_close_returns_wizard_close_command`,
   `pair_progress_after_cancel_is_ignored_until_pair_done_clears_it`,
+  `failed_settings_reply_clears_pending_without_closing_the_sheet`,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
   `cable_detected_closes_settings_and_confirm_and_ignores_open_wizard`,
   `cable_disconnect_and_gone_clear_only_cable_confirmation`,
@@ -758,16 +775,16 @@ sebagai event baru.
   baru belum dijalankan pada commit ini (tidak ada iPhone USB saat build).
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **239 passed, 0 failed** (239 test
+- `cargo test --release` pada tree ini: **241 passed, 0 failed** (241 test
   terdaftar; termasuk seluruh test race, upload, cable, frame-still, kredensial,
-  media/decoder token, dan UI baru).
+  media/decoder token, DDI cancel, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **69.976.576
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.001.152
   byte**, SHA-256
-  `568A9E02E7FE215ADCF70229C4F6B655F5BA2F0DC24F55FBF6B0AEB314A16F49`
-  (2027-01-01 09:25:18).
+  `CEF92C72B8974FAB4E5D8BF7C2734A7DA788F8FF85EAE95F42B0BDE8A5C6D7C0`
+  (2027-01-01 09:34:34).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`

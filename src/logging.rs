@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing_subscriber::fmt::writer::{MakeWriter, MakeWriterExt};
 
+use crate::paths::lock_data_disk;
+
 static LOG_SINK: OnceLock<SharedFile> = OnceLock::new();
 
 /// File-only logger. No secrets are ever passed to tracing. The file handle is
@@ -27,8 +29,18 @@ pub fn init(log_file: &Path) -> Result<(), String> {
 /// Closes the log file without shutting down the subscriber. Safe to call
 /// before deleting `data/`; subsequent writes reopen the file lazily.
 pub fn detach() {
+    let _disk = lock_data_disk();
     if let Some(sink) = LOG_SINK.get() {
         sink.detach();
+    }
+}
+
+/// Same as [`detach`] for callers that already hold `lock_data_disk()`
+/// (`AppPaths::wipe_data`): closes the log handle before `data/logs` is
+/// deleted without re-acquiring the non-reentrant disk lock.
+pub(crate) fn detach_for_wipe() {
+    if let Some(sink) = LOG_SINK.get() {
+        sink.detach_locked();
     }
 }
 
@@ -54,6 +66,11 @@ impl SharedFile {
     }
 
     fn detach(&self) {
+        let _disk = lock_data_disk();
+        self.detach_locked();
+    }
+
+    fn detach_locked(&self) {
         if let Ok(mut sink) = self.0.lock() {
             sink.file.take();
         }
@@ -76,6 +93,10 @@ impl SharedFile {
 
 impl Write for SharedFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Serialize lazy reopen/write with a re-pair wipe: a background task
+        // logging during the wipe must not reopen or lock `data/logs` while it
+        // is being deleted. It reopens after the wipe into the fresh tree.
+        let _disk = lock_data_disk();
         match self.0.lock() {
             Ok(mut sink) => {
                 Self::reopen(&mut sink);
@@ -88,6 +109,7 @@ impl Write for SharedFile {
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        let _disk = lock_data_disk();
         match self.0.lock() {
             Ok(mut sink) => match sink.file.as_mut() {
                 Some(file) => file.flush(),

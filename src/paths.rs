@@ -1,7 +1,18 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static DATA_DISK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes destructive `data/` maintenance (re-pair wipe) against background
+/// helpers that write into `data/` (DDI extraction), so a wipe cannot unlink a
+/// cache tree while a helper is staging or renaming it — and a helper that was
+/// already running when the wipe fired cannot recreate `data/ddi` afterwards.
+pub(crate) fn lock_data_disk() -> MutexGuard<'static, ()> {
+    DATA_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Every byte this app writes lives under `<exe dir>/data`.
 /// No AppData, no registry, no %TEMP%, no Credential Manager.
@@ -69,6 +80,10 @@ impl AppPaths {
     /// empty directory tree. The caller must close the open log handle first;
     /// on Windows an open file cannot be unlinked.
     pub fn wipe_data(&self) -> Result<(), String> {
+        let _disk = lock_data_disk();
+        // Close the log handle while holding the disk lock so no background
+        // task can reopen it between detach and deletion.
+        crate::logging::detach_for_wipe();
         let mut first_error: Option<String> = None;
         if self.data.is_dir() {
             let entries = fs::read_dir(&self.data)

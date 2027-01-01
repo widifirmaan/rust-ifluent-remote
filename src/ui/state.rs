@@ -1431,6 +1431,15 @@ impl UiState {
                 }
             }
             "settings_updated" => {
+                if ev.get("ok").and_then(Value::as_bool) == Some(false) {
+                    // Rejected save (validation/vault error): the sheet stays
+                    // open on the edited value, but the pending handshake is
+                    // over so a later close can send a corrected value.
+                    if self.settings_secret_pending.is_some() {
+                        self.settings_secret_pending = None;
+                    }
+                    return cmds;
+                }
                 if let Some(has) = ev.get("hasUnlock").and_then(Value::as_bool) {
                     self.has_unlock = has;
                 }
@@ -2706,6 +2715,28 @@ mod tests {
             now,
         );
         assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
+    }
+
+    #[test]
+    fn failed_settings_reply_clears_pending_without_closing_the_sheet() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.settings.unlock_secret = "hunter2".into();
+        s.sync_settings_credential();
+        s.settings_secret = "12".into();
+        assert!(s.settings_credential_dirty());
+        s.settings_secret_pending = Some("12".into());
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"ok": false, "error": "PIN angka harus 4-8 digit."}),
+            now,
+        );
+        assert!(s.settings_open, "rejected save leaves the sheet open");
+        assert!(s.settings_secret_pending.is_none());
+        assert_eq!(s.settings_secret, "12");
+        assert_eq!(s.settings.unlock_secret, "hunter2");
+        assert!(s.settings_credential_dirty());
     }
 
     #[test]
