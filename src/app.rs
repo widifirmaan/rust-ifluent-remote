@@ -2347,7 +2347,7 @@ impl Engine {
                     format!("Unggahan {failed_name} dibatalkan karena sesi berakhir."),
                 );
             };
-            for (path, name, _size) in queue {
+            for (path, name, size) in queue {
                 if cancelled() {
                     cancel_once(sent, total, &name);
                     return;
@@ -2370,7 +2370,7 @@ impl Engine {
                     is_cancelled: &cancelled,
                     on_progress: &mut progress,
                 };
-                match files::upload_to_ifluent(&session, &path, &name, &mut transfer).await {
+                match files::upload_to_ifluent(&session, &path, &name, size, &mut transfer).await {
                     Ok(written) => {
                         sent = sent.saturating_add(written);
                         ok_count += 1;

@@ -889,19 +889,20 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **297 passed, 0 failed** (297 test
+- `cargo test --release` pada tree ini: **298 passed, 0 failed** (298 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
-  tabrakan nama file clipboard case-insensitive, dan UI baru).
+  tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
+  dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.103.040
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.097.920
   byte**, SHA-256
-  `8A84B9B3BF131ECAFCFA6E3395BF3FADAB520283F44794B0911DD05FA14DA412`
-  (2027-01-01 16:16:14).
+  `B2DA5A5F3A541277AFFAF4600DE52417C0C35912113CCECA6CD36B0561AB8C0D`
+  (2027-01-01 16:22:09).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -988,6 +989,14 @@ sebagai event baru.
   batch di-dedupe case-insensitive oleh `unique_upload_name`.
   `WM_QUERYENDSESSION`/`WM_ENDSESSION` menjalankan teardown berurutan yang sama
   dengan close biasa, dibatasi `CLOSE_GRACE`.
+- **File upload yang berubah saat dipilih.** `open_upload_source` membuka file
+  lalu memeriksa ukuran handle terhadap ukuran preflight; file yang tumbuh,
+  menyusut, atau diganti saat antrean berjalan ditolak dengan pesan jelas
+  (`Ukuran file berubah sejak dipilih ...; tarik ulang file.`) sebelum koneksi
+  jaringan, sehingga total progress batch tetap akurat. Payload inline (<= 500
+  B) dibaca lewat `read_inline` dengan `take(size)` sehingga file yang tumbuh
+  tidak pernah dibaca melebihi snapshot ke memori; file yang menyusut ditolak.
+  Test: `files::tests::upload_source_rejects_changed_size_and_bounds_inline_reads`.
 - **Nama file clipboard Device -> PC tidak saling menimpa.** `unique_local_name`
   kini memakai `local_name_collides` yang melipat huruf (`to_lowercase`), karena
   direktori Windows case-insensitive: `Report.TXT` dan `report.txt` (atau nama
@@ -1021,6 +1030,7 @@ sebagai event baru.
   `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
   `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`,
   `clipboard::tests::unique_local_names_avoid_windows_case_and_sanitization_collisions`,
+  `files::tests::upload_source_rejects_changed_size_and_bounds_inline_reads`,
   serta pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
   `unlock_secret_validation_accepts_empty_pin_and_password`, dan
   `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`.

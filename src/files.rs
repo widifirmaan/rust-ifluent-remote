@@ -329,6 +329,40 @@ fn upload_confirmation_ok(confirm: &[u8; UPLOAD_CONFIRM_LEN]) -> bool {
     &confirm[..8] == MAGIC
 }
 
+/// Opens the dropped file and verifies it still matches the size chosen during
+/// preflight. A file that grew, shrank, or was replaced while queued is
+/// rejected with a clear message instead of corrupting progress totals or
+/// reading an unbounded amount into memory.
+fn open_upload_source(local: &Path, expected_size: u64) -> Result<(File, u64), String> {
+    let source = File::open(local).map_err(|e| format!("Buka file sumber gagal: {e}"))?;
+    let size = source
+        .metadata()
+        .map_err(|e| format!("Baca file sumber gagal: {e}"))?
+        .len();
+    if size != expected_size {
+        return Err(format!(
+            "Ukuran file berubah sejak dipilih ({} B -> {} B); tarik ulang file.",
+            expected_size, size
+        ));
+    }
+    Ok((source, size))
+}
+
+/// Reads an inline (<= 500 B) payload as a snapshot of exactly `size` bytes.
+/// `take` bounds the read even if the file grows mid-read; a file that shrank
+/// is rejected rather than proposed with the wrong `FileSize`.
+fn read_inline(source: &mut File, size: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(size.min(MAX_INLINE_DATA) as usize);
+    std::io::Read::by_ref(source)
+        .take(size)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Baca file sumber gagal: {e}"))?;
+    if bytes.len() as u64 != size {
+        return Err("File sumber berakhir sebelum ukuran yang dijanjikan.".to_string());
+    }
+    Ok(bytes)
+}
+
 /// Uploads `local` to `remote_path` in `domain`, streaming the bytes over the
 /// data port. Runs on a blocking thread for local disk reads; the control
 /// session stays async. `Transfer::on_progress` receives bytes actually handed
@@ -337,6 +371,7 @@ pub async fn upload_file(
     session: &Session,
     domain: &Domain,
     local: &Path,
+    expected_size: u64,
     remote_path: &str,
     transfer: &mut Transfer<'_>,
 ) -> Result<u64, String> {
@@ -345,24 +380,17 @@ pub async fn upload_file(
     if cancelled() {
         return Err(CANCELLED.to_string());
     }
-    let size = std::fs::metadata(local)
-        .map_err(|e| format!("Baca file sumber gagal: {e}"))?
-        .len();
+    let (mut source, size) = open_upload_source(local, expected_size)?;
     if size > MAX_FILE_SIZE {
         return Err(format!("File ({size} B) melebihi batas 1 GiB."));
     }
     if cancelled() {
         return Err(CANCELLED.to_string());
     }
-    let mut source = File::open(local).map_err(|e| format!("Buka file sumber gagal: {e}"))?;
     let inline = if size == 0 {
         None
     } else if size <= MAX_INLINE_DATA {
-        let mut bytes = Vec::with_capacity(size as usize);
-        source
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Baca file sumber gagal: {e}"))?;
-        Some(bytes)
+        Some(read_inline(&mut source, size)?)
     } else {
         None
     };
@@ -451,6 +479,7 @@ pub async fn upload_to_ifluent(
     session: &Session,
     local: &Path,
     file_name: &str,
+    expected_size: u64,
     transfer: &mut Transfer<'_>,
 ) -> Result<u64, String> {
     let cancelled = || (transfer.is_cancelled)();
@@ -468,7 +497,7 @@ pub async fn upload_to_ifluent(
     }
     drop(service);
     let remote = format!("iFluent/{file_name}");
-    upload_file(session, &domain, local, &remote, transfer).await
+    upload_file(session, &domain, local, expected_size, &remote, transfer).await
 }
 
 /// Progress is reported as bytes actually written to disk, never as a guess.
@@ -724,6 +753,31 @@ mod tests {
         assert_eq!(dict.get("command").and_then(|v| v.as_string()), Some("SET"));
         let items = dict.get("items").and_then(|v| v.as_array()).expect("items");
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn upload_source_rejects_changed_size_and_bounds_inline_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "ifluent-files-inline-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.bin");
+        std::fs::write(&path, b"abcdefgh").unwrap();
+
+        let (mut source, size) = open_upload_source(&path, 8).unwrap();
+        assert_eq!(size, 8);
+        // An inline read never consumes beyond the declared snapshot size even
+        // when the file on disk is longer.
+        assert_eq!(read_inline(&mut source, 4).unwrap(), b"abcd");
+        // A file that shrank before the read is rejected, not truncated silently.
+        let (mut source, _) = open_upload_source(&path, 8).unwrap();
+        assert!(read_inline(&mut source, 12).is_err());
+        // A size change between preflight and upload is rejected with a clear
+        // message before any network work starts.
+        assert!(open_upload_source(&path, 7).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
