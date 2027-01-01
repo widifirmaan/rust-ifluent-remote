@@ -7,6 +7,18 @@ use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use serde::Serialize;
 
+/// Human-readable name this computer sends to the iPhone in pair-setup and
+/// device-info records. USB pairing, Wi-Fi and Tailscale must all use the
+/// same value; `Settings::host_id` is an internal random UUID and must never
+/// be published as `sendingHost`.
+pub fn sending_host() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ifluent-remote".to_string())
+}
+
 /// Services the app cannot run without once a tunnel is up. They are
 /// advertised by `remotepairingd` only when Developer Mode is on, the
 /// Developer Disk Image is mounted and iOS is 27+.
@@ -108,6 +120,13 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sending_host_is_trimmed_and_non_empty() {
+        let host = sending_host();
+        assert!(!host.is_empty());
+        assert_eq!(host, host.trim());
+    }
 
     #[test]
     fn connect_error_display_uses_message() {

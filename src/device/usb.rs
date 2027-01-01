@@ -19,7 +19,9 @@ const SAVE_RECORD_TIMEOUT: Duration = Duration::from_secs(6);
 const RP_SERVICE_TIMEOUT: Duration = Duration::from_secs(12);
 const RP_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const USB_CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
-const WIFI_WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WIFI_LOCKDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+const WIFI_LOCKDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(4);
+const WIFI_RP_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const WIFI_LOCKDOWN_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,9 +212,9 @@ pub async fn list_usb_devices() -> Result<Vec<UsbDevice>, String> {
         .await
         .map_err(|_| "usbmuxd tidak menjawab. Pastikan layanan Apple Mobile Device berjalan.".to_string())?
         .map_err(usbmux_error)?;
-    let devices = mux
-        .get_devices()
+    let devices = tokio::time::timeout(LOCKDOWN_TIMEOUT, mux.get_devices())
         .await
+        .map_err(|_| "Daftar perangkat USB timeout. Pastikan layanan Apple Mobile Device berjalan.".to_string())?
         .map_err(|e| format!("Gagal membaca daftar perangkat USB: {e}"))?;
     let mut out = Vec::new();
     for dev in devices {
@@ -446,36 +448,53 @@ where
             )
         }
     };
-    let mut rpc = service
-        .into_client(sending_host)
-        .map_err(|e| format!("Gagal membuka kanal RPPairing: {e}"))?;
-    let mut rpf = RpPairingFile::generate(sending_host);
-    match tokio::time::timeout(
-        RP_CONNECT_TIMEOUT,
-        rpc.connect(&mut rpf, async || "000000".to_string()),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("RPPairing lewat USB gagal: {e}")),
-        Err(_) => {
-            return Err(
-                "RPPairing tidak menjawab dalam 25 detik. Buka kunci iPhone, pastikan Developer Mode aktif, lalu pasangkan ulang."
-                    .to_string(),
-            )
+    let rp_pairing = {
+        let mut rpc = service
+            .into_client(sending_host)
+            .map_err(|e| format!("Gagal membuka kanal RPPairing: {e}"))?;
+        let mut rpf = RpPairingFile::generate(sending_host);
+        match tokio::time::timeout(
+            RP_CONNECT_TIMEOUT,
+            rpc.connect(&mut rpf, async || "000000".to_string()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("RPPairing lewat USB gagal untuk {}: {e}", device.udid);
+                return Err(format!("RPPairing lewat USB gagal: {e}"));
+            }
+            Err(_) => {
+                tracing::warn!("RPPairing lewat USB timeout untuk {}", device.udid);
+                return Err(
+                    "RPPairing tidak menjawab dalam 25 detik. Buka kunci iPhone, pastikan Developer Mode aktif, lalu pasangkan ulang."
+                        .to_string(),
+                )
+            }
         }
-    }
+        // Drop the pair-setup connection before reopening lockdown and the
+        // RPPairing channel for Wi-Fi activation; keeping the old channel open
+        // races remoted on iOS and used to leave the second verify hanging.
+        rpf.to_bytes()
+    };
 
-    let rp_pairing = rpf.to_bytes();
     let provider = provider_of(&device);
-    if enable_wifi_over_usb(&provider, &rp_pairing, sending_host).await {
+    progress("wifi_enable", "Mengaktifkan Wi-Fi sync dan Remote Pairing di iPhone...");
+    let (lockdown_ok, wifi_confirmed) =
+        enable_wifi_over_usb(&provider, &rp_pairing, sending_host).await;
+    if wifi_confirmed {
         tracing::info!(
             "Wi-Fi lockdown & Remote Pairing diaktifkan lewat USB untuk {}",
             device.udid
         );
+    } else if lockdown_ok {
+        tracing::warn!(
+            "EnableWifiConnections tersimpan, tetapi validasi RPPairing lewat USB belum terkonfirmasi untuk {}",
+            device.udid
+        );
     } else {
-        tracing::debug!(
-            "aktivasi Wi-Fi lewat USB tidak terkonfirmasi untuk {}",
+        tracing::warn!(
+            "aktivasi Wi-Fi lewat USB gagal untuk {}; koneksi USB tetap dipakai",
             device.udid
         );
     }
@@ -495,63 +514,176 @@ fn provider_of(device: &UsbmuxdDevice) -> idevice::provider::UsbmuxdProvider {
     device.to_provider(UsbmuxdAddr::default(), "ifluent-remote")
 }
 
-/// Enables iOS `com.apple.mobile.wireless_lockdown` (Wi-Fi sync + Wi-Fi
-/// debugging) and wakes the `_remotepairing._tcp` listener by running an
-/// RPPairing pair-verify + validate over the USB lockdown channel. Without
-/// these two values the iPhone keeps Wi-Fi lockdown/RP asleep after the cable
-/// is unplugged. Best effort: a refusal never breaks the USB session.
-async fn enable_wifi_over_usb(
+/// Enables iOS `com.apple.mobile.wireless_lockdown` (Wi-Fi sync required,
+/// Wi-Fi debugging best-effort) over USB lockdown. Each step has its own
+/// timeout and logs why it failed; a refusal never breaks the USB session.
+async fn set_wifi_lockdown(
+    provider: &idevice::provider::UsbmuxdProvider,
+) -> bool {
+    let step = async {
+        let mut lockdown = tokio::time::timeout(
+            WIFI_LOCKDOWN_STEP_TIMEOUT,
+            LockdownClient::connect(provider),
+        )
+        .await
+        .map_err(|_| "lockdown connect timeout".to_string())?
+        .map_err(|e| format!("lockdown connect gagal: {e}"))?;
+        let pairing = provider
+            .get_pairing_file()
+            .await
+            .map_err(|e| format!("pair record tidak terbaca: {e}"))?;
+        tokio::time::timeout(WIFI_LOCKDOWN_STEP_TIMEOUT, lockdown.start_session(&pairing))
+            .await
+            .map_err(|_| "lockdown start_session timeout".to_string())?
+            .map_err(|e| format!("lockdown start_session gagal: {e}"))?;
+        tokio::time::timeout(
+            WIFI_LOCKDOWN_STEP_TIMEOUT,
+            lockdown.set_value(
+                "EnableWifiConnections",
+                plist::Value::Boolean(true),
+                Some(WIFI_LOCKDOWN_DOMAIN),
+            ),
+        )
+        .await
+        .map_err(|_| "EnableWifiConnections timeout".to_string())?
+        .map_err(|e| format!("EnableWifiConnections ditolak: {e}"))?;
+        // Debugging is optional; older iOS builds may not expose the key.
+        match tokio::time::timeout(
+            WIFI_LOCKDOWN_STEP_TIMEOUT,
+            lockdown.set_value(
+                "EnableWifiDebugging",
+                plist::Value::Boolean(true),
+                Some(WIFI_LOCKDOWN_DOMAIN),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("EnableWifiDebugging tidak didukung: {e}"),
+            Err(_) => tracing::debug!("EnableWifiDebugging timeout"),
+        }
+        Ok::<(), String>(())
+    };
+    match tokio::time::timeout(WIFI_LOCKDOWN_TIMEOUT, step).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            tracing::warn!("aktivasi Wi-Fi lockdown lewat USB gagal: {e}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("aktivasi Wi-Fi lockdown lewat USB timeout total");
+            false
+        }
+    }
+}
+
+/// Runs pair-verify + validate for the saved RPPairing key over the USB
+/// lockdown channel. This wakes `_remotepairing._tcp` on iOS. Returns whether
+/// the saved key was accepted; transport/protocol errors are logged and false.
+async fn validate_rp_over_usb(
     provider: &idevice::provider::UsbmuxdProvider,
     rp_bytes: &[u8],
     sending_host: &str,
 ) -> bool {
-    let fut = async {
-        if let Ok(mut lockdown) = LockdownClient::connect(provider).await {
-            if let Ok(pairing) = provider.get_pairing_file().await {
-                if lockdown.start_session(&pairing).await.is_ok() {
-                    let _ = lockdown
-                        .set_value(
-                            "EnableWifiConnections",
-                            plist::Value::Boolean(true),
-                            Some(WIFI_LOCKDOWN_DOMAIN),
-                        )
-                        .await;
-                    let _ = lockdown
-                        .set_value(
-                            "EnableWifiDebugging",
-                            plist::Value::Boolean(true),
-                            Some(WIFI_LOCKDOWN_DOMAIN),
-                        )
-                        .await;
-                }
-            }
-        }
-        let Ok(service) = RemotePairingLockdownService::connect(provider).await else {
-            return false;
-        };
-        let Ok(mut client) = service.into_client(sending_host) else {
-            return false;
-        };
-        if client.attempt_pair_verify().await.is_err() {
+    let mut rpf = match RpPairingFile::from_bytes(rp_bytes) {
+        Ok(rpf) => rpf,
+        Err(e) => {
+            tracing::warn!("RPPairing record tidak bisa dibaca untuk validasi USB: {e}");
             return false;
         }
-        let Ok(mut rpf) = RpPairingFile::from_bytes(rp_bytes) else {
-            return false;
-        };
-        client.validate_pairing(&mut rpf).await.is_ok()
     };
-    tokio::time::timeout(WIFI_WAKE_TIMEOUT, fut).await.unwrap_or(false)
+    let service = match tokio::time::timeout(
+        WIFI_LOCKDOWN_STEP_TIMEOUT,
+        RemotePairingLockdownService::connect(provider),
+    )
+    .await
+    {
+        Ok(Ok(service)) => service,
+        Ok(Err(e)) => {
+            tracing::warn!("RemotePairingLockdownService lewat USB gagal: {e}");
+            return false;
+        }
+        Err(_) => {
+            tracing::warn!("RemotePairingLockdownService lewat USB timeout");
+            return false;
+        }
+    };
+    let mut client = match service.into_client(sending_host) {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::warn!("kanal RPPairing lewat USB gagal: {e}");
+            return false;
+        }
+    };
+    match tokio::time::timeout(WIFI_RP_STEP_TIMEOUT, client.attempt_pair_verify()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!("pair-verify RPPairing lewat USB gagal: {e}");
+            return false;
+        }
+        Err(_) => {
+            tracing::warn!("pair-verify RPPairing lewat USB timeout");
+            return false;
+        }
+    }
+    match tokio::time::timeout(
+        WIFI_RP_STEP_TIMEOUT,
+        client.validate_pairing(&mut rpf),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            tracing::warn!("validate_pairing RPPairing lewat USB gagal: {e}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("validate_pairing RPPairing lewat USB timeout");
+            false
+        }
+    }
+}
+
+/// Enables Wi-Fi lockdown and wakes the Remote Pairing listener over USB.
+/// Returns `(lockdown_enabled, saved_key_confirmed)`. Best effort: a refusal
+/// never breaks the USB session.
+async fn enable_wifi_over_usb(
+    provider: &idevice::provider::UsbmuxdProvider,
+    rp_bytes: &[u8],
+    sending_host: &str,
+) -> (bool, bool) {
+    let lockdown_ok = set_wifi_lockdown(provider).await;
+    let wifi_confirmed = validate_rp_over_usb(provider, rp_bytes, sending_host).await;
+    (lockdown_ok, wifi_confirmed)
 }
 
 /// Wakes Wi-Fi lockdown and the Remote Pairing Wi-Fi listener over USB for an
 /// attached, already-paired iPhone. Returns whether iOS confirmed the saved
 /// RPPairing key over USB. Never shows a pairing prompt.
 pub async fn wake_wifi_over_usb(udid: &str, rp_bytes: &[u8], sending_host: &str) -> bool {
-    let Ok(Some(device)) = find_usb_device(Some(udid)).await else {
-        return false;
+    let device = match find_usb_device(Some(udid)).await {
+        Ok(Some(device)) => device,
+        Ok(None) => {
+            tracing::debug!("wake_wifi_over_usb: {} tidak terhubung lewat USB", udid);
+            return false;
+        }
+        Err(e) => {
+            tracing::warn!("wake_wifi_over_usb: pencarian USB gagal: {e}");
+            return false;
+        }
     };
     let provider = provider_of(&device);
-    enable_wifi_over_usb(&provider, rp_bytes, sending_host).await
+    let (lockdown_ok, wifi_confirmed) =
+        enable_wifi_over_usb(&provider, rp_bytes, sending_host).await;
+    if !lockdown_ok || !wifi_confirmed {
+        tracing::debug!(
+            "wake_wifi_over_usb {}: lockdown={} confirmed={}",
+            udid,
+            lockdown_ok,
+            wifi_confirmed
+        );
+    }
+    wifi_confirmed
 }
 
 async fn paused_after_drop<F>(

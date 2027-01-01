@@ -4,6 +4,7 @@
 //! Everything here is driven by `Command` values from the UI and reports back
 //! through the `Emit` callback. The engine never touches windowing APIs.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -18,7 +19,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::clipboard::{self, ClipboardEvent, ClipboardHandle, ClipboardSignal};
-use crate::config::{valid_idle_seconds, ConfigStore};
+use crate::config::{valid_idle_seconds, ConfigStore, Settings};
 use crate::device::{
     ddi, network, tailscale, usb, ConnectError, ConnectFailure, Session, Transport,
 };
@@ -26,7 +27,7 @@ use crate::display::{self, MediaEvent, MediaHandle};
 use crate::files;
 use crate::input::{self, Hid};
 use crate::logging;
-use crate::vault::{encode_b64, Vault};
+use crate::vault::{encode_b64, Secrets, Vault};
 use crate::video::VideoBus;
 
 pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -435,6 +436,7 @@ struct HidHandle {
 struct ReconnectCtx {
     udid: String,
     host_id: String,
+    sending_host: String,
     rp: Vec<u8>,
     pair_record: Vec<u8>,
     tailscale_ip: Option<IpAddr>,
@@ -475,7 +477,7 @@ impl ReconnectCtx {
                 .map_err(|e| ConnectError::transient(format!("Koneksi lewat kabel gagal: {e}"))),
             Transport::Wifi => {
                 let (session, ip) = network::connect_wifi(
-                    &self.host_id,
+                    &self.sending_host,
                     &self.rp,
                     &self.pair_record,
                     self.cached_wifi_ip(),
@@ -488,7 +490,7 @@ impl ReconnectCtx {
                 let ip = self.tailscale_ip.ok_or_else(|| {
                     ConnectError::transient("Tailscale belum dipilih di wizard.")
                 })?;
-                network::connect_tailscale(ip, 0, &self.host_id, &self.rp).await
+                network::connect_tailscale(ip, 0, &self.sending_host, &self.rp).await
             }
         }
     }
@@ -536,6 +538,26 @@ enum State {
     Idle,
     Connecting { task: JoinHandle<()> },
     Active(Box<Active>),
+}
+
+/// A post-await step of a command. If newer UI commands arrived while the
+/// command was awaiting teardown/stop work, the loop processes those commands
+/// first and only then runs this continuation, revalidating the captured
+/// intent epochs/state so a superseded step (wizard closed, cancelled, wiped,
+/// disconnected) cannot spawn background work.
+enum Deferred {
+    StartPair {
+        udid: Option<String>,
+        wizard_id: u64,
+        intent: u64,
+    },
+    FinishConnect {
+        intent: u64,
+    },
+    CableUsbConnect {
+        ctx: ReconnectCtx,
+        intent: u64,
+    },
 }
 
 pub struct Engine {
@@ -614,6 +636,14 @@ pub struct Engine {
     /// Mirrors the UI wizard/modal: while true the cable prompt must never
     /// open behind or on top of the wizard.
     wizard_active: bool,
+    /// Lifecycle epochs bumped at intent-changing command boundaries so
+    /// deferred post-await continuations can detect a newer user intent.
+    pair_intent_epoch: u64,
+    connect_intent_epoch: u64,
+    /// Commands that arrived while an async handler was awaiting, plus
+    /// continuations waiting for those commands to linearize first.
+    backlog: VecDeque<Command>,
+    deferred: VecDeque<Deferred>,
     ready: bool,
 }
 
@@ -674,6 +704,10 @@ impl Engine {
             cable_probe_id: 0,
             cable_probe_running: false,
             wizard_active: false,
+            pair_intent_epoch: 0,
+            connect_intent_epoch: 0,
+            backlog: VecDeque::new(),
+            deferred: VecDeque::new(),
             ready: false,
         };
         (engine, cmd_tx, cmd_rx)
@@ -708,11 +742,37 @@ impl Engine {
         let mut cable_counter: u32 = 0;
 
         loop {
+            // Commands that queued behind an awaited handler, and post-await
+            // continuations, are linearized explicitly: newer commands first,
+            // then continuations that revalidate their captured intent.
+            if let Some(c) = self.backlog.pop_front() {
+                if self.handle_command_inner(c, Some(&mut cmd_rx)).await {
+                    break;
+                }
+                continue;
+            }
+            if !self.deferred.is_empty() {
+                while let Ok(c) = cmd_rx.try_recv() {
+                    self.backlog.push_back(c);
+                }
+                if !self.backlog.is_empty() {
+                    continue;
+                }
+                let action = self.deferred.pop_front().expect("deferred action");
+                self.run_deferred(action);
+                continue;
+            }
             tokio::select! {
+                // UI commands describe the user's current intent and must be
+                // linearized before queued async completions. Without `biased`,
+                // a `WizardClose` and a just-finished `PairDone` could both be
+                // ready and select! could commit pairing records (and start
+                // the readiness gate) for a wizard the user already closed.
+                biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(c) => {
-                            if self.handle_command(c).await {
+                            if self.handle_command_inner(c, Some(&mut cmd_rx)).await {
                                 break;
                             }
                         }
@@ -761,7 +821,88 @@ impl Engine {
         self.emit("exit", json!({}));
     }
 
+    #[cfg(test)]
     async fn handle_command(&mut self, cmd: Command) -> bool {
+        self.handle_command_inner(cmd, None).await
+    }
+
+    /// Drains commands that queued while an async handler was awaiting into
+    /// the backlog so the loop linearizes newer user intent before running
+    /// the handler's post-await continuation.
+    fn newer_commands_queued(
+        &mut self,
+        rx: Option<&mut UnboundedReceiver<Command>>,
+    ) -> bool {
+        let Some(rx) = rx else {
+            return false;
+        };
+        let mut queued = false;
+        while let Ok(cmd) = rx.try_recv() {
+            self.backlog.push_back(cmd);
+            queued = true;
+        }
+        queued
+    }
+
+    fn drop_pending_pair_start(&mut self) -> bool {
+        let before = self.deferred.len();
+        self.deferred
+            .retain(|action| !matches!(action, Deferred::StartPair { .. }));
+        self.deferred.len() != before
+    }
+
+    fn run_deferred(&mut self, action: Deferred) {
+        match action {
+            Deferred::StartPair {
+                udid,
+                wizard_id,
+                intent,
+            } => {
+                if !self.wizard_active
+                    || self.wizard_id != wizard_id
+                    || self.pair_intent_epoch != intent
+                    || self.pair_running
+                {
+                    return;
+                }
+                self.start_pair(udid);
+            }
+            Deferred::FinishConnect { intent } => {
+                if self.connect_intent_epoch != intent
+                    || self.pair_running
+                    || !matches!(self.state, State::Idle)
+                {
+                    return;
+                }
+                self.backoff_attempt = 0;
+                self.begin_connect();
+            }
+            Deferred::CableUsbConnect { ctx, intent } => {
+                if self.connect_intent_epoch != intent
+                    || self.wizard_active
+                    || self.pair_running
+                    || !matches!(self.state, State::Idle)
+                {
+                    return;
+                }
+                self.spawn_connect_task(ctx, true);
+                self.emit(
+                    "media_state",
+                    json!({ "running": false, "reason": "reconnecting" }),
+                );
+                self.emit(
+                    "status",
+                    json!({ "phase": "connecting", "message": "Menghubungkan lewat kabel USB..." }),
+                );
+            }
+        }
+    }
+
+    async fn handle_command_inner(
+        &mut self,
+        cmd: Command,
+        cmd_rx: Option<&mut UnboundedReceiver<Command>>,
+    ) -> bool {
         match cmd {
             Command::Ready => {
                 self.ready = true;
@@ -779,6 +920,11 @@ impl Engine {
                 // arrives after the wizard closed must not start a trust
                 // prompt over a running session in the background.
                 if self.wizard_active {
+                    self.pair_intent_epoch = self.pair_intent_epoch.wrapping_add(1);
+                    let intent = self.pair_intent_epoch;
+                    self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+                    let wizard_id = self.wizard_id;
+                    let udid = udid.filter(|u| !u.is_empty());
                     // Pairing writes new trust records for this host. Never
                     // leave a mirror/stream alive or a reconnect timer armed
                     // while the iPhone is showing the Trust dialog: stop the
@@ -790,13 +936,31 @@ impl Engine {
                         if matches!(self.state, State::Active(_) | State::Connecting { .. }) {
                             tracing::info!("pairing lewat USB dimulai; sesi aktif dihentikan dulu");
                             self.disconnect("Memasangkan ulang iPhone lewat USB.").await;
+                            if self.newer_commands_queued(cmd_rx) {
+                                self.deferred.push_back(Deferred::StartPair {
+                                    udid,
+                                    wizard_id,
+                                    intent,
+                                });
+                                return false;
+                            }
                         }
                     }
-                    self.start_pair(udid.filter(|u| !u.is_empty()));
+                    self.start_pair(udid);
                 }
             }
             Command::CancelPair => {
+                self.pair_intent_epoch = self.pair_intent_epoch.wrapping_add(1);
                 self.pair_cancel.store(true, Ordering::Relaxed);
+                // Cancelling while the start is still waiting for the old
+                // session teardown must settle the wizard too, not leave the
+                // UI spinner armed for a pairing that never starts.
+                if !self.pair_running && self.drop_pending_pair_start() {
+                    self.emit_wizard(
+                        "pair_error",
+                        json!({ "message": "Pemasangan dibatalkan." }),
+                    );
+                }
             }
             Command::PrepareDevice => self.start_wizard_prepare(),
             Command::ListTailscale => {
@@ -804,7 +968,7 @@ impl Engine {
                 // Ignore a delayed command once the wizard is closed so it
                 // cannot start against a tree that is being wiped or idle.
                 if self.wizard_active {
-                    self.spawn_tailscale_list().await;
+                    self.spawn_tailscale_list();
                 }
             }
             Command::FinishWizard {
@@ -813,12 +977,21 @@ impl Engine {
                 tailscale_ip,
                 secret,
             } => {
-                self.finish_wizard(tailscale_host, tailscale_name, tailscale_ip, secret)
-                    .await
+                self.finish_wizard(
+                    tailscale_host,
+                    tailscale_name,
+                    tailscale_ip,
+                    secret,
+                    cmd_rx,
+                )
+                .await
             }
             Command::SetUnlockSecret { secret } => self.set_unlock_secret(secret),
             Command::Connect => self.manual_connect(),
-            Command::Disconnect => self.disconnect("Diputuskan oleh pengguna.").await,
+            Command::Disconnect => {
+                self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+                self.disconnect("Diputuskan oleh pengguna.").await
+            }
             Command::Pause => self.stop_media("paused".to_string()).await,
             Command::Resume => {
                 self.resume().await;
@@ -845,7 +1018,7 @@ impl Engine {
             Command::RemoteUnlock => self.unlock().await,
             Command::ClipboardCancel => self.cancel_clipboard(),
             Command::SetIdleSeconds { seconds } => self.set_idle_seconds(seconds),
-            Command::CableChoice { action } => self.cable_choice(&action).await,
+            Command::CableChoice { action } => self.cable_choice(&action, cmd_rx).await,
             Command::Repair => self.wipe_and_restart_wizard().await,
             Command::WizardOpen { id } => self.on_wizard_open(id),
             Command::WizardClose => self.on_wizard_close(),
@@ -930,18 +1103,24 @@ impl Engine {
         });
     }
 
-    async fn spawn_tailscale_list(&mut self) {
+    fn spawn_tailscale_list(&mut self) {
         self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
         let epoch = self.ts_scan_epoch;
-        // Cancel and reap any previous scan first: only one CLI runs at a
-        // time, and a superseded scan cannot still be extracting into
-        // `data/tools/` while this one starts.
-        self.stop_tailscale_scan().await;
+        // Cancel the previous scan and chain its handle: the new task awaits
+        // it before touching `data/tools/`, so only one scan extracts/runs at
+        // a time while the command loop never blocks on the old child.
+        if let Some(cancel) = self.ts_scan_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        let previous = self.ts_scan_task.take();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.ts_scan_cancel = Some(cancel_tx);
         let internal = self.internal_tx.clone();
         let tools = self.config.paths().tools.clone();
         let task = tokio::spawn(async move {
+            if let Some(prev) = previous {
+                let _ = prev.await;
+            }
             let result = tailscale::list_devices(&tools, &mut cancel_rx).await;
             let _ = internal.send(Internal::TailscaleList { epoch, result });
         });
@@ -1065,6 +1244,7 @@ impl Engine {
         let epoch = self.prepare_epoch;
         let udid = settings.udid;
         let host_id = settings.host_id;
+        let sending_host = self.sending_host.clone();
         let ddi_root = self.config.paths().ddi.clone();
         let pair_record = pair_record.clone();
         let config = self.config.clone();
@@ -1088,6 +1268,7 @@ impl Engine {
             let result = prepare_wizard_device(
                 &udid,
                 &host_id,
+                &sending_host,
                 &rp,
                 &pair_record,
                 &ddi_root,
@@ -1101,11 +1282,20 @@ impl Engine {
         self.prepare_task = Some(task);
     }
 
-    /// Records a successful pairing: marks the wizard as freshly paired,
-    /// saves trust records/settings, and emits `pair_done` with warnings.
-    fn record_pair_done(&mut self, info: &usb::PairedInfo) {
+    /// Records a successful pairing: saves trust records/settings and emits
+    /// `pair_done` with warnings. Returns false (and emits `pair_error`) when
+    /// either file could not be persisted, so the wizard never advances on a
+    /// half-written pairing and the readiness check does not start against it.
+    fn record_pair_done(&mut self, info: &usb::PairedInfo) -> bool {
+        if let Err(e) = self.save_pairing(info) {
+            self.notice("error", format!("Gagal menyimpan pairing: {e}"));
+            self.emit_wizard(
+                "pair_error",
+                json!({ "message": format!("Gagal menyimpan data pairing: {e}") }),
+            );
+            return false;
+        }
         self.wizard_paired = true;
-        self.save_pairing(info);
         let warnings = usb::pairing_warnings(info.developer_mode, info.product_version.as_deref());
         self.emit_wizard(
             "pair_done",
@@ -1119,22 +1309,54 @@ impl Engine {
                 "warnings": warnings,
             }),
         );
+        true
     }
 
-    fn save_pairing(&self, info: &usb::PairedInfo) {
-        let mut secrets = self.vault.load().unwrap_or_default();
-        secrets.pair_record_b64 = encode_b64(&info.pair_record);
-        secrets.rp_pairing_b64 = encode_b64(&info.rp_pairing);
-        if let Err(e) = self.vault.save(&secrets) {
-            self.notice("error", format!("Gagal menyimpan pairing ke data/: {e}"));
-        }
-        if let Err(e) = self.config.update(|s| {
+    fn save_pairing(&self, info: &usb::PairedInfo) -> Result<(), String> {
+        let previous = self
+            .vault
+            .load()
+            .map_err(|e| format!("data/secrets.enc tidak bisa dibaca: {e}"))?;
+        let mut next = previous.clone();
+        next.pair_record_b64 = encode_b64(&info.pair_record);
+        next.rp_pairing_b64 = encode_b64(&info.rp_pairing);
+        self.commit_vault_and_config(&previous, &next, |s| {
             s.udid = info.udid.clone();
             s.device_name = info.device_name.clone();
             s.product_type = info.product_type.clone();
-        }) {
-            self.notice("error", format!("Gagal menyimpan pengaturan: {e}"));
+        })
+    }
+
+    /// Writes the encrypted vault and non-secret settings as one logical unit.
+    /// The vault is saved first; if the settings write fails the previous vault
+    /// contents are restored so pairing records and settings never describe
+    /// different pairing generations after a failed save.
+    fn commit_vault_and_config<F>(
+        &self,
+        previous: &Secrets,
+        next: &Secrets,
+        update: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut Settings),
+    {
+        self.vault
+            .save(next)
+            .map_err(|e| format!("Gagal menyimpan data/ terenkripsi: {e}"))?;
+        if let Err(e) = self.config.update(update) {
+            return Err(match self.vault.save(previous) {
+                Ok(()) => format!("Gagal menyimpan pengaturan: {e}"),
+                Err(rollback) => {
+                    tracing::error!(
+                        "rollback secrets.enc gagal setelah simpan pengaturan gagal: {rollback}"
+                    );
+                    format!(
+                        "Gagal menyimpan pengaturan: {e}; data/ terenkripsi juga gagal dikembalikan: {rollback}"
+                    )
+                }
+            });
         }
+        Ok(())
     }
 
     /// Finishes onboarding/settings wizard. Returns without touching data/
@@ -1145,6 +1367,7 @@ impl Engine {
         tailscale_name: String,
         tailscale_ip: String,
         secret: String,
+        cmd_rx: Option<&mut UnboundedReceiver<Command>>,
     ) {
         // A pairing or readiness check owns the device records; a delayed
         // FinishWizard from an earlier wizard instance must not save settings
@@ -1167,7 +1390,7 @@ impl Engine {
             );
             return;
         }
-        let mut secrets = match self.vault.load() {
+        let previous = match self.vault.load() {
             Ok(s) => s,
             Err(e) => {
                 self.emit_wizard(
@@ -1177,7 +1400,7 @@ impl Engine {
                 return;
             }
         };
-        if secrets.rp_pairing().is_none() {
+        if previous.rp_pairing().is_none() {
             self.emit_wizard(
                 "wizard_error",
                 json!({ "field": "pairing", "message": "Pairing iPhone lewat USB dulu sebelum menyelesaikan wizard." }),
@@ -1196,15 +1419,9 @@ impl Engine {
         }
         let was_done = self.config.get().wizard_done;
         let freshly_paired = self.wizard_paired;
+        let mut secrets = previous.clone();
         secrets.set_unlock_secret(&secret);
-        if let Err(e) = self.vault.save(&secrets) {
-            self.emit_wizard(
-                "wizard_error",
-                json!({ "field": "secret", "message": format!("Gagal menyimpan data/ terenkripsi: {e}") }),
-            );
-            return;
-        }
-        if let Err(e) = self.config.update(|s| {
+        if let Err(e) = self.commit_vault_and_config(&previous, &secrets, |s| {
             s.tailscale_host = tailscale_host.trim().to_string();
             s.tailscale_name = tailscale_name.trim().to_string();
             s.tailscale_ip = tailscale_ip;
@@ -1212,12 +1429,18 @@ impl Engine {
         }) {
             self.emit_wizard(
                 "wizard_error",
-                json!({ "field": "secret", "message": format!("Gagal menyimpan pengaturan: {e}") }),
+                json!({ "field": "secret", "message": e }),
             );
             return;
         }
         self.wizard_paired = false;
         self.wizard_ready = false;
+        // Finishing supersedes any pairing start still waiting for the old
+        // session teardown and any connect intent still pending.
+        self.pair_intent_epoch = self.pair_intent_epoch.wrapping_add(1);
+        self.drop_pending_pair_start();
+        self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+        let connect_intent = self.connect_intent_epoch;
         // Keep `wizard_active` set until the UI processes `wizard_done` and
         // sends `WizardClose`; otherwise the cable poll could open a prompt
         // while the wizard is still on screen and the UI would ignore it.
@@ -1241,6 +1464,12 @@ impl Engine {
         }
         if !matches!(self.state, State::Idle) {
             self.disconnect("Wizard selesai. Menyambung ulang dengan pairing baru...").await;
+            if self.newer_commands_queued(cmd_rx) {
+                self.deferred.push_back(Deferred::FinishConnect {
+                    intent: connect_intent,
+                });
+                return;
+            }
         }
         self.backoff_attempt = 0;
         self.begin_connect();
@@ -1290,57 +1519,22 @@ impl Engine {
 
     // ---- connect / reconnect / teardown ----------------------------------
 
-    fn begin_connect(&mut self) {
-        if !matches!(self.state, State::Idle) {
-            return;
-        }
-        // Pairing owns the device/USB path until it commits or is cancelled.
-        if self.pair_running {
-            return;
-        }
-        let settings = self.config.get();
-        let secrets = self.vault.load().ok().unwrap_or_default();
-        let Some(rp) = secrets.rp_pairing() else {
-            self.emit(
-                "connection_error",
-                json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
-            );
-            return;
-        };
-        let pair_record = secrets.pair_record().unwrap_or_default();
-        if settings.udid.is_empty() {
-            let _ = self.config.update(|s| s.wizard_done = false);
-            self.emit_init();
-            self.emit(
-                "connection_error",
-                json!({ "message": "Belum ada iPhone yang dipasangkan. Jalankan wizard pairing lewat USB." }),
-            );
-            return;
-        }
-        let tailscale_ip: Option<IpAddr> = settings.tailscale_ip.parse().ok();
-        let ctx = ReconnectCtx {
-            udid: settings.udid,
-            host_id: settings.host_id,
-            rp,
-            pair_record,
-            tailscale_ip,
-            config: self.config.clone(),
-        };
-        let ddi_root = self.config.paths().ddi.clone();
-        let internal = self.internal_tx.clone();
-        // A connect attempt owns the cable state from here; a probe that was
-        // already in flight must not open the cable prompt over Connecting.
+    /// Spawns one connect attempt and assigns `State::Connecting` before any
+    /// status event can reach the UI. `usb_only` skips the USB presence probe
+    /// and runs the USB tunnel directly (the cable prompt already proved it).
+    fn spawn_connect_task(&mut self, ctx: ReconnectCtx, usb_only: bool) {
         self.invalidate_cable_probe();
+        self.close_cable_modal();
         self.reconnect_at = None;
+        self.backoff_attempt = 0;
+        self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+        self.connect_cancel.store(true, Ordering::Relaxed);
         self.connect_epoch = self.connect_epoch.wrapping_add(1);
         let epoch = self.connect_epoch;
-        self.connect_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect_cancel = cancel.clone();
-        self.emit(
-            "status",
-            json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone..." }),
-        );
+        let ddi_root = self.config.paths().ddi.clone();
+        let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
             let cancelled = || cancel.load(Ordering::Relaxed);
             let status = |phase: &'static str, message: String| {
@@ -1348,15 +1542,23 @@ impl Engine {
                     send_connect_status(&internal, epoch, phase, message);
                 }
             };
-            status("connecting", "Memeriksa kabel USB...".into());
-            let usb_attached = usb::usb_present(&ctx.udid).await;
             if cancelled() {
                 return;
             }
-            // While the paired cable is attached, USB is the only candidate:
-            // falling through to Wi-Fi/Tailscale would silently demote a live
-            // cable session and hide a broken USB tunnel behind a retry loop.
-            let plan = connect_plan(usb_attached, ctx.tailscale_ip.is_some());
+            let plan = if usb_only {
+                vec![Transport::Usb]
+            } else {
+                status("connecting", "Memeriksa kabel USB...".into());
+                let usb_attached = usb::usb_present(&ctx.udid).await;
+                if cancelled() {
+                    return;
+                }
+                // While the paired cable is attached, USB is the only
+                // candidate: falling through to Wi-Fi/Tailscale would silently
+                // demote a live cable session and hide a broken USB tunnel
+                // behind a retry loop.
+                connect_plan(usb_attached, ctx.tailscale_ip.is_some())
+            };
             let progress = status_progress_cancellable(internal.clone(), epoch, cancel.clone());
             let mut failures: Vec<(Transport, ConnectError)> = Vec::new();
             let mut connected: Option<(Transport, Session)> = None;
@@ -1422,6 +1624,50 @@ impl Engine {
             });
         });
         self.state = State::Connecting { task };
+    }
+
+    fn begin_connect(&mut self) {
+        if !matches!(self.state, State::Idle) {
+            return;
+        }
+        // Pairing owns the device/USB path until it commits or is cancelled.
+        if self.pair_running {
+            return;
+        }
+        let settings = self.config.get();
+        let secrets = self.vault.load().ok().unwrap_or_default();
+        let Some(rp) = secrets.rp_pairing() else {
+            self.emit(
+                "connection_error",
+                json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
+            );
+            return;
+        };
+        let pair_record = secrets.pair_record().unwrap_or_default();
+        if settings.udid.is_empty() {
+            let _ = self.config.update(|s| s.wizard_done = false);
+            self.emit_init();
+            self.emit(
+                "connection_error",
+                json!({ "message": "Belum ada iPhone yang dipasangkan. Jalankan wizard pairing lewat USB." }),
+            );
+            return;
+        }
+        let tailscale_ip: Option<IpAddr> = settings.tailscale_ip.parse().ok();
+        let ctx = ReconnectCtx {
+            udid: settings.udid,
+            host_id: settings.host_id,
+            sending_host: self.sending_host.clone(),
+            rp,
+            pair_record,
+            tailscale_ip,
+            config: self.config.clone(),
+        };
+        self.spawn_connect_task(ctx, false);
+        self.emit(
+            "status",
+            json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone..." }),
+        );
     }
 
     fn schedule_reconnect(&mut self) {
@@ -1536,12 +1782,9 @@ impl Engine {
         } else {
             settings.device_name
         };
-        self.emit("connected", json!({ "transport": transport, "deviceName": name }));
-        self.emit(
-            "status",
-            json!({ "phase": "connected", "message": format!("Terhubung lewat {}", transport.label()), "transport": transport }),
-        );
-        self.emit("media_state", json!({ "running": true, "reason": "active" }));
+        // Publish the active state before emitting anything: the UI reacts to
+        // `connected`/`media_state` with commands (Disconnect, Pause, HID) that
+        // must see the live session, not a stale Connecting/Idle state.
         self.state = State::Active(Box::new(active));
         self.backoff_attempt = 0;
         if transport == Transport::Usb {
@@ -1550,6 +1793,12 @@ impl Engine {
             }
         }
         self.queue_startup_setup();
+        self.emit("connected", json!({ "transport": transport, "deviceName": name }));
+        self.emit(
+            "status",
+            json!({ "phase": "connected", "message": format!("Terhubung lewat {}", transport.label()), "transport": transport }),
+        );
+        self.emit("media_state", json!({ "running": true, "reason": "active" }));
         Ok(())
     }
 
@@ -1722,12 +1971,15 @@ impl Engine {
                 if let Some(hid) = &active.hid {
                     let _ = hid.tx.send(HidJob::Unlock { secret });
                 }
+                let transport = active.transport;
+                // Restore Active before emitting: a Disconnect/Pause triggered
+                // by the resumed UI event must tear down this session.
+                self.state = State::Active(active);
                 self.emit("media_state", json!({ "running": true, "reason": "resumed" }));
                 self.emit(
                     "status",
-                    json!({ "phase": "connected", "message": format!("Terhubung lewat {}", active.transport.label()), "transport": active.transport }),
+                    json!({ "phase": "connected", "message": format!("Terhubung lewat {}", transport.label()), "transport": transport }),
                 );
-                self.state = State::Active(active);
                 true
             }
             Err(e) => {
@@ -2131,6 +2383,11 @@ impl Engine {
         }
         self.wizard_id = id;
         self.wizard_active = true;
+        // A new wizard instance supersedes any deferred pairing start or
+        // connect continuation from the previous wizard/state.
+        self.pair_intent_epoch = self.pair_intent_epoch.wrapping_add(1);
+        self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+        self.deferred.clear();
         // Any scan started for an earlier wizard instance is stale from this
         // point on, even if the new instance has the same wizard id.
         self.invalidate_scan_epochs();
@@ -2143,6 +2400,11 @@ impl Engine {
 
     fn on_wizard_close(&mut self) {
         self.wizard_active = false;
+        // A closed wizard supersedes a pairing start still waiting for the old
+        // session teardown. The connect intent epoch is deliberately not
+        // bumped: `FinishWizard` auto-connects after the UI's expected close.
+        self.pair_intent_epoch = self.pair_intent_epoch.wrapping_add(1);
+        self.drop_pending_pair_start();
         // A scan result that lands after the wizard closed must not repopulate
         // the device cache or re-arm a spinner for the next open.
         self.invalidate_scan_epochs();
@@ -2304,7 +2566,11 @@ impl Engine {
         }
     }
 
-    async fn cable_choice(&mut self, action: &str) {
+    async fn cable_choice(
+        &mut self,
+        action: &str,
+        cmd_rx: Option<&mut UnboundedReceiver<Command>>,
+    ) {
         // A delayed click must not tear down a live session after the modal
         // was dismissed (cable unplugged, wizard opened, disconnect).
         if !self.cable_modal_open || self.wizard_active {
@@ -2313,13 +2579,17 @@ impl Engine {
         self.invalidate_cable_probe();
         match action {
             "usb" => {
+                // The UI closes its copy as soon as the choice is clicked;
+                // keep the engine copy in sync on every early return so a
+                // dismissed prompt is never left authoritative.
                 // A pairing owns the USB link; a delayed "usb" click must not
                 // tear down or reconnect over it. Repair below still cancels
                 // the pairing and wipes, which is its purpose.
                 if self.pair_running {
+                    self.close_cable_modal();
                     return;
                 }
-                self.cable_modal_open = false;
+                self.close_cable_modal();
                 let settings = self.config.get();
                 if settings.udid.is_empty() {
                     self.notice("error", "Belum ada iPhone yang dipasangkan.");
@@ -2340,12 +2610,9 @@ impl Engine {
                     return;
                 };
                 let pair_record = secrets.pair_record().unwrap_or_default();
-                self.reconnect_at = None;
+                self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+                let intent = self.connect_intent_epoch;
                 self.connect_cancel.store(true, Ordering::Relaxed);
-                self.connect_epoch = self.connect_epoch.wrapping_add(1);
-                let epoch = self.connect_epoch;
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.connect_cancel = cancel.clone();
                 let state = std::mem::replace(&mut self.state, State::Idle);
                 match state {
                     State::Connecting { task } => task.abort(),
@@ -2354,54 +2621,27 @@ impl Engine {
                 }
                 self.session_generation = self.session_generation.wrapping_add(1);
                 self.drain_stale_events();
-                self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
-                self.emit(
-                    "status",
-                    json!({ "phase": "connecting", "message": "Menghubungkan lewat kabel USB..." }),
-                );
                 let tailscale_ip = settings.tailscale_ip.parse().ok();
                 let ctx = ReconnectCtx {
                     udid: settings.udid,
                     host_id: settings.host_id,
+                    sending_host: self.sending_host.clone(),
                     rp,
                     pair_record,
                     tailscale_ip,
                     config: self.config.clone(),
                 };
-                let ddi_root = self.config.paths().ddi.clone();
-                let internal = self.internal_tx.clone();
-                let task = tokio::spawn(async move {
-                    let cancelled = || cancel.load(Ordering::Relaxed);
-                    let progress =
-                        status_progress_cancellable(internal.clone(), epoch, cancel.clone());
-                    if cancelled() {
-                        return;
-                    }
-                    let result = match ctx.connect(Transport::Usb).await {
-                        Ok(session) if !cancelled() => {
-                            prepare_session(
-                                session,
-                                Transport::Usb,
-                                &ctx,
-                                &ddi_root,
-                                &progress,
-                                &cancel,
-                            )
-                            .await
-                        }
-                        Ok(_) => return,
-                        Err(e) => Err(e),
-                    };
-                    if cancelled() {
-                        return;
-                    }
-                    let _ = internal.send(Internal::ConnectDone {
-                        epoch,
-                        transport: Transport::Usb,
-                        result,
-                    });
-                });
-                self.state = State::Connecting { task };
+                if self.newer_commands_queued(cmd_rx) {
+                    self.deferred
+                        .push_back(Deferred::CableUsbConnect { ctx, intent });
+                    return;
+                }
+                self.spawn_connect_task(ctx, true);
+                self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
+                self.emit(
+                    "status",
+                    json!({ "phase": "connecting", "message": "Menghubungkan lewat kabel USB..." }),
+                );
             }
             "repair" => {
                 // Keep wipe_and_restart_wizard responsible for closing the
@@ -2434,6 +2674,9 @@ impl Engine {
             task.abort();
         }
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+        self.pair_intent_epoch = self.pair_intent_epoch.wrapping_add(1);
+        self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
+        self.deferred.clear();
         self.connect_cancel.store(true, Ordering::Relaxed);
         self.connect_epoch = self.connect_epoch.wrapping_add(1);
         self.invalidate_scan_epochs();
@@ -2508,15 +2751,24 @@ impl Engine {
                             Ok(()) => {}
                             Err(e) => {
                                 tracing::warn!("sesi aktif gagal dimulai lewat {}: {e}", transport.label());
-                                self.emit("connection_error", json!({ "message": e }));
-                                self.emit("media_state", json!({ "running": false, "reason": "error" }));
+                                self.invalidate_cable_probe();
+                                self.close_cable_modal();
+                                self.drain_stale_events();
                                 self.state = State::Idle;
+                                self.emit("connection_error", json!({ "message": e }));
+                                self.emit("media_state", json!({ "running": false, "reason": "error", "message": e }));
                                 self.schedule_reconnect();
                             }
                         }
                     }
                     Err(e) => {
                         tracing::warn!("koneksi gagal: {}", e.message);
+                        // Every failed attempt ends the same way: drop stale
+                        // probe/prompt/events so nothing from the attempt can
+                        // reopen a modal over the idle UI.
+                        self.invalidate_cable_probe();
+                        self.close_cable_modal();
+                        self.drain_stale_events();
                         self.state = State::Idle;
                         self.emit("connection_error", json!({ "message": e.message }));
                         match e.kind {
@@ -2605,8 +2857,12 @@ impl Engine {
                 }
                 match result {
                     Ok(info) => {
-                        self.record_pair_done(&info);
-                        self.start_wizard_prepare();
+                        // Only run the readiness gate after a durable save;
+                        // a failed save keeps the wizard on the pairing step
+                        // with the reported error instead of checking a ghost.
+                        if self.record_pair_done(&info) {
+                            self.start_wizard_prepare();
+                        }
                     }
                     Err(e) => {
                         self.emit_wizard("pair_error", json!({ "message": e }));
@@ -2940,6 +3196,7 @@ fn status_progress_cancellable(
 async fn prepare_wizard_device(
     udid: &str,
     host_id: &str,
+    sending_host: &str,
     rp: &[u8],
     pair_record: &[u8],
     ddi_root: &Path,
@@ -2995,6 +3252,7 @@ async fn prepare_wizard_device(
     let ctx = ReconnectCtx {
         udid: udid.to_string(),
         host_id: host_id.to_string(),
+        sending_host: sending_host.to_string(),
         rp: rp.to_vec(),
         pair_record: pair_record.to_vec(),
         tailscale_ip: None,
@@ -3749,6 +4007,338 @@ mod tests {
                 && payload["message"] == "Pemasangan dibatalkan."));
         assert!(!ev.iter().any(|(name, _)| name == "pair_done"));
         drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn queued_wizard_close_wins_over_queued_pair_done() {
+        let dir = scratch("close-before-pair-done");
+        let paths = crate::paths::AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let config = ConfigStore::open(paths.clone()).unwrap();
+        let vault = Arc::new(Vault::open(paths).unwrap());
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit: Emit = Arc::new(move |name, payload| {
+            sink.lock().unwrap().push((name.to_string(), payload));
+        });
+        let (mut engine, cmd_tx, cmd_rx) = Engine::new(
+            config.clone(),
+            vault.clone(),
+            VideoBus::new(),
+            emit,
+            "test-host".to_string(),
+        );
+        engine.wizard_id = 7;
+        engine.wizard_active = true;
+        engine.pair_epoch = 1;
+        engine.pair_running = true;
+
+        // Both messages are queued before the run loop starts, so both
+        // channels are ready on its first poll. The close command must be
+        // linearized first, making the pairing completion stale before it can
+        // persist trust records or start the readiness gate.
+        cmd_tx.send(Command::WizardClose).unwrap();
+        engine
+            .internal_tx
+            .send(Internal::PairDone {
+                epoch: 1,
+                result: Ok(paired_info()),
+            })
+            .unwrap();
+        cmd_tx.send(Command::Quit).unwrap();
+        drop(cmd_tx);
+        tokio::time::timeout(Duration::from_secs(2), engine.run(cmd_rx))
+            .await
+            .expect("engine exits on Quit");
+
+        assert!(config.get().udid.is_empty());
+        assert!(vault.load().unwrap().rp_pairing().is_none());
+        let ev = events.lock().unwrap();
+        assert!(!ev.iter().any(|(name, _)| name == "pair_done"));
+        assert!(!ev.iter().any(|(name, _)| name == "pair_error"));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn engine_with_channel(
+        dir: &Path,
+    ) -> (
+        Engine,
+        Events,
+        Arc<ConfigStore>,
+        Arc<Vault>,
+        UnboundedSender<Command>,
+        UnboundedReceiver<Command>,
+    ) {
+        let paths = crate::paths::AppPaths::from_exe_dir(dir.to_path_buf()).unwrap();
+        let config = ConfigStore::open(paths.clone()).unwrap();
+        let vault = Arc::new(Vault::open(paths).unwrap());
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit: Emit = Arc::new(move |name, payload| {
+            sink.lock().unwrap().push((name.to_string(), payload));
+        });
+        let (engine, cmd_tx, cmd_rx) = Engine::new(
+            config.clone(),
+            vault.clone(),
+            VideoBus::new(),
+            emit,
+            "test-host".to_string(),
+        );
+        (engine, events, config, vault, cmd_tx, cmd_rx)
+    }
+
+    async fn drain_backlog_and_deferred(
+        engine: &mut Engine,
+        cmd_rx: &mut UnboundedReceiver<Command>,
+    ) {
+        while let Some(cmd) = engine.backlog.pop_front() {
+            engine.handle_command_inner(cmd, Some(cmd_rx)).await;
+        }
+        while let Some(action) = engine.deferred.pop_front() {
+            engine.run_deferred(action);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_pair_start_is_dropped_when_wizard_close_queued_during_teardown() {
+        let dir = scratch("deferred-pair-close");
+        let (mut engine, events, _config, _vault, cmd_tx, mut cmd_rx) =
+            engine_with_channel(&dir);
+        engine.wizard_id = 7;
+        engine.wizard_active = true;
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        engine.state = State::Connecting { task };
+
+        // WizardClose is already queued by the time PairUsb returns from its
+        // teardown await. The deferred start must not survive the close.
+        cmd_tx.send(Command::WizardClose).unwrap();
+        engine
+            .handle_command_inner(
+                Command::PairUsb {
+                    udid: Some("U1".into()),
+                },
+                Some(&mut cmd_rx),
+            )
+            .await;
+        assert!(matches!(engine.state, State::Idle));
+        assert!(matches!(engine.backlog.front(), Some(Command::WizardClose)));
+        assert!(engine
+            .deferred
+            .iter()
+            .any(|d| matches!(d, Deferred::StartPair { .. })));
+
+        drain_backlog_and_deferred(&mut engine, &mut cmd_rx).await;
+        assert!(!engine.wizard_active);
+        assert!(!engine.pair_running);
+        assert!(engine.pair_task.is_none());
+        assert!(!events.lock().unwrap().iter().any(|(n, _)| n == "pair_done"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_pair_start_is_cancelled_by_queued_cancel_pair() {
+        let dir = scratch("deferred-pair-cancel");
+        let (mut engine, events, _config, _vault, cmd_tx, mut cmd_rx) =
+            engine_with_channel(&dir);
+        engine.wizard_id = 7;
+        engine.wizard_active = true;
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        engine.state = State::Connecting { task };
+
+        cmd_tx.send(Command::CancelPair).unwrap();
+        engine
+            .handle_command_inner(
+                Command::PairUsb {
+                    udid: Some("U1".into()),
+                },
+                Some(&mut cmd_rx),
+            )
+            .await;
+        assert!(engine
+            .deferred
+            .iter()
+            .any(|d| matches!(d, Deferred::StartPair { .. })));
+
+        drain_backlog_and_deferred(&mut engine, &mut cmd_rx).await;
+        assert!(!engine.pair_running);
+        assert!(engine.pair_task.is_none());
+        let ev = events.lock().unwrap();
+        assert!(ev
+            .iter()
+            .any(|(n, p)| n == "pair_error" && p["message"] == "Pemasangan dibatalkan."));
+        assert!(!ev.iter().any(|(n, _)| n == "pair_done"));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn finish_ready_engine(
+        dir: &Path,
+    ) -> (
+        Engine,
+        Events,
+        Arc<ConfigStore>,
+        UnboundedSender<Command>,
+        UnboundedReceiver<Command>,
+    ) {
+        let (mut engine, events, config, vault, cmd_tx, cmd_rx) = engine_with_channel(dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = false;
+            })
+            .unwrap();
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.wizard_id = 5;
+        engine.wizard_active = true;
+        engine.wizard_paired = true;
+        engine.wizard_ready = true;
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        engine.state = State::Connecting { task };
+        (engine, events, config, cmd_tx, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn finish_wizard_auto_connect_survives_queued_wizard_close() {
+        let dir = scratch("finish-connect-close");
+        let (mut engine, _events, config, cmd_tx, mut cmd_rx) =
+            finish_ready_engine(&dir).await;
+        cmd_tx.send(Command::WizardClose).unwrap();
+        engine
+            .handle_command_inner(
+                Command::FinishWizard {
+                    tailscale_host: "peer".into(),
+                    tailscale_name: "iPhone".into(),
+                    tailscale_ip: "".into(),
+                    secret: "1234".into(),
+                },
+                Some(&mut cmd_rx),
+            )
+            .await;
+        assert!(config.get().wizard_done);
+        assert!(engine
+            .deferred
+            .iter()
+            .any(|d| matches!(d, Deferred::FinishConnect { .. })));
+        drain_backlog_and_deferred(&mut engine, &mut cmd_rx).await;
+        assert!(!engine.wizard_active);
+        assert!(
+            matches!(engine.state, State::Connecting { .. }),
+            "finish must still auto-connect after the queued WizardClose"
+        );
+        if let State::Connecting { task } = std::mem::replace(&mut engine.state, State::Idle) {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn finish_wizard_auto_connect_is_dropped_after_queued_disconnect() {
+        let dir = scratch("finish-connect-disconnect");
+        let (mut engine, _events, _config, cmd_tx, mut cmd_rx) =
+            finish_ready_engine(&dir).await;
+        cmd_tx.send(Command::WizardClose).unwrap();
+        cmd_tx.send(Command::Disconnect).unwrap();
+        engine
+            .handle_command_inner(
+                Command::FinishWizard {
+                    tailscale_host: "peer".into(),
+                    tailscale_name: "iPhone".into(),
+                    tailscale_ip: "".into(),
+                    secret: "1234".into(),
+                },
+                Some(&mut cmd_rx),
+            )
+            .await;
+        drain_backlog_and_deferred(&mut engine, &mut cmd_rx).await;
+        assert!(matches!(engine.state, State::Idle));
+        assert!(engine.deferred.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cable_usb_deferred_connect_is_dropped_when_wizard_opens() {
+        let dir = scratch("cable-usb-wizard");
+        let (mut engine, events, config, vault, cmd_tx, mut cmd_rx) =
+            engine_with_channel(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.cable_modal_open = true;
+        engine.cable_present = true;
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        engine.state = State::Connecting { task };
+        events.lock().unwrap().clear();
+
+        cmd_tx.send(Command::WizardOpen { id: 9 }).unwrap();
+        engine
+            .handle_command_inner(
+                Command::CableChoice {
+                    action: "usb".into(),
+                },
+                Some(&mut cmd_rx),
+            )
+            .await;
+        assert!(engine
+            .deferred
+            .iter()
+            .any(|d| matches!(d, Deferred::CableUsbConnect { .. })));
+        drain_backlog_and_deferred(&mut engine, &mut cmd_rx).await;
+        assert!(engine.wizard_active);
+        assert!(matches!(engine.state, State::Idle));
+        assert!(engine.deferred.is_empty());
+        let ev = events.lock().unwrap();
+        assert!(!ev.iter().any(|(n, p)| {
+            n == "status" && p["message"] == "Menghubungkan lewat kabel USB..."
+        }));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rescan_tailscale_cancels_previous_and_chains_handle() {
+        let dir = scratch("ts-scan-chain");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        engine.wizard_active = true;
+        let (old_tx, mut old_rx) = watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_task = stopped.clone();
+        let prev = tokio::spawn(async move {
+            let _ = old_rx.changed().await;
+            stopped_task.store(true, Ordering::SeqCst);
+        });
+        engine.ts_scan_cancel = Some(old_tx);
+        engine.ts_scan_task = Some(prev);
+        engine.spawn_tailscale_list();
+        // Cancel the new scan before the chained task can do real work.
+        engine
+            .ts_scan_cancel
+            .as_ref()
+            .unwrap()
+            .send(true)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine.stop_tailscale_scan())
+            .await
+            .expect("chained scan reaps promptly");
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(engine.ts_scan_cancel.is_none());
+        assert!(engine.ts_scan_task.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4739,6 +5329,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn failed_config_save_rolls_back_pairing_vault_and_blocks_pair_done() {
+        let dir = scratch("pair-done-rollback");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        engine.wizard_paired = false;
+        engine.wizard_id = 9;
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[9, 9, 9]),
+                rp_pairing_b64: encode_b64(&[8, 8, 8]),
+                secret: "old".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let settings_path = config.paths().settings_file();
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir_all(&settings_path).unwrap();
+
+        assert!(!engine.record_pair_done(&paired_info()));
+        assert!(!engine.wizard_paired);
+        let secrets = vault.load().unwrap();
+        assert_eq!(secrets.pair_record().unwrap(), vec![9, 9, 9]);
+        assert_eq!(secrets.rp_pairing().unwrap(), vec![8, 8, 8]);
+        assert_eq!(secrets.unlock_secret(), Some("old"));
+        assert_eq!(config.get().udid, "");
+        let ev = events.lock().unwrap();
+        assert!(!ev.iter().any(|(n, _)| n == "pair_done"));
+        assert!(ev
+            .iter()
+            .any(|(n, p)| n == "pair_error" && p["wizardId"] == 9));
+        assert!(ev
+            .iter()
+            .any(|(n, p)| n == "notice" && p["kind"] == "error"));
+        drop(ev);
+        std::fs::remove_dir_all(&settings_path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_finish_wizard_save_keeps_previous_vault_and_wizard_open() {
+        let dir = scratch("finish-rollback");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                secret: "old".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.wizard_active = true;
+        engine.wizard_paired = true;
+        engine.wizard_ready = true;
+        engine.wizard_id = 5;
+        let settings_path = config.paths().settings_file();
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir_all(&settings_path).unwrap();
+
+        assert!(!engine
+            .handle_command(Command::FinishWizard {
+                tailscale_host: "peer".into(),
+                tailscale_name: "iPhone".into(),
+                tailscale_ip: "100.64.0.2".into(),
+                secret: "9999".into(),
+            })
+            .await);
+        assert_eq!(vault.load().unwrap().unlock_secret(), Some("old"));
+        assert_eq!(config.get().tailscale_ip, "");
+        assert!(!config.get().wizard_done);
+        let ev = events.lock().unwrap();
+        assert!(!ev.iter().any(|(n, _)| n == "wizard_done"));
+        assert!(ev.iter().any(|(n, p)| n == "wizard_error" && p["wizardId"] == 5));
+        drop(ev);
+        std::fs::remove_dir_all(&settings_path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cable_choice_usb_failure_closes_modal_and_surfaces_error() {
+        let dir = scratch("cable-choice-fail");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.cable_modal_open = true;
+        engine.cable_present = true;
+        assert!(!engine
+            .handle_command(Command::CableChoice {
+                action: "usb".into(),
+            })
+            .await);
+        assert!(!engine.cable_modal_open);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(n, p)| n == "notice" && p["kind"] == "error"));
+
+        // A pairing owns the USB link; the delayed click must close the modal
+        // too instead of leaving engine state authoritative.
+        events.lock().unwrap().clear();
+        engine.cable_modal_open = true;
+        engine.pair_running = true;
+        assert!(!engine
+            .handle_command(Command::CableChoice {
+                action: "usb".into(),
+            })
+            .await);
+        assert!(!engine.cable_modal_open);
+        let ev = events.lock().unwrap();
+        assert!(ev.iter().all(|(n, _)| n == "cable_gone"));
+        assert!(!ev.iter().any(|(n, _)| n == "connection_error"));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn connect_done_failure_cleans_modal_and_stale_probe_state() {
+        let dir = scratch("connect-done-fail");
+        let (mut engine, events, config, _vault) = engine_with_recording(&dir);
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+            })
+            .unwrap();
+        let task = tokio::spawn(async {});
+        engine.state = State::Connecting { task };
+        engine.connect_epoch = 4;
+        engine.cable_modal_open = true;
+        engine.cable_present = true;
+        engine.cable_probe_running = true;
+        engine
+            .handle_internal(Internal::ConnectDone {
+                epoch: 4,
+                transport: Transport::Wifi,
+                result: Err(ConnectError::transient("wifi down")),
+            })
+            .await;
+        assert!(matches!(engine.state, State::Idle));
+        assert!(!engine.cable_modal_open);
+        assert!(!engine.cable_probe_running);
+        let ev = events.lock().unwrap();
+        assert!(ev
+            .iter()
+            .any(|(n, p)| n == "connection_error" && p["message"] == "wifi down"));
+        assert!(!ev.iter().any(|(n, _)| n == "cable_detected"));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn unlock_secret_validation_accepts_empty_pin_and_password() {
         assert_eq!(validate_unlock_secret("").unwrap(), "");
@@ -5154,11 +5892,16 @@ mod tests {
         let ctx = ReconnectCtx {
             udid: "U1".into(),
             host_id: old_host,
+            sending_host: "BENCH-PC".into(),
             rp: vec![4, 5, 6],
             pair_record: vec![1, 2, 3],
             tailscale_ip: None,
             config: config.clone(),
         };
+        // Network callers must publish the human sending host, not the UUID
+        // stored as host_id or the identifier embedded in the pairing file.
+        assert_eq!(ctx.sending_host, "BENCH-PC");
+        assert_ne!(ctx.host_id, ctx.sending_host);
         ctx.remember_wifi_ip("192.168.1.7".parse().unwrap());
         assert_eq!(config.get().wifi_ip, "192.168.1.7");
 

@@ -48,7 +48,7 @@ pub struct Discovered {
 }
 
 enum DirectFailure {
-    Rejected,
+    Rejected(String),
     Transient(String),
 }
 
@@ -143,8 +143,12 @@ pub fn browse_blocking(timeout: Duration) -> Result<Vec<Discovered>, String> {
                 }
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(mdns_sd::RecvTimeoutError::Timeout) => {
                 // Timeout slice elapsed; loop checks the overall deadline.
+            }
+            Err(mdns_sd::RecvTimeoutError::Disconnected) => {
+                // Daemon shut down; no more events can arrive.
+                break;
             }
         }
     }
@@ -263,7 +267,14 @@ async fn query_unicast_rp_port(ip: IpAddr, timeout: Duration) -> Option<u16> {
                 }
             }
             Ok(Ok(_)) => {}
-            _ => return None,
+            Ok(Err(e)) => {
+                // A transient ICMP/port-unreachable on a connected/unconnected
+                // UDP socket can surface as a per-call error. Keep listening
+                // until the deadline instead of failing the whole probe.
+                tracing::debug!("mDNS unicast query ke {ip} gagal sementara: {e}");
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(_) => return None,
         }
     }
 }
@@ -306,6 +317,29 @@ fn is_pairing_revoked(err: &IdeviceError) -> bool {
         || text.contains("pair verify failed")
         || text.contains("pairingrejected")
         || text.contains("pairing rejected")
+}
+
+/// `validate_pairing` only proves the stored RPPairing key is revoked when the
+/// device answers with an explicit verify/reject error. Timeouts, dropped
+/// sockets, malformed frames, and unexpected responses are transient and must
+/// not push the whole app into the permanent "re-pair over USB" state.
+fn classify_validate_pairing(err: IdeviceError) -> DirectFailure {
+    if is_pairing_revoked(&err) {
+        tracing::warn!("RPPairing validate_pairing ditolak iPhone: {err}");
+        DirectFailure::Rejected(format!("iPhone menolak pairing: {err}"))
+    } else {
+        tracing::debug!("RPPairing validate_pairing gagal sementara: {err}");
+        DirectFailure::Transient(format!("validate_pairing gagal: {err}"))
+    }
+}
+
+fn rejected_to_connect(failure: DirectFailure) -> ConnectError {
+    match failure {
+        DirectFailure::Rejected(message) => ConnectError::pairing_rejected(format!(
+            "{message}. Pasangkan ulang lewat USB."
+        )),
+        DirectFailure::Transient(message) => ConnectError::transient(message),
+    }
 }
 
 async fn tcp_connect(addr: SocketAddr) -> Result<TcpStream, String> {
@@ -379,15 +413,23 @@ async fn establish_rp(
 
     rpc.attempt_pair_verify()
         .await
-        .map_err(|e| ConnectError::transient(format!("pair-verify gagal: {e}")))?;
+        .map_err(|e| {
+            if is_pairing_revoked(&e) {
+                tracing::warn!("RPPairing attempt_pair_verify ditolak iPhone: {e}");
+                ConnectError::pairing_rejected(format!(
+                    "iPhone menolak pairing Wi-Fi ({e}). Pasangkan ulang lewat USB."
+                ))
+            } else {
+                tracing::debug!("RPPairing attempt_pair_verify gagal: {e}");
+                ConnectError::transient(format!("pair-verify gagal: {e}"))
+            }
+        })?;
 
     let mut rpf = RpPairingFile::from_bytes(rp_bytes).map_err(|e| {
         ConnectError::pairing_rejected(format!("Pairing record RPPairing di data/ tidak valid: {e}"))
     })?;
-    rpc.validate_pairing(&mut rpf).await.map_err(|_| {
-        ConnectError::pairing_rejected(
-            "iPhone tidak mengenali PC ini sebagai perangkat yang dipasangkan. Pasangkan ulang lewat USB.",
-        )
+    rpc.validate_pairing(&mut rpf).await.map_err(|e| {
+        rejected_to_connect(classify_validate_pairing(e))
     })?;
 
     let listener_port = rpc
@@ -437,12 +479,7 @@ async fn establish_rp(
     let raw = tunnel.into_inner();
     let mut adapter = Adapter::new(Box::new(raw), client_ip, server_ip);
     adapter.set_mss((mtu as usize).min(8192).saturating_sub(60));
-    finish_adapter(adapter, rsd_port).await.map_err(|failure| match failure {
-        DirectFailure::Rejected => ConnectError::pairing_rejected(
-            "iPhone menolak pairing Wi-Fi. Pasangkan ulang lewat USB.",
-        ),
-        DirectFailure::Transient(message) => ConnectError::transient(message),
-    })
+    finish_adapter(adapter, rsd_port).await.map_err(rejected_to_connect)
 }
 
 /// Attempt A: `com.apple.dt.remotepairingdeviced.lockdown` over plaintext
@@ -472,8 +509,10 @@ async fn attempt_rp_lockdown(
         .map_err(|_| DirectFailure::Transient("pair-verify timeout".into()))?
         .map_err(|e| {
             if is_pairing_revoked(&e) {
-                DirectFailure::Rejected
+                tracing::warn!("RPPairing lockdown attempt_pair_verify ditolak iPhone: {e}");
+                DirectFailure::Rejected(format!("iPhone menolak pairing: {e}"))
             } else {
+                tracing::debug!("RPPairing lockdown attempt_pair_verify gagal: {e}");
                 DirectFailure::Transient(format!("pair-verify gagal: {e}"))
             }
         })?;
@@ -481,7 +520,7 @@ async fn attempt_rp_lockdown(
     tokio::time::timeout(RP_REPLY_TIMEOUT, client.validate_pairing(rpf))
         .await
         .map_err(|_| DirectFailure::Transient("validate_pairing timeout".into()))?
-        .map_err(|_| DirectFailure::Rejected)?;
+        .map_err(classify_validate_pairing)?;
 
     let listener_port = tokio::time::timeout(RP_REPLY_TIMEOUT, client.create_tcp_listener())
         .await
@@ -553,8 +592,10 @@ async fn attempt_core_device_proxy(
     .map_err(|_| DirectFailure::Transient("CoreDeviceProxy timeout".into()))?
     .map_err(|e| {
         if is_pairing_revoked(&e) {
-            DirectFailure::Rejected
+            tracing::warn!("CoreDeviceProxy ditolak iPhone: {e}");
+            DirectFailure::Rejected(format!("iPhone menolak pairing: {e}"))
         } else {
+            tracing::debug!("CoreDeviceProxy gagal: {e}");
             DirectFailure::Transient(format!("CoreDeviceProxy gagal: {e}"))
         }
     })?;
@@ -608,14 +649,14 @@ async fn connect_lockdown(
     })?;
     match attempt_rp_lockdown(&provider, ip, label, &mut rpf).await {
         Ok(session) => Ok(session),
-        Err(DirectFailure::Rejected) => Err(ConnectError::pairing_rejected(
-            "iPhone menolak pairing Wi-Fi. Pasangkan ulang lewat USB.",
-        )),
+        Err(DirectFailure::Rejected(message)) => Err(ConnectError::pairing_rejected(format!(
+            "{message}. Pasangkan ulang lewat USB."
+        ))),
         Err(DirectFailure::Transient(first)) => {
             match attempt_core_device_proxy(&provider).await {
                 Ok(session) => Ok(session),
-                Err(DirectFailure::Rejected) => Err(ConnectError::pairing_rejected(
-                    "iPhone menolak pairing Wi-Fi. Pasangkan ulang lewat USB.",
+                Err(DirectFailure::Rejected(message)) => Err(ConnectError::pairing_rejected(
+                    format!("{message}. Pasangkan ulang lewat USB."),
                 )),
                 Err(DirectFailure::Transient(second)) => {
                     Err(ConnectError::transient(format!("{first}; {second}")))
@@ -718,25 +759,23 @@ async fn scan_lockdown_hosts(hosts: Vec<Ipv4Addr>, timeout: Duration) -> Vec<IpA
 ///
 /// Returns the live tunnel and the iPhone IP so callers can cache it.
 pub async fn connect_wifi(
-    host_id: &str,
+    sending_host: &str,
     rp_bytes: &[u8],
     pair_record_bytes: &[u8],
     cached_ip: Option<IpAddr>,
 ) -> Result<(Session, IpAddr), ConnectError> {
-    let rpf = RpPairingFile::from_bytes(rp_bytes).map_err(|e| {
+    // Validate the RPPairing record before dialing. The identifier inside is
+    // a UUID derived at pairing time and is not the host name the phone knows;
+    // the human host name is passed in from the single engine-level source.
+    RpPairingFile::from_bytes(rp_bytes).map_err(|e| {
         ConnectError::pairing_rejected(format!("Pairing record RPPairing di data/ tidak valid: {e}"))
     })?;
-    let sending_host = if rpf.identifier().trim().is_empty() {
-        host_id.to_string()
-    } else {
-        rpf.identifier().to_string()
-    };
     let pairing_file = PairingFile::from_bytes(pair_record_bytes).ok();
     let mut errors: Vec<String> = Vec::new();
     let mut saw_rejected = false;
 
     if let Some(ip) = cached_ip.filter(|ip| ip.is_ipv4()) {
-        match try_direct_wifi_host(ip, &pairing_file, &sending_host, rp_bytes).await {
+        match try_direct_wifi_host(ip, &pairing_file, sending_host, rp_bytes).await {
             Ok(found) => return Ok(found),
             Err(e) => {
                 if e.kind == ConnectFailure::PairingRejected {
@@ -793,7 +832,7 @@ pub async fn connect_wifi(
                 continue;
             }
             match tcp_connect(target).await {
-                Ok(tcp) => match establish_rp(tcp, target.ip(), &sending_host, rp_bytes).await {
+                Ok(tcp) => match establish_rp(tcp, target.ip(), sending_host, rp_bytes).await {
                     Ok(session) => {
                         tracing::info!("Wi-Fi lokal: mDNS multicast -> {} ({target})", svc.host);
                         return Ok((session, target.ip()));
@@ -825,7 +864,7 @@ pub async fn connect_wifi(
         if Some(ip) == cached_ip {
             continue;
         }
-        match try_direct_wifi_host(ip, &pairing_file, &sending_host, rp_bytes).await {
+        match try_direct_wifi_host(ip, &pairing_file, sending_host, rp_bytes).await {
             Ok(found) => return Ok(found),
             Err(e) => {
                 if e.kind == ConnectFailure::PairingRejected {
@@ -854,14 +893,14 @@ pub async fn connect_wifi(
 pub async fn connect_tailscale(
     ip: IpAddr,
     port: u16,
-    host_id: &str,
+    sending_host: &str,
     rp_bytes: &[u8],
 ) -> Result<Session, ConnectError> {
     let target = SocketAddr::new(ip, if port == 0 { REMOTE_PAIRING_PORT } else { port });
     let tcp = tcp_connect(target).await.map_err(|e| {
         ConnectError::transient(format!("Tidak bisa menghubungi iPhone lewat Tailscale ({target}): {e}"))
     })?;
-    establish_rp(tcp, ip, host_id, rp_bytes).await
+    establish_rp(tcp, ip, sending_host, rp_bytes).await
 }
 
 #[cfg(test)]
@@ -943,5 +982,49 @@ mod tests {
         assert!(is_apple_product(&plist::Value::String("iPad14,3".into())));
         assert!(!is_apple_product(&plist::Value::String("Mac14,2".into())));
         assert!(!is_apple_product(&plist::Value::Boolean(true)));
+    }
+
+    #[test]
+    fn validate_pairing_only_marks_explicit_rejections_permanent() {
+        let rejected = [
+            IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed),
+            IdeviceError::RemotePairing(RemotePairingError::PairingRejected(
+                "host not paired".into(),
+            )),
+        ];
+        for err in rejected {
+            assert!(
+                matches!(classify_validate_pairing(err), DirectFailure::Rejected(_)),
+                "explicit device rejection must be permanent"
+            );
+        }
+
+        let transient = [
+            IdeviceError::Timeout,
+            IdeviceError::Socket(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "peer closed",
+            )),
+            IdeviceError::UnexpectedResponse("failed to deserialize".into()),
+            IdeviceError::RemotePairing(RemotePairingError::MalformedTlv),
+            IdeviceError::RemotePairing(RemotePairingError::UnknownTlv(7)),
+            IdeviceError::RemotePairing(RemotePairingError::ChachaEncryption(
+                chacha20poly1305::Error,
+            )),
+        ];
+        for err in transient {
+            assert!(
+                matches!(classify_validate_pairing(err), DirectFailure::Transient(_)),
+                "transport/protocol errors must remain retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_connect_error_is_permanent_and_transient_is_not() {
+        let rejected = rejected_to_connect(DirectFailure::Rejected("denied".into()));
+        assert_eq!(rejected.kind, ConnectFailure::PairingRejected);
+        let transient = rejected_to_connect(DirectFailure::Transient("timeout".into()));
+        assert_eq!(transient.kind, ConnectFailure::Transient);
     }
 }
