@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_V, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -980,10 +980,18 @@ impl Shell {
 
     fn on_keydown(&mut self, vk: u32, now: Instant) {
         if self.state.focus != FocusField::None {
+            let ctrl = is_down(VK_CONTROL as i32);
             match vk {
                 v if v == VK_BACK as u32 => {
                     if self.state.backspace(now) {
                         self.paint(now);
+                    }
+                }
+                v if v == VK_V as u32 && ctrl => {
+                    if let Some(text) = win::clipboard_read_text() {
+                        if self.state.paste_text(&text, now) {
+                            self.paint(now);
+                        }
                     }
                 }
                 v if v == VK_ESCAPE as u32 => {

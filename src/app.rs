@@ -1428,8 +1428,20 @@ impl Engine {
     ) {
         // A pairing or readiness check owns the device records; a delayed
         // FinishWizard from an earlier wizard instance must not save settings
-        // or config while those tasks are still writing or inspecting.
+        // or config while those tasks are still writing or inspecting. Always
+        // reply so a UI that reserved `finish_pending` reaches a terminal
+        // state instead of leaving the Finish button permanently disabled.
         if !self.wizard_active || self.pair_running || self.prepare_running {
+            let message = if !self.wizard_active {
+                "Wizard sudah ditutup. Buka ulang wizard untuk menyelesaikan.".to_string()
+            } else {
+                "Pemasangan atau pemeriksaan iPhone masih berjalan. Tunggu sampai selesai."
+                    .to_string()
+            };
+            self.emit_wizard(
+                "wizard_error",
+                json!({ "field": "busy", "message": message }),
+            );
             return;
         }
         let secret = match validate_unlock_secret(&secret) {
@@ -4130,9 +4142,15 @@ mod tests {
                 secret: "1234".into(),
             })
             .await);
-        assert!(events.lock().unwrap().is_empty());
+        {
+            let ev = events.lock().unwrap();
+            assert!(ev.iter().any(|(name, payload)| name == "wizard_error"
+                && payload["wizardId"] == 4
+                && payload["field"] == "busy"));
+        }
         assert_eq!(config.get().tailscale_host, "");
 
+        events.lock().unwrap().clear();
         engine.pair_running = false;
         engine.prepare_running = true;
         assert!(!engine
@@ -4143,8 +4161,40 @@ mod tests {
                 secret: "1234".into(),
             })
             .await);
-        assert!(events.lock().unwrap().is_empty());
+        {
+            let ev = events.lock().unwrap();
+            assert!(ev.iter().any(|(name, payload)| name == "wizard_error"
+                && payload["wizardId"] == 4
+                && payload["field"] == "busy"));
+        }
         assert!(vault.load().unwrap().unlock_secret().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn damaged_secrets_can_be_replaced_by_a_fresh_pairing() {
+        let dir = scratch("secrets-repair");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        let paths = crate::paths::AppPaths::from_exe_dir(dir.clone()).unwrap();
+        vault
+            .save(&crate::vault::Secrets {
+                secret: "1234".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::write(paths.secrets_file(), b"corrupted-ciphertext").unwrap();
+        engine.on_wizard_open(5);
+        assert!(engine.record_pair_done(&paired_info()));
+        let saved = vault.load().unwrap();
+        assert_eq!(saved.rp_pairing(), Some(vec![4, 5, 6]));
+        assert_eq!(config.get().udid, "00008120-0018748A0CC3601E");
+        let backup = dir.join("data").join("secrets.enc.corrupt");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"corrupted-ciphertext");
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "pair_done"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6204,7 +6254,7 @@ mod tests {
         let (mut engine, events, config, _vault) = engine_with_recording(&dir);
         assert!(!engine.wizard_active);
         // A FinishWizard that arrives after the wizard closed must not save
-        // anything or emit an error into the closed UI.
+        // anything, but it still replies so a reserved Finish never sticks.
         assert!(!engine
             .handle_command(Command::FinishWizard {
                 tailscale_host: "peer".into(),
@@ -6213,9 +6263,16 @@ mod tests {
                 secret: "12".into(),
             })
             .await);
-        assert!(events.lock().unwrap().is_empty());
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].0, "wizard_error");
+            assert_eq!(ev[0].1["field"], "busy");
+            assert_eq!(ev[0].1["wizardId"], 0);
+        }
         assert!(!config.get().wizard_done);
         assert!(config.get().tailscale_ip.is_empty());
+        events.lock().unwrap().clear();
 
         engine.on_wizard_open(42);
         assert!(engine.wizard_active);

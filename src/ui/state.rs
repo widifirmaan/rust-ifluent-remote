@@ -12,6 +12,9 @@ use crate::config::IDLE_OPTIONS_SECONDS;
 /// Tailscale status spawns the embedded CLI, so it refreshes at a slower pace.
 const USB_SCAN_INTERVAL_MS: u64 = 1500;
 const TAILSCALE_SCAN_INTERVAL_MS: u64 = 6000;
+/// Upper bound for credential and Tailscale address fields, shared by typing
+/// and paste so a stuck key or huge clipboard payload cannot stall paint.
+const MAX_FIELD_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, Default)]
 pub struct SettingsState {
@@ -394,6 +397,26 @@ fn transport_label(t: &str) -> &str {
         "usb" => "Kabel",
         other => other,
     }
+}
+
+fn grow_field(target: &mut String, ch: char) -> bool {
+    if target.chars().count() >= MAX_FIELD_CHARS {
+        return false;
+    }
+    target.push(ch);
+    true
+}
+
+fn append_pasted(target: &mut String, text: &str) -> bool {
+    let room = MAX_FIELD_CHARS.saturating_sub(target.chars().count());
+    if room == 0 {
+        return false;
+    }
+    let before = target.len();
+    for ch in text.chars().filter(|c| !c.is_control()).take(room) {
+        target.push(ch);
+    }
+    target.len() != before
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -900,25 +923,59 @@ impl UiState {
 
     pub fn type_char(&mut self, ch: char, now: Instant) -> bool {
         let mut changed = false;
+        if !ch.is_control() {
+            match self.focus {
+                FocusField::TsIp => {
+                    if grow_field(&mut self.ts_ip, ch) {
+                        self.ts_ip_edited();
+                        changed = true;
+                    }
+                }
+                FocusField::Cred => {
+                    changed = grow_field(&mut self.wizard_secret, ch);
+                }
+                FocusField::SettingsCred => {
+                    changed = grow_field(&mut self.settings_secret, ch);
+                }
+                FocusField::None => {}
+            }
+        }
+        if changed {
+            self.field_blink = now;
+        }
+        changed
+    }
+
+    /// Inserts clipboard text into the focused field, stripping control
+    /// characters so a copied line ending or password-manager note cannot
+    /// produce a value the engine will reject later. Capped to keep a huge
+    /// clipboard payload from stalling the paint loop.
+    pub fn paste_text(&mut self, text: &str, now: Instant) -> bool {
+        let mut changed = false;
         match self.focus {
             FocusField::TsIp => {
-                if !ch.is_control() {
-                    self.ts_ip.push(ch);
+                let mut chars: Vec<char> = text
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                if chars.is_empty() {
+                    return false;
+                }
+                let current = self.ts_ip.chars().count();
+                let room = MAX_FIELD_CHARS.saturating_sub(current);
+                chars.truncate(room);
+                if !chars.is_empty() {
+                    self.ts_ip.extend(chars);
                     self.ts_ip_edited();
                     changed = true;
                 }
             }
             FocusField::Cred => {
-                if !ch.is_control() {
-                    self.wizard_secret.push(ch);
-                    changed = true;
-                }
+                changed = append_pasted(&mut self.wizard_secret, text);
             }
             FocusField::SettingsCred => {
-                if !ch.is_control() {
-                    self.settings_secret.push(ch);
-                    changed = true;
-                }
+                changed = append_pasted(&mut self.settings_secret, text);
             }
             FocusField::None => {}
         }
@@ -1323,6 +1380,12 @@ impl UiState {
                     "tailscaleIp" => {
                         out.extend(self.set_wizard_step(3, now));
                         self.ts_error = Some(msg);
+                    }
+                    "busy" => {
+                        // Rejected Finish while pairing/prepare runs or the
+                        // wizard already closed: clear pending above and show
+                        // the reason on the current step without navigating.
+                        self.cred_error = Some(msg);
                     }
                     _ => {
                         out.extend(self.set_wizard_step(4, now));
@@ -2147,6 +2210,58 @@ mod tests {
     }
 
     #[test]
+    fn paste_strips_controls_and_respects_focus_and_cap() {
+        let now = Instant::now();
+        let mut s = UiState {
+            focus: FocusField::TsIp,
+            ..Default::default()
+        };
+        assert!(s.paste_text(" 100.64.0.2\r\n", now));
+        assert_eq!(s.ts_ip, "100.64.0.2");
+        s.focus = FocusField::Cred;
+        assert!(s.paste_text(" hunter\t2\n", now));
+        assert_eq!(s.wizard_secret, " hunter2");
+        s.focus = FocusField::SettingsCred;
+        assert!(s.paste_text("new-pass", now));
+        assert_eq!(s.settings_secret, "new-pass");
+        // Oversized clipboard input is capped instead of freezing paint.
+        s.focus = FocusField::Cred;
+        let huge = "x".repeat(5000);
+        assert!(s.paste_text(&huge, now));
+        assert_eq!(s.wizard_secret.chars().count(), 4096);
+        // No field focused: paste is a no-op and does not claim a change.
+        s.focus = FocusField::None;
+        assert!(!s.paste_text("ignored", now));
+    }
+
+    #[test]
+    fn type_char_shares_field_cap_and_ignores_controls() {
+        let now = Instant::now();
+        let mut s = UiState {
+            focus: FocusField::Cred,
+            ..Default::default()
+        };
+        assert!(!s.type_char('\n', now));
+        assert!(!s.type_char('\t', now));
+        for _ in 0..MAX_FIELD_CHARS {
+            assert!(s.type_char('a', now));
+        }
+        assert!(!s.type_char('b', now));
+        assert_eq!(s.wizard_secret.chars().count(), MAX_FIELD_CHARS);
+        // Backspace frees room for one more typed character.
+        assert!(s.backspace(now));
+        assert!(s.type_char('b', now));
+        assert_eq!(s.wizard_secret.chars().count(), MAX_FIELD_CHARS);
+        // The Tailscale field shares the same cap.
+        s.focus = FocusField::TsIp;
+        for _ in 0..MAX_FIELD_CHARS {
+            assert!(s.type_char('1', now));
+        }
+        assert!(!s.type_char('2', now));
+        assert_eq!(s.ts_ip.chars().count(), MAX_FIELD_CHARS);
+    }
+
+    #[test]
     fn begin_finish_blocks_double_submit_until_a_result_arrives() {
         let mut s = UiState {
             wizard_open: true,
@@ -2169,6 +2284,28 @@ mod tests {
             now,
         );
         assert!(!s.finish_pending);
+    }
+
+    #[test]
+    fn busy_finish_rejection_clears_pending_without_changing_step() {
+        let mut s = UiState {
+            wizard_open: true,
+            wizard_step: 4,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert!(s.begin_finish());
+        let cmds = s.on_engine_event(
+            "wizard_error",
+            &json!({"field":"busy","message":"Pemasangan masih berjalan."}),
+            now,
+        );
+        assert!(cmds.is_empty());
+        assert!(!s.finish_pending);
+        assert_eq!(s.wizard_step, 4);
+        assert_eq!(s.cred_error.as_deref(), Some("Pemasangan masih berjalan."));
+        // The user can retry immediately instead of being stuck pending.
+        assert!(s.begin_finish());
     }
 
     #[test]
