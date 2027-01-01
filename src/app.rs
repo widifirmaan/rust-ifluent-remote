@@ -348,9 +348,12 @@ fn report_pair_progress(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CableProbeAction {
     Ignore,
-    /// The live session already runs over USB: remember the cable is present
-    /// and dismiss any prompt opened before the transport settled.
-    UsbActive,
+    /// The live session runs over USB and the cable is still attached:
+    /// remember presence and dismiss any prompt opened before settling.
+    UsbActivePresent,
+    /// The live USB session lost its cable: clear presence, tear down the
+    /// dead tunnel and fall back to Wi-Fi/Tailscale immediately.
+    UsbActiveAbsent,
     /// Cable reported attached while on another idle/active transport.
     Present,
     /// Cable reported unplugged: clear presence and dismiss the prompt.
@@ -372,13 +375,28 @@ fn cable_probe_action(
         return CableProbeAction::Ignore;
     }
     if transport == Some(Transport::Usb) {
-        return CableProbeAction::UsbActive;
+        return if present {
+            CableProbeAction::UsbActivePresent
+        } else {
+            CableProbeAction::UsbActiveAbsent
+        };
     }
     if present {
         CableProbeAction::Present
     } else {
         CableProbeAction::Absent
     }
+}
+
+/// How a connect attempt should choose transports. `Auto` probes USB and
+/// prefers it when attached; `UsbOnly` is used after accepting the cable
+/// prompt; `NetworkOnly` skips USB after it was just observed unplugged so the
+/// fallback cannot bounce back onto a stale usb_present result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectMode {
+    Auto,
+    UsbOnly,
+    NetworkOnly,
 }
 
 /// Frame-still screen-idle state for the active session. Fresh frames and the
@@ -885,7 +903,7 @@ impl Engine {
                 {
                     return;
                 }
-                self.spawn_connect_task(ctx, true);
+                self.spawn_connect_task(ctx, ConnectMode::UsbOnly);
                 self.emit(
                     "media_state",
                     json!({ "running": false, "reason": "reconnecting" }),
@@ -1019,7 +1037,20 @@ impl Engine {
             Command::ClipboardCancel => self.cancel_clipboard(),
             Command::SetIdleSeconds { seconds } => self.set_idle_seconds(seconds),
             Command::CableChoice { action } => self.cable_choice(&action, cmd_rx).await,
-            Command::Repair => self.wipe_and_restart_wizard().await,
+            Command::Repair => {
+                // Re-pair requires the paired iPhone to be attached over USB.
+                // The UI disables the row while absent; revalidate engine-side
+                // so a delayed/double-clicked command after an unplug cannot
+                // wipe data/ without a cable to pair again.
+                if !self.cable_present {
+                    self.notice(
+                        "error",
+                        "Re-pair hanya tersedia saat iPhone terdeteksi lewat kabel USB.",
+                    );
+                } else {
+                    self.wipe_and_restart_wizard().await;
+                }
+            }
             Command::WizardOpen { id } => self.on_wizard_open(id),
             Command::WizardClose => self.on_wizard_close(),
             Command::UploadFiles { paths } => self.start_upload(paths),
@@ -1041,6 +1072,16 @@ impl Engine {
         let settings = self.config.get();
         if settings.wizard_done && has_pairing && matches!(self.state, State::Idle) {
             self.begin_connect();
+        }
+    }
+
+    /// Updates the paired-iPhone USB presence signal and notifies the UI when
+    /// it changes. Settings uses this to gate its Re-pair row; the cable
+    /// prompt separately emits `cable_detected`.
+    fn set_usb_presence(&mut self, present: bool) {
+        if self.cable_present != present {
+            self.cable_present = present;
+            self.emit("usb_presence", json!({ "present": present }));
         }
     }
 
@@ -1067,6 +1108,7 @@ impl Engine {
                 "mediaRunning": media_running,
                 "transport": transport,
                 "idleSeconds": settings.idle_seconds,
+                "usbPresent": self.cable_present,
             }),
         );
     }
@@ -1444,7 +1486,7 @@ impl Engine {
         // Keep `wizard_active` set until the UI processes `wizard_done` and
         // sends `WizardClose`; otherwise the cable poll could open a prompt
         // while the wizard is still on screen and the UI would ignore it.
-        self.cable_present = false;
+        self.set_usb_presence(false);
         let buttons = input::buttons_for(&self.config.get().product_type);
         self.emit_wizard(
             "wizard_done",
@@ -1520,9 +1562,10 @@ impl Engine {
     // ---- connect / reconnect / teardown ----------------------------------
 
     /// Spawns one connect attempt and assigns `State::Connecting` before any
-    /// status event can reach the UI. `usb_only` skips the USB presence probe
-    /// and runs the USB tunnel directly (the cable prompt already proved it).
-    fn spawn_connect_task(&mut self, ctx: ReconnectCtx, usb_only: bool) {
+    /// status event can reach the UI. `UsbOnly` skips the USB presence probe
+    /// and runs the USB tunnel directly (the cable prompt already proved it);
+    /// `NetworkOnly` skips USB after an unplug so Wi-Fi/Tailscale takes over.
+    fn spawn_connect_task(&mut self, ctx: ReconnectCtx, mode: ConnectMode) {
         self.invalidate_cable_probe();
         self.close_cable_modal();
         self.reconnect_at = None;
@@ -1545,19 +1588,20 @@ impl Engine {
             if cancelled() {
                 return;
             }
-            let plan = if usb_only {
-                vec![Transport::Usb]
-            } else {
-                status("connecting", "Memeriksa kabel USB...".into());
-                let usb_attached = usb::usb_present(&ctx.udid).await;
-                if cancelled() {
-                    return;
+            let plan = match mode {
+                ConnectMode::Auto => {
+                    status("connecting", "Memeriksa kabel USB...".into());
+                    let usb_attached = usb::usb_present(&ctx.udid).await;
+                    if cancelled() {
+                        return;
+                    }
+                    // While the paired cable is attached, USB is the only
+                    // candidate: falling through to Wi-Fi/Tailscale would
+                    // silently demote a live cable session and hide a broken
+                    // USB tunnel behind a retry loop.
+                    connect_plan_for_mode(ConnectMode::Auto, usb_attached, ctx.tailscale_ip.is_some())
                 }
-                // While the paired cable is attached, USB is the only
-                // candidate: falling through to Wi-Fi/Tailscale would silently
-                // demote a live cable session and hide a broken USB tunnel
-                // behind a retry loop.
-                connect_plan(usb_attached, ctx.tailscale_ip.is_some())
+                other => connect_plan_for_mode(other, false, ctx.tailscale_ip.is_some()),
             };
             let progress = status_progress_cancellable(internal.clone(), epoch, cancel.clone());
             let mut failures: Vec<(Transport, ConnectError)> = Vec::new();
@@ -1627,6 +1671,10 @@ impl Engine {
     }
 
     fn begin_connect(&mut self) {
+        self.begin_connect_with(ConnectMode::Auto);
+    }
+
+    fn begin_connect_with(&mut self, mode: ConnectMode) {
         if !matches!(self.state, State::Idle) {
             return;
         }
@@ -1663,10 +1711,14 @@ impl Engine {
             tailscale_ip,
             config: self.config.clone(),
         };
-        self.spawn_connect_task(ctx, false);
+        self.spawn_connect_task(ctx, mode);
+        let message = match mode {
+            ConnectMode::NetworkOnly => "Kabel USB dicabut. Beralih ke Wi-Fi/Tailscale...",
+            _ => "Menghubungkan ke iPhone...",
+        };
         self.emit(
             "status",
-            json!({ "phase": "connecting", "message": "Menghubungkan ke iPhone..." }),
+            json!({ "phase": "connecting", "message": message }),
         );
     }
 
@@ -1786,6 +1838,12 @@ impl Engine {
         // `connected`/`media_state` with commands (Disconnect, Pause, HID) that
         // must see the live session, not a stale Connecting/Idle state.
         self.state = State::Active(Box::new(active));
+        if transport == Transport::Usb {
+            // A live USB tunnel proves the cable is attached even before the
+            // first periodic probe returns; this enables settings Re-pair
+            // immediately and lets an unplug probe clear it accurately.
+            self.set_usb_presence(true);
+        }
         self.backoff_attempt = 0;
         if transport == Transport::Usb {
             if let State::Active(active) = &mut self.state {
@@ -2394,7 +2452,7 @@ impl Engine {
         self.invalidate_cable_probe();
         // Re-arm cable detection after the wizard closes so a cable still
         // attached at that point prompts once, not never.
-        self.cable_present = false;
+        self.set_usb_presence(false);
         self.close_cable_modal();
     }
 
@@ -2409,7 +2467,7 @@ impl Engine {
         // the device cache or re-arm a spinner for the next open.
         self.invalidate_scan_epochs();
         self.invalidate_cable_probe();
-        self.cable_present = false;
+        self.set_usb_presence(false);
         self.close_cable_modal();
         // A closed wizard must not become ready or finish pairing in the
         // background. Invalidate any in-flight prepare/pair task so its late
@@ -2475,32 +2533,24 @@ impl Engine {
         if settings.udid.is_empty() || !settings.wizard_done {
             // A cleared/re-paired config must not leave a stale cable prompt
             // covering the fresh wizard.
-            self.cable_present = false;
+            self.set_usb_presence(false);
             self.close_cable_modal();
             return;
         }
-        let transport = match &self.state {
-            State::Active(a) => Some(a.transport),
+        if matches!(self.state, State::Connecting { .. }) {
             // Never pop the cable prompt over an in-flight connection: the
             // connect task is already choosing USB first when the cable is
             // attached, and prompting here would leave the modal covering a
             // live USB session once the transport settles.
-            State::Connecting { .. } => {
-                self.close_cable_modal();
-                return;
-            }
-            State::Idle => None,
-        };
-        if transport == Some(Transport::Usb) {
-            // The live tunnel already runs over the cable. Dismiss a prompt
-            // opened before the transport settled.
-            self.cable_present = true;
             self.close_cable_modal();
             return;
         }
-        // The USB probe is spawned instead of awaited inline: the engine loop
-        // must keep processing commands/events while usbmuxd is queried, and
-        // the reply is revalidated against the epoch/session before use.
+        // Probe in every settled state, including an active USB session:
+        // only a fresh probe can notice the cable was unplugged and trigger
+        // the immediate Wi-Fi/Tailscale fallback. The probe is spawned
+        // instead of awaited inline: the engine loop must keep processing
+        // commands/events while usbmuxd is queried, and the reply is
+        // revalidated against the epoch/session before use.
         if self.cable_probe_running {
             return;
         }
@@ -2523,7 +2573,7 @@ impl Engine {
         });
     }
 
-    fn apply_cable_probe(&mut self, epoch: u64, generation: u64, udid: &str, present: bool) {
+    async fn apply_cable_probe(&mut self, epoch: u64, generation: u64, udid: &str, present: bool) {
         // Revalidate after the await: the wizard may have opened, the pairing
         // may have been wiped, or the transport may have settled to USB while
         // the probe was in flight. Stale states must not open or close modals.
@@ -2545,25 +2595,51 @@ impl Engine {
         );
         match action {
             CableProbeAction::Ignore => {}
-            CableProbeAction::UsbActive => {
-                self.cable_present = true;
+            CableProbeAction::UsbActivePresent => {
+                self.set_usb_presence(true);
                 self.close_cable_modal();
             }
+            CableProbeAction::UsbActiveAbsent => {
+                self.set_usb_presence(false);
+                self.close_cable_modal();
+                self.fallback_from_usb_unplug().await;
+            }
             CableProbeAction::Present => {
-                if !self.cable_present && !self.cable_modal_open {
+                let was_present = self.cable_present;
+                self.set_usb_presence(true);
+                if !was_present && !self.cable_modal_open {
                     self.cable_modal_open = true;
                     self.emit(
                         "cable_detected",
                         json!({ "udid": udid, "name": settings_now.device_name }),
                     );
                 }
-                self.cable_present = true;
             }
             CableProbeAction::Absent => {
-                self.cable_present = false;
+                self.set_usb_presence(false);
                 self.close_cable_modal();
             }
         }
+    }
+
+    /// Tears down an active USB session whose cable just disappeared and
+    /// immediately starts a network-only connect attempt (local Wi-Fi first,
+    /// then Tailscale when configured).
+    async fn fallback_from_usb_unplug(&mut self) {
+        self.reconnect_at = None;
+        self.backoff_attempt = 0;
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        if let State::Active(active) = state {
+            teardown(*active).await;
+        }
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.invalidate_cable_probe();
+        self.drain_stale_events();
+        self.emit(
+            "media_state",
+            json!({ "running": false, "reason": "reconnecting" }),
+        );
+        self.begin_connect_with(ConnectMode::NetworkOnly);
     }
 
     async fn cable_choice(
@@ -2636,7 +2712,7 @@ impl Engine {
                         .push_back(Deferred::CableUsbConnect { ctx, intent });
                     return;
                 }
-                self.spawn_connect_task(ctx, true);
+                self.spawn_connect_task(ctx, ConnectMode::UsbOnly);
                 self.emit("media_state", json!({ "running": false, "reason": "reconnecting" }));
                 self.emit(
                     "status",
@@ -2684,7 +2760,7 @@ impl Engine {
         self.wizard_ready = false;
         let cable_was_open = self.cable_modal_open;
         self.cable_modal_open = false;
-        self.cable_present = false;
+        self.set_usb_presence(false);
         self.invalidate_cable_probe();
         self.wizard_active = true;
         self.reconnect_at = None;
@@ -2976,7 +3052,8 @@ impl Engine {
                 if id == self.cable_probe_id {
                     self.cable_probe_running = false;
                 }
-                self.apply_cable_probe(epoch, generation, &udid, present);
+                self.apply_cable_probe(epoch, generation, &udid, present)
+                    .await;
             }
         }
     }
@@ -3106,6 +3183,21 @@ fn connect_plan(usb_attached: bool, tailscale_configured: bool) -> Vec<Transport
         plan.push(Transport::Tailscale);
     }
     plan
+}
+
+/// Transport plan for an explicit connect mode. `NetworkOnly` never includes
+/// USB even if a stale presence result says the cable is attached, so the
+/// unplug fallback cannot bounce straight back onto the dead USB tunnel.
+fn connect_plan_for_mode(
+    mode: ConnectMode,
+    usb_attached: bool,
+    tailscale_configured: bool,
+) -> Vec<Transport> {
+    match mode {
+        ConnectMode::UsbOnly => vec![Transport::Usb],
+        ConnectMode::NetworkOnly => connect_plan(false, tailscale_configured),
+        ConnectMode::Auto => connect_plan(usb_attached, tailscale_configured),
+    }
 }
 
 /// Combines every failed transport attempt into the single error surfaced by
@@ -3755,6 +3847,30 @@ mod tests {
             vec![Transport::Wifi, Transport::Tailscale]
         );
         assert_eq!(connect_plan(false, false), vec![Transport::Wifi]);
+    }
+
+    #[test]
+    fn connect_plan_for_mode_honors_usb_and_network_only() {
+        assert_eq!(
+            connect_plan_for_mode(ConnectMode::UsbOnly, false, false),
+            vec![Transport::Usb]
+        );
+        assert_eq!(
+            connect_plan_for_mode(ConnectMode::NetworkOnly, true, true),
+            vec![Transport::Wifi, Transport::Tailscale]
+        );
+        assert_eq!(
+            connect_plan_for_mode(ConnectMode::NetworkOnly, true, false),
+            vec![Transport::Wifi]
+        );
+        assert_eq!(
+            connect_plan_for_mode(ConnectMode::Auto, true, true),
+            vec![Transport::Usb]
+        );
+        assert_eq!(
+            connect_plan_for_mode(ConnectMode::Auto, false, true),
+            vec![Transport::Wifi, Transport::Tailscale]
+        );
     }
 
     #[test]
@@ -4526,6 +4642,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_command_requires_usb_presence_before_wiping_data() {
+        let dir = scratch("repair-no-usb");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        use crate::vault::Secrets;
+        config
+            .update(|s| {
+                s.udid = "OLD-UDID".into();
+                s.device_name = "Old Phone".into();
+                s.wizard_done = true;
+                s.tailscale_ip = "100.64.0.9".into();
+            })
+            .unwrap();
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.cable_present = false;
+        engine.wizard_active = false;
+        events.lock().unwrap().clear();
+
+        assert!(!engine.handle_command(Command::Repair).await);
+        assert!(!engine.wizard_active);
+        assert_eq!(config.get().udid, "OLD-UDID");
+        assert!(config.get().wizard_done);
+        assert_eq!(config.get().tailscale_ip, "100.64.0.9");
+        assert_eq!(vault.load().unwrap().rp_pairing(), Some(vec![4, 5, 6]));
+        let ev = events.lock().unwrap();
+        assert!(ev.iter().any(|(name, payload)| {
+            name == "notice"
+                && payload["kind"] == "error"
+                && payload["message"]
+                    == "Re-pair hanya tersedia saat iPhone terdeteksi lewat kabel USB."
+        }));
+        assert!(!ev.iter().any(|(name, _)| name == "init_state"));
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn usb_presence_is_published_on_change_and_in_init_state() {
+        let dir = scratch("usb-presence-events");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.emit_init();
+        {
+            let ev = events.lock().unwrap();
+            let init = ev.iter().find(|(n, _)| n == "init_state").unwrap();
+            assert_eq!(init.1["usbPresent"], false);
+        }
+
+        events.lock().unwrap().clear();
+        engine.set_usb_presence(true);
+        assert!(engine.cable_present);
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].0, "usb_presence");
+            assert_eq!(ev[0].1["present"], true);
+        }
+
+        events.lock().unwrap().clear();
+        engine.set_usb_presence(true);
+        assert!(events.lock().unwrap().is_empty(), "unchanged presence is not re-emitted");
+        engine.emit_init();
+        {
+            let ev = events.lock().unwrap();
+            let init = ev.iter().find(|(n, _)| n == "init_state").unwrap();
+            assert_eq!(init.1["usbPresent"], true);
+        }
+
+        events.lock().unwrap().clear();
+        engine.set_usb_presence(false);
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "usb_presence");
+        assert_eq!(ev[0].1["present"], false);
+        drop(ev);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn usb_unplug_fallback_starts_network_only_connect() {
+        let dir = scratch("usb-unplug-fallback");
+        let (mut engine, events, config, vault) = engine_with_recording(&dir);
+        use crate::vault::Secrets;
+        config
+            .update(|s| {
+                s.udid = "U1".into();
+                s.wizard_done = true;
+                s.tailscale_ip = "100.64.0.2".into();
+            })
+            .unwrap();
+        vault
+            .save(&Secrets {
+                pair_record_b64: encode_b64(&[1, 2, 3]),
+                rp_pairing_b64: encode_b64(&[4, 5, 6]),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.cable_present = true;
+        engine.session_generation = 9;
+        engine.cable_probe_running = true;
+        engine.reconnect_at = Some(Instant::now());
+        engine.backoff_attempt = 4;
+        events.lock().unwrap().clear();
+
+        engine.fallback_from_usb_unplug().await;
+        assert_eq!(engine.session_generation, 10);
+        assert!(!engine.cable_probe_running);
+        assert!(engine.reconnect_at.is_none());
+        assert_eq!(engine.backoff_attempt, 0);
+        assert!(matches!(engine.state, State::Connecting { .. }));
+        {
+            let ev = events.lock().unwrap();
+            assert!(ev.iter().any(|(name, payload)| {
+                name == "media_state" && payload["reason"] == "reconnecting"
+            }));
+            assert!(ev.iter().any(|(name, payload)| {
+                name == "status"
+                    && payload["phase"] == "connecting"
+                    && payload["message"] == "Kabel USB dicabut. Beralih ke Wi-Fi/Tailscale..."
+            }));
+        }
+        if let State::Connecting { task } = std::mem::replace(&mut engine.state, State::Idle) {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stale_connect_done_is_dropped_by_epoch() {
         let dir = scratch("stale-connect");
         let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
@@ -5090,8 +5338,12 @@ mod tests {
         assert_eq!(cable_probe_action(true, true, false, false, false, false, None, true), Ignore);
         assert_eq!(cable_probe_action(true, true, false, false, true, true, None, true), Ignore);
         assert_eq!(
+            cable_probe_action(true, true, false, false, true, false, Some(Transport::Usb), true),
+            UsbActivePresent
+        );
+        assert_eq!(
             cable_probe_action(true, true, false, false, true, false, Some(Transport::Usb), false),
-            UsbActive
+            UsbActiveAbsent
         );
         assert_eq!(
             cable_probe_action(true, true, false, false, true, false, None, true),
@@ -5152,18 +5404,18 @@ mod tests {
         engine.cable_epoch = 2;
 
         // Stale epoch, generation, wizard-active, wrong UDID: all ignored.
-        engine.apply_cable_probe(1, 5, "U1", true);
-        engine.apply_cable_probe(2, 4, "U1", true);
+        engine.apply_cable_probe(1, 5, "U1", true).await;
+        engine.apply_cable_probe(2, 4, "U1", true).await;
         engine.wizard_active = true;
-        engine.apply_cable_probe(2, 5, "U1", true);
+        engine.apply_cable_probe(2, 5, "U1", true).await;
         engine.wizard_active = false;
-        engine.apply_cable_probe(2, 5, "OTHER", true);
+        engine.apply_cable_probe(2, 5, "OTHER", true).await;
         assert!(!engine.cable_present);
         assert!(!engine.cable_modal_open);
         assert!(events.lock().unwrap().is_empty());
 
-        // Current probe opens the modal once.
-        engine.apply_cable_probe(2, 5, "U1", true);
+        // Current probe opens the modal once and publishes presence.
+        engine.apply_cable_probe(2, 5, "U1", true).await;
         assert!(engine.cable_present);
         assert!(engine.cable_modal_open);
         let detected = events
@@ -5173,6 +5425,11 @@ mod tests {
             .filter(|(n, _)| n == "cable_detected")
             .count();
         assert_eq!(detected, 1);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(n, p)| n == "usb_presence" && p["present"] == true));
         assert_eq!(
             events
                 .lock()
@@ -5186,7 +5443,7 @@ mod tests {
 
         // A duplicate "present" reply while already known is not re-emitted.
         engine.cable_modal_open = false;
-        engine.apply_cable_probe(2, 5, "U1", true);
+        engine.apply_cable_probe(2, 5, "U1", true).await;
         assert!(!engine.cable_modal_open);
         assert_eq!(
             events
@@ -5201,10 +5458,15 @@ mod tests {
         // Unplug closes the prompt and clears presence.
         engine.cable_modal_open = true;
         events.lock().unwrap().clear();
-        engine.apply_cable_probe(2, 5, "U1", false);
+        engine.apply_cable_probe(2, 5, "U1", false).await;
         assert!(!engine.cable_present);
         assert!(!engine.cable_modal_open);
         assert!(events.lock().unwrap().iter().any(|(n, _)| n == "cable_gone"));
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(n, p)| n == "usb_presence" && p["present"] == false));
         let _ = std::fs::remove_dir_all(dir);
     }
 

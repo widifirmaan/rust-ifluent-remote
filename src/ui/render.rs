@@ -875,6 +875,37 @@ mod tests {
     }
 
     #[test]
+    fn settings_repair_row_is_only_hittable_with_usb_presence() {
+        for present in [false, true] {
+            let mut renderer = Renderer::new();
+            let mut state = UiState {
+                settings_open: true,
+                usb_present: present,
+                ..Default::default()
+            };
+            let mut pix = Pixmap::new(679, 1019).unwrap();
+            let snapshot = VideoSnapshot { frame: None, display: None };
+            let now = Instant::now() + std::time::Duration::from_millis(400);
+            let out = renderer.render(&mut pix, &mut state, &snapshot, now, None, false);
+            let repair = out
+                .hits
+                .iter()
+                .find(|h| h.action == HitAction::SettingsRow(SettingsRowKind::Repair));
+            assert_eq!(
+                repair.is_some(),
+                present,
+                "Re-pair row hit must follow USB presence"
+            );
+            // The rest of the sheet stays interactive in both states.
+            assert!(out
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::SettingsRow(SettingsRowKind::IdleTimeout)));
+            assert!(out.hits.iter().any(|h| h.action == HitAction::SettingsClose));
+        }
+    }
+
+    #[test]
     fn notifications_render_inside_the_phone_stage() {
         let mut renderer = Renderer::new();
         let now = Instant::now();

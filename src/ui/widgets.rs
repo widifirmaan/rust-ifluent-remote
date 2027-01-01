@@ -662,7 +662,8 @@ impl Renderer {
                 r.right() + origin.0,
                 r.bottom() + origin.1,
             );
-            let hot = kind.is_some() && self.hovered(rw);
+            let row_enabled = *kind != Some(SettingsRowKind::Repair) || state.usb_present;
+            let hot = row_enabled && kind.is_some() && self.hovered(rw);
             let bg: [u8; 4] = if hot || (cred_focus && *kind == Some(SettingsRowKind::Cred)) {
                 [250, 250, 252, 255]
             } else {
@@ -740,11 +741,21 @@ impl Renderer {
                 ));
                 continue;
             }
-            let act_spec = TextSpec::single(action.clone(), 28.0 * s, 600, with_alpha(BLUE, a), 36.0 * s);
+            let label_color = if row_enabled {
+                with_alpha(INK, a)
+            } else {
+                with_alpha([110, 110, 122, 255], a)
+            };
+            let action_color = if row_enabled {
+                with_alpha(BLUE, a)
+            } else {
+                with_alpha([150, 150, 158, 255], a)
+            };
+            let act_spec = TextSpec::single(action.clone(), 28.0 * s, 600, action_color, 36.0 * s);
             let (aw, ah) = self.measure(&act_spec);
             let max_label = ((inner_w - 64.0) * s - aw - 20.0 * s).max(0.0);
-            let text = self.text.fit_single_line(label, 28.0 * s, 500, with_alpha(INK, a), 36.0 * s, max_label);
-            let lab_spec = TextSpec::single(text, 28.0 * s, 500, with_alpha(INK, a), 36.0 * s);
+            let text = self.text.fit_single_line(label, 28.0 * s, 500, label_color, 36.0 * s, max_label);
+            let lab_spec = TextSpec::single(text, 28.0 * s, 500, label_color, 36.0 * s);
             let (_, lh) = self.measure(&lab_spec);
             self.text.draw(pix, &lab_spec, r.left() + 32.0 * s, r.top() + (r.height() - lh) / 2.0);
             self.text.draw(
@@ -754,12 +765,14 @@ impl Renderer {
                 r.top() + (r.height() - ah) / 2.0,
             );
             if let Some(kind) = kind {
-                hits.push(stage_rect_hit(
-                    origin,
-                    r,
-                    HitAction::SettingsRow(*kind),
-                    CursorKind::Hand,
-                ));
+                if row_enabled {
+                    hits.push(stage_rect_hit(
+                        origin,
+                        r,
+                        HitAction::SettingsRow(*kind),
+                        CursorKind::Hand,
+                    ));
+                }
             }
         }
 

@@ -181,6 +181,9 @@ pub struct UiState {
     pub connected: bool,
     pub media_running: bool,
     pub transport: Option<String>,
+    /// Paired iPhone currently attached over USB, as reported by the engine.
+    /// Settings only enables Re-pair while this is true.
+    pub usb_present: bool,
     pub phase: String,
     pub phase_message: String,
     pub media_reason: String,
@@ -274,6 +277,7 @@ impl Default for UiState {
             connected: false,
             media_running: false,
             transport: None,
+            usb_present: false,
             phase: "idle".into(),
             phase_message: String::new(),
             media_reason: "disconnected".into(),
@@ -734,6 +738,7 @@ impl UiState {
         }
         self.close_confirm();
         self.cable_modal_open = false;
+        self.usb_present = false;
         self.finish_pending = false;
         self.pair_error = None;
         self.pair_progress = None;
@@ -1533,6 +1538,15 @@ impl UiState {
                     self.settings_secret_original = s.to_string();
                 }
             }
+            "usb_presence" => {
+                let present = ev.get("present").and_then(Value::as_bool).unwrap_or(false);
+                self.usb_present = present;
+                if !present && self.confirm_kind == Some(ConfirmKind::SettingsRepair) {
+                    // The cable disappeared while the destructive confirm was
+                    // open; Re-pair is no longer available.
+                    self.close_confirm();
+                }
+            }
             "cable_detected" => {
                 // The wizard owns the stage: a cable plugged while the user
                 // is in wizard (including settings shortcuts and repair) must
@@ -1540,6 +1554,7 @@ impl UiState {
                 if self.wizard_open {
                     return cmds;
                 }
+                self.usb_present = true;
                 // The cable prompt sits above the settings sheet; save any
                 // dirty credential and close the sheet and confirm so modals
                 // never stack.
@@ -1601,12 +1616,14 @@ impl UiState {
         self.settings_secret_pending = None;
         self.focus = FocusField::None;
         self.cable_modal_open = false;
+        self.usb_present = false;
         self.hide_clip_card();
         self.close_confirm();
     }
 
     fn on_init_state(&mut self, ev: &Value, now: Instant) -> Vec<Command> {
         self.reset_wizard_session();
+        self.usb_present = ev.get("usbPresent").and_then(Value::as_bool).unwrap_or(false);
         self.wizard_done = ev.get("wizardDone").and_then(Value::as_bool).unwrap_or(false);
         self.has_pairing = ev.get("hasPairing").and_then(Value::as_bool).unwrap_or(false);
         self.has_unlock = ev.get("hasUnlock").and_then(Value::as_bool).unwrap_or(false);
@@ -2885,6 +2902,7 @@ mod tests {
         s.focus_field(FocusField::SettingsCred, now);
         s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
         assert!(s.cable_modal_open);
+        assert!(s.usb_present, "cable prompt implies USB presence");
         assert!(!s.settings_open, "cable prompt closes the settings sheet");
         assert!(!s.confirm_open && s.confirm_kind.is_none());
         assert_eq!(s.focus, FocusField::None);
@@ -2892,11 +2910,73 @@ mod tests {
 
         // While the wizard is open the cable event is ignored entirely.
         s.cable_modal_open = false;
+        s.usb_present = false;
         s.wizard_open = true;
         s.open_settings();
         s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
         assert!(!s.cable_modal_open);
+        assert!(!s.usb_present, "ignored cable event must not flip presence");
         assert!(s.settings_open, "ignored cable event leaves other modals alone");
+    }
+
+    #[test]
+    fn usb_presence_tracks_init_state_and_closes_settings_confirm_on_unplug() {
+        let now = Instant::now();
+        let mut s = UiState::default();
+        assert!(!s.usb_present);
+
+        s.open_settings();
+        s.on_engine_event("usb_presence", &json!({"present": true}), now);
+        assert!(s.usb_present);
+        s.open_confirm(ConfirmKind::SettingsRepair);
+        s.focus_field(FocusField::SettingsCred, now);
+
+        // Unplug clears presence and dismisses the destructive confirm, but
+        // leaves the settings sheet open with Re-pair disabled.
+        s.on_engine_event("usb_presence", &json!({"present": false}), now);
+        assert!(!s.usb_present);
+        assert!(!s.confirm_open && s.confirm_kind.is_none());
+        assert!(s.settings_open);
+
+        // Manual disconnect/cable_gone retains presence; only the engine's
+        // usb_presence signal (or init_state) owns the flag.
+        s.close_settings();
+        s.on_engine_event("cable_detected", &json!({"name":"Widew"}), now);
+        assert!(s.usb_present);
+        s.on_engine_event("cable_gone", &json!({}), now);
+        assert!(s.usb_present);
+        s.on_engine_event("disconnected", &json!({"reason":"Diputuskan oleh pengguna."}), now);
+        assert!(s.usb_present);
+
+        let cmds = s.on_engine_event(
+            "init_state",
+            &json!({
+                "wizardDone": true,
+                "hasPairing": true,
+                "settings": {},
+                "buttons": [],
+                "usbPresent": true
+            }),
+            now,
+        );
+        assert!(s.usb_present);
+        assert!(s.wizard_done);
+        assert!(!s.settings_open);
+        assert!(cmds.iter().any(|c| matches!(c, Command::WizardClose)));
+
+        s.on_engine_event(
+            "init_state",
+            &json!({
+                "wizardDone": false,
+                "hasPairing": false,
+                "settings": {},
+                "buttons": [],
+                "usbPresent": false
+            }),
+            now,
+        );
+        assert!(!s.usb_present);
+        assert!(s.wizard_open);
     }
 
     #[test]

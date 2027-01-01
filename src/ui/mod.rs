@@ -615,10 +615,16 @@ impl Shell {
                 self.send(Command::SetIdleSeconds { seconds });
             }
             HitAction::SettingsRow(SettingsRowKind::Repair) => {
-                // Wiping data/ is destructive; confirm first. The engine does
-                // the wipe and emits the authoritative init_state that reopens
-                // the wizard, so the UI never opens a wizard ahead of it.
-                self.state.open_confirm(ConfirmKind::SettingsRepair);
+                // Re-pair is only available while the paired iPhone is
+                // attached over USB; a stale rendered hit must not open the
+                // destructive confirm after the cable was removed.
+                if self.state.usb_present {
+                    // Wiping data/ is destructive; confirm first. The engine
+                    // does the wipe and emits the authoritative init_state that
+                    // reopens the wizard, so the UI never opens a wizard ahead
+                    // of it.
+                    self.state.open_confirm(ConfirmKind::SettingsRepair);
+                }
             }
             HitAction::SettingsRow(SettingsRowKind::Cred) => {
                 self.state.focus_field(FocusField::SettingsCred, now);
@@ -1344,6 +1350,7 @@ fn is_critical_event(name: &str) -> bool {
             | "connection_error"
             | "cable_detected"
             | "cable_gone"
+            | "usb_presence"
             | "settings_updated"
             | "tailscale_error"
             | "usb_error"
