@@ -1,10 +1,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static DATA_DISK_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes destructive `data/` maintenance (re-pair wipe) against background
 /// helpers that write into `data/` (DDI extraction), so a wipe cannot unlink a
@@ -149,7 +151,10 @@ impl AppPaths {
         self.logs.join("ifluent-remote.log")
     }
 
-    /// Atomic write confined to the data directory tree.
+    /// Atomic write confined to the data directory tree. Takes the data disk
+    /// lock so a settings/vault/key write cannot land in `data/` while a
+    /// re-pair wipe is deleting or recreating the tree (and a wipe cannot
+    /// unlink the temp file mid-write).
     pub fn write_atomic(&self, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if !target.starts_with(&self.data) {
             return Err(std::io::Error::new(
@@ -157,15 +162,17 @@ impl AppPaths {
                 "refusing to write outside data/",
             ));
         }
+        let _disk = lock_data_disk();
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let file_name = target
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("state");
-        let tmp = self.tmp.join(format!("{file_name}.{stamp}.tmp"));
+        let tmp = self.tmp.join(format!("{file_name}.{stamp}.{seq}.tmp"));
         {
             let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
             f.write_all(bytes)?;

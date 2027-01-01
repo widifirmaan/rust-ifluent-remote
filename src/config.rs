@@ -80,7 +80,10 @@ impl ConfigStore {
             paths,
             inner: Mutex::new(settings),
         });
-        store.persist()?;
+        {
+            let guard = store.inner.lock().unwrap();
+            store.persist_locked(&guard)?;
+        }
         Ok(store)
     }
 
@@ -93,12 +96,13 @@ impl ConfigStore {
     }
 
     pub fn update<F: FnOnce(&mut Settings)>(&self, f: F) -> Result<Settings, String> {
-        {
-            let mut guard = self.inner.lock().unwrap();
-            f(&mut guard);
-        }
-        self.persist()?;
-        Ok(self.get())
+        // Hold the settings lock across the disk write so two concurrent
+        // updates (engine + background connect task) cannot persist out of
+        // order and leave older state on disk.
+        let mut guard = self.inner.lock().unwrap();
+        f(&mut guard);
+        self.persist_locked(&guard)?;
+        Ok(guard.clone())
     }
 
     /// Applies `f` only when `allowed` still holds under the settings lock.
@@ -111,38 +115,29 @@ impl ConfigStore {
         C: FnOnce(&Settings) -> bool,
         F: FnOnce(&mut Settings),
     {
-        let applied = {
-            let mut guard = self.inner.lock().unwrap();
-            if allowed(&guard) {
-                f(&mut guard);
-                true
-            } else {
-                false
-            }
-        };
-        if applied {
-            self.persist()?;
+        let mut guard = self.inner.lock().unwrap();
+        if !allowed(&guard) {
+            return Ok(false);
         }
-        Ok(applied)
+        f(&mut guard);
+        self.persist_locked(&guard)?;
+        Ok(true)
     }
 
     /// Restores defaults with a brand-new host identity and writes them to
     /// `settings.json`. Used by re-pair after `data/` has been wiped.
     pub fn reset(&self) -> Result<Settings, String> {
-        {
-            let mut guard = self.inner.lock().unwrap();
-            *guard = Settings {
-                host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
-                ..Settings::default()
-            };
-        }
-        self.persist()?;
-        Ok(self.get())
+        let mut guard = self.inner.lock().unwrap();
+        *guard = Settings {
+            host_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+            ..Settings::default()
+        };
+        self.persist_locked(&guard)?;
+        Ok(guard.clone())
     }
 
-    fn persist(&self) -> Result<(), String> {
-        let settings = self.get();
-        let mut raw = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+    fn persist_locked(&self, settings: &Settings) -> Result<(), String> {
+        let mut raw = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
         raw.push(b'\n');
         self.paths
             .write_atomic(&self.paths.settings_file(), &raw)

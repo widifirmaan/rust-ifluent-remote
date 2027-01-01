@@ -14,7 +14,7 @@ use rand::RngExt as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::clipboard::{self, ClipboardEvent, ClipboardHandle, ClipboardSignal};
@@ -567,6 +567,12 @@ pub struct Engine {
     /// reply and leaves its pending flag stuck.
     usb_scan_epoch: u64,
     ts_scan_epoch: u64,
+    /// Cancellation and task handle for the in-flight Tailscale scan. The
+    /// scan runs the extracted `data/tools/tailscale.exe`; cancellation kills
+    /// and reaps the CLI so a re-pair wipe can delete `data/tools/` safely
+    /// and a stale scan cannot re-extract the CLI after the wipe.
+    ts_scan_cancel: Option<watch::Sender<bool>>,
+    ts_scan_task: Option<JoinHandle<()>>,
     internal_tx: UnboundedSender<Internal>,
     internal_rx: Option<UnboundedReceiver<Internal>>,
     reconnect_at: Option<Instant>,
@@ -645,6 +651,8 @@ impl Engine {
             connect_cancel: Arc::new(AtomicBool::new(false)),
             usb_scan_epoch: 0,
             ts_scan_epoch: 0,
+            ts_scan_cancel: None,
+            ts_scan_task: None,
             internal_tx,
             internal_rx: Some(internal_rx),
             reconnect_at: None,
@@ -748,6 +756,8 @@ impl Engine {
             State::Idle => {}
         }
         self.reconnect_at = None;
+        self.invalidate_scan_epochs();
+        self.stop_tailscale_scan().await;
         self.emit("exit", json!({}));
     }
 
@@ -783,7 +793,7 @@ impl Engine {
                 self.pair_cancel.store(true, Ordering::Relaxed);
             }
             Command::PrepareDevice => self.start_wizard_prepare(),
-            Command::ListTailscale => self.spawn_tailscale_list(),
+            Command::ListTailscale => self.spawn_tailscale_list().await,
             Command::FinishWizard {
                 tailscale_host,
                 tailscale_name,
@@ -907,15 +917,34 @@ impl Engine {
         });
     }
 
-    fn spawn_tailscale_list(&mut self) {
+    async fn spawn_tailscale_list(&mut self) {
         self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
         let epoch = self.ts_scan_epoch;
+        // Cancel and reap any previous scan first: only one CLI runs at a
+        // time, and a superseded scan cannot still be extracting into
+        // `data/tools/` while this one starts.
+        self.stop_tailscale_scan().await;
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.ts_scan_cancel = Some(cancel_tx);
         let internal = self.internal_tx.clone();
         let tools = self.config.paths().tools.clone();
-        tokio::spawn(async move {
-            let result = tailscale::list_devices(&tools).await;
+        let task = tokio::spawn(async move {
+            let result = tailscale::list_devices(&tools, &mut cancel_rx).await;
             let _ = internal.send(Internal::TailscaleList { epoch, result });
         });
+        self.ts_scan_task = Some(task);
+    }
+
+    /// Cancels the in-flight Tailscale scan and waits for its CLI child to be
+    /// reaped. After this returns no process is reading `data/tools/` and no
+    /// late scan can write or extract into `data/`.
+    async fn stop_tailscale_scan(&mut self) {
+        if let Some(cancel) = self.ts_scan_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        if let Some(task) = self.ts_scan_task.take() {
+            let _ = task.await;
+        }
     }
 
     fn start_pair(&mut self, udid: Option<String>) {
@@ -2111,6 +2140,9 @@ impl Engine {
     fn invalidate_scan_epochs(&mut self) {
         self.usb_scan_epoch = self.usb_scan_epoch.wrapping_add(1);
         self.ts_scan_epoch = self.ts_scan_epoch.wrapping_add(1);
+        if let Some(cancel) = &self.ts_scan_cancel {
+            let _ = cancel.send(true);
+        }
     }
 
     /// Cancels in-flight pairing and readiness tasks and bumps both epochs so
@@ -2412,6 +2444,10 @@ impl Engine {
             json!({ "reason": "Data pairing dihapus. Jalankan wizard ulang lewat USB." }),
         );
 
+        // The Tailscale scan runs `data/tools/tailscale.exe`; cancel and reap
+        // it before the tree is removed so the exe is not locked on Windows
+        // and the cancelled scan cannot re-extract it after the wipe.
+        self.stop_tailscale_scan().await;
         logging::detach();
         let wipe = self.config.paths().wipe_data();
         if let Err(e) = &wipe {
@@ -2601,6 +2637,8 @@ impl Engine {
                 if epoch != self.ts_scan_epoch {
                     return;
                 }
+                self.ts_scan_task = None;
+                self.ts_scan_cancel = None;
                 match result {
                     Ok(devices) => self.emit_wizard("tailscale_list", json!({ "devices": devices })),
                     Err(e) => self.emit_wizard("tailscale_error", json!({ "message": e })),
@@ -3979,6 +4017,26 @@ mod tests {
             })
             .await;
         assert_eq!(events.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stop_tailscale_scan_signals_cancel_and_reaps_task() {
+        let dir = scratch("stop-ts-scan");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_task = stopped.clone();
+        let task = tokio::spawn(async move {
+            let _ = cancel_rx.changed().await;
+            stopped_task.store(true, Ordering::SeqCst);
+        });
+        engine.ts_scan_cancel = Some(cancel_tx);
+        engine.ts_scan_task = Some(task);
+        engine.stop_tailscale_scan().await;
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(engine.ts_scan_cancel.is_none());
+        assert!(engine.ts_scan_task.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

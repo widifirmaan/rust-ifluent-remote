@@ -145,8 +145,10 @@ perangkat menunggu iPhone tersambung.
   harus 4-8 digit; password penuh (non-numerik) diterima. `FinishWizard` dan
   `Command::SetUnlockSecret` memakai validasi yang sama. `settings_json`
   menyertakan `unlockSecret`; `SetUnlockSecret` sukses mengirim
-  `settings_updated { hasUnlock, unlockSecret }` dan UI menutup sheet; error
-  hanya notice sehingga isian tetap di sheet untuk diperbaiki. Test:
+  `settings_updated { ok:true, hasUnlock, unlockSecret }` dan UI menutup sheet;
+  error validasi/vault/save mengirim `settings_updated { ok:false, error }`
+  (plus notice) sehingga UI membuang pending tanpa menutup sheet atau menimpa
+  isian. Test:
   `unlock_secret_validation_accepts_empty_pin_and_password`,
   `set_unlock_secret_saves_single_credential_and_clears_legacy_fields`,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
@@ -686,8 +688,25 @@ sebagai event baru.
   (`SharedFile::write`/`flush` reopen malas, `detach`). `wipe_data` menahan
   lock selama `logging::detach_for_wipe()` lalu hapus/rebuild `data/`; urutan
   lock selalu disk lalu sink log (tidak ada `tracing` di dalam lock disk) agar
-  tidak deadlock rekursif. Test
-  `device::ddi::tests::cancelled_extraction_leaves_no_cache_or_staging`.
+  tidak deadlock rekursif. `AppPaths::write_atomic` juga mengambil
+  `lock_data_disk()` dan memakai suffix temp unik (`TEMP_COUNTER`) sehingga
+  penulisan settings/key/secrets tidak bisa mendarat saat wipe dan dua
+  penulisan bersamaan tidak bertabrakan. `ConfigStore::update`/`update_if`/
+  `reset`/`open` menahan lock `inner` selama `persist_locked(&Settings)`
+  sehingga update engine dan task latar tidak bisa menulis urutan terbalik
+  (state lama menimpa state baru); `Vault::save`/`load`/`reset` menahan lock
+  `key` selama I/O file sehingga reset tidak meninggalkan kunci baru dengan
+  ciphertext lama atau menerima tulisan kunci lama yang terlambat. Urutan lock:
+  config/vault lalu disk; disk tidak pernah mengambil config/vault. Scan
+  Tailscale (`tailscale::list_devices`) berjalan lewat `run_cli` yang membawa
+  receiver cancel, membunuh dan me-reap child (`start_kill` + `wait`) saat
+  cancel/timeout; engine menyimpan `ts_scan_cancel`/`ts_scan_task`,
+  `invalidate_scan_epochs` mengirim cancel, `stop_tailscale_scan` menunggu task
+  selesai sebelum `wipe_data`, dan `spawn_tailscale_list` menghentikan scan
+  lama sebelum memulai yang baru. Test
+  `device::ddi::tests::cancelled_extraction_leaves_no_cache_or_staging`,
+  `device::tailscale::tests::cancelled_list_devices_does_not_extract_or_spawn`,
+  `stop_tailscale_scan_signals_cancel_and_reaps_task`.
 - **Modal/UI.** `cable_detected` menutup settings + confirm + focus dan
   diabaikan saat wizard terbuka; `cable_gone`/`disconnected` hanya membersihkan
   confirm `CableRepair`; `pair_done` pada wizard tertutup tidak membuka/
@@ -737,8 +756,10 @@ sebagai event baru.
   `pair_clears_reconnect_timer_and_connect_refuses_while_pairing`,
   `remember_wifi_ip_ignores_a_stale_host_after_repair`,
   `reconnect_timer_holds_while_the_wizard_is_open`,
-  `prepare_and_pairing_guards_block_stale_wizard_work`.
+  `prepare_and_pairing_guards_block_stale_wizard_work`,
+  `stop_tailscale_scan_signals_cancel_and_reaps_task`.
   `device/ddi.rs`: `cancelled_extraction_leaves_no_cache_or_staging`.
+  `device/tailscale.rs`: `cancelled_list_devices_does_not_extract_or_spawn`.
   `config.rs`: `update_if_rejects_stale_host_after_reset`.
   `ui/state.rs`: `begin_finish_blocks_double_submit_until_a_result_arrives`,
   `pair_done_with_closed_wizard_keeps_it_closed_and_idle`,
@@ -775,16 +796,17 @@ sebagai event baru.
   baru belum dijalankan pada commit ini (tidak ada iPhone USB saat build).
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **241 passed, 0 failed** (241 test
+- `cargo test --release` pada tree ini: **243 passed, 0 failed** (243 test
   terdaftar; termasuk seluruh test race, upload, cable, frame-still, kredensial,
-  media/decoder token, DDI cancel, dan UI baru).
+  media/decoder token, DDI cancel, Tailscale scan cancel, config/vault lock,
+  dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.001.152
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.041.600
   byte**, SHA-256
-  `CEF92C72B8974FAB4E5D8BF7C2734A7DA788F8FF85EAE95F42B0BDE8A5C6D7C0`
-  (2027-01-01 09:34:34).
+  `39285E9DCF77093E9A8726BA29CFEF5603D67D8F916DAC0F3A2E95F11DACD7FF`
+  (2027-01-01 09:43:57).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`

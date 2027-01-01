@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 /// Windows `CREATE_NO_WINDOW`: the CLI is a console program and must not flash
 /// a console window behind the frameless UI.
@@ -28,6 +30,12 @@ const EMBEDDED_CLI_SHA256: &str =
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(12);
+
+enum CliError {
+    Cancelled,
+    Timeout,
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TailscaleDevice {
@@ -158,12 +166,72 @@ fn cli_command(bin: &Path) -> Command {
     cmd
 }
 
-async fn probe_works(bin: &Path) -> bool {
+/// Runs one CLI invocation, draining both pipes while the child runs. On
+/// cancellation or timeout the child is terminated and reaped before the
+/// futures resolve, so a re-pair wipe can safely delete `data/tools/`.
+async fn run_cli(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<std::process::Output, CliError> {
+    if *cancel.borrow() {
+        return Err(CliError::Cancelled);
+    }
     let mut cmd = cli_command(bin);
-    cmd.arg("version");
+    cmd.args(args);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let status = tokio::select! {
+        biased;
+        _ = cancel.changed() => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let _ = out_reader.await;
+            let _ = err_reader.await;
+            return Err(CliError::Cancelled);
+        }
+        _ = &mut deadline => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let _ = out_reader.await;
+            let _ = err_reader.await;
+            return Err(CliError::Timeout);
+        }
+        status = child.wait() => status.map_err(|e| CliError::Failed(e.to_string()))?,
+    };
+    let stdout = out_reader.await.unwrap_or_default();
+    let stderr = err_reader.await.unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+async fn probe_works(bin: &Path, cancel: &mut watch::Receiver<bool>) -> bool {
     matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await,
-        Ok(Ok(out)) if out.status.success()
+        run_cli(bin, &["version"], PROBE_TIMEOUT, cancel).await,
+        Ok(out) if out.status.success()
     )
 }
 
@@ -173,20 +241,32 @@ fn is_usable_absolute(bin: &Path) -> bool {
 
 /// Prefers the embedded CLI unpacked under `data/tools/`, then an installed
 /// Tailscale CLI. Never probes a binary without a timeout.
-async fn find_binary(tools_dir: &Path) -> Option<PathBuf> {
+async fn find_binary(tools_dir: &Path, cancel: &mut watch::Receiver<bool>) -> Option<PathBuf> {
+    if *cancel.borrow() {
+        return None;
+    }
     if let Ok(embedded) = ensure_embedded(tools_dir) {
+        if *cancel.borrow() {
+            return None;
+        }
         if is_usable_absolute(&embedded) {
             return Some(embedded);
         }
     }
     for cand in installed_candidates() {
+        if *cancel.borrow() {
+            return None;
+        }
         if is_usable_absolute(&cand) {
             return Some(cand);
         }
     }
     for name in path_candidates() {
+        if *cancel.borrow() {
+            return None;
+        }
         let bin = Path::new(name);
-        if probe_works(bin).await {
+        if probe_works(bin, cancel).await {
             return Some(bin.to_path_buf());
         }
     }
@@ -196,20 +276,31 @@ async fn find_binary(tools_dir: &Path) -> Option<PathBuf> {
 /// Runs `tailscale status --json` and returns every peer sorted with online
 /// devices first. Fails with an actionable message when the CLI is missing or
 /// the backend is not running.
-pub async fn list_devices(tools_dir: &Path) -> Result<Vec<TailscaleDevice>, String> {
-    let bin = find_binary(tools_dir).await.ok_or_else(|| {
+pub async fn list_devices(
+    tools_dir: &Path,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Vec<TailscaleDevice>, String> {
+    const CANCELLED: &str = "Tailscale scan dibatalkan.";
+    if *cancel.borrow() {
+        return Err(CANCELLED.to_string());
+    }
+    let bin = find_binary(tools_dir, cancel).await.ok_or_else(|| {
+        if *cancel.borrow() {
+            return CANCELLED.to_string();
+        }
         "Tailscale CLI tidak ditemukan dan tidak bisa diekstrak ke data/tools. Pasang Tailscale untuk Windows, login, lalu muat ulang daftar perangkat."
             .to_string()
     })?;
-    let mut cmd = cli_command(&bin);
-    cmd.args(["status", "--json"]);
-    let output = tokio::time::timeout(STATUS_TIMEOUT, cmd.output())
+    let output = run_cli(&bin, &["status", "--json"], STATUS_TIMEOUT, cancel)
         .await
-        .map_err(|_| {
-            "Tailscale tidak menjawab dalam 12 detik. Pastikan layanan Tailscale berjalan lalu coba lagi."
-                .to_string()
-        })?
-        .map_err(|e| format!("Gagal menjalankan tailscale: {e}"))?;
+        .map_err(|e| match e {
+            CliError::Cancelled => CANCELLED.to_string(),
+            CliError::Timeout => {
+                "Tailscale tidak menjawab dalam 12 detik. Pastikan layanan Tailscale berjalan lalu coba lagi."
+                    .to_string()
+            }
+            CliError::Failed(msg) => format!("Gagal menjalankan tailscale: {msg}"),
+        })?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!(
@@ -358,6 +449,16 @@ mod tests {
         let raw = r#"{"BackendState":"Stopped","Peer":{}}"#;
         let err = parse_status(raw, "").unwrap_err();
         assert!(err.contains("Stopped"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_list_devices_does_not_extract_or_spawn() {
+        let dir = scratch("cancelled");
+        let (_tx, mut rx) = watch::channel(true);
+        let err = list_devices(&dir, &mut rx).await.unwrap_err();
+        assert!(err.contains("dibatalkan"));
+        assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

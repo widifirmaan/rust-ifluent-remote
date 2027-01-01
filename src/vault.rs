@@ -138,13 +138,17 @@ impl Vault {
     /// after a re-pair wipe so old pairing records and unlock credentials can
     /// never be read again, even if a stale ciphertext file reappears.
     pub fn reset(&self) -> Result<(), String> {
+        // Hold the key lock across key write + secrets removal so a concurrent
+        // save/load cannot observe the new key with the old ciphertext (or
+        // write old-key ciphertext after the reset).
+        let mut key_guard = self.key.lock().unwrap();
         let mut key = [0u8; KEY_LEN];
         rand::rng().fill_bytes(&mut key);
         let key_path = self.paths.key_file();
         self.paths
             .write_atomic(&key_path, &key)
             .map_err(|e| format!("Cannot write {}: {e}", key_path.display()))?;
-        *self.key.lock().unwrap() = key;
+        *key_guard = key;
         match fs::remove_file(self.paths.secrets_file()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -156,6 +160,7 @@ impl Vault {
     }
 
     pub fn load(&self) -> Result<Secrets, VaultError> {
+        let key_guard = self.key.lock().unwrap();
         let path = self.paths.secrets_file();
         if !path.exists() {
             return Ok(Secrets::default());
@@ -165,8 +170,7 @@ impl Vault {
             return Err(VaultError::Corrupt);
         }
         let nonce = XNonce::from_slice(&raw[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
-        let key = *self.key.lock().unwrap();
-        let cipher = XChaCha20Poly1305::new((&key).into());
+        let cipher = XChaCha20Poly1305::new((&*key_guard).into());
         let plain = cipher
             .decrypt(nonce, &raw[MAGIC.len() + NONCE_LEN..])
             .map_err(|_| VaultError::Crypto)?;
@@ -174,12 +178,12 @@ impl Vault {
     }
 
     pub fn save(&self, secrets: &Secrets) -> Result<(), VaultError> {
+        let key_guard = self.key.lock().unwrap();
         let plain = serde_json::to_vec(secrets).map_err(|_| VaultError::Corrupt)?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
-        let key = *self.key.lock().unwrap();
-        let cipher = XChaCha20Poly1305::new((&key).into());
+        let cipher = XChaCha20Poly1305::new((&*key_guard).into());
         let sealed = cipher.encrypt(nonce, plain.as_ref()).map_err(|_| VaultError::Crypto)?;
         let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
         out.extend_from_slice(MAGIC);
