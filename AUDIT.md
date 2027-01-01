@@ -592,6 +592,26 @@ sebagai event baru.
   `wizard_event_is_current` + state `pair_running`/`prepare_running` masing-
   masing, dan `wizard_ready`/`wizard_prepare_error` diabaikan selama
   `pair_running`. `FinishWizard` diabaikan saat pairing atau prepare berjalan.
+- **Urutan intent setelah await (deferred).** Engine loop memakai
+  `tokio::select! { biased; ... }` dengan branch command lebih dulu sehingga
+  `WizardClose` yang sudah antre menang atas `PairDone` yang antre bersamaan
+  (test `queued_wizard_close_wins_over_queued_pair_done`). Handler async
+  (`PairUsb`, `FinishWizard`, `CableChoice("usb")`) tidak melanjutkan aksi
+  setelah `disconnect(...).await` bila command baru masuk selama await: command
+  di-drain ke `backlog` lebih dulu, lalu lanjutan disimpan sebagai `Deferred`
+  (`StartPair`, `FinishConnect`, `CableUsbConnect`) dan divalidasi ulang
+  terhadap epoch/state (`pair_intent_epoch`/`connect_intent_epoch`, wizard id,
+  `pair_running`, `Idle`, `wizard_active`). `WizardClose`/`CancelPair` membuang
+  `StartPair` tertunda (cancel mengirim `pair_error` "Pemasangan dibatalkan."
+  agar spinner UI bersih), `FinishConnect` sengaja tidak mensyaratkan
+  `!wizard_active` agar auto-connect setelah `FinishWizard` bertahan saat
+  `WizardClose` antre, sedangkan `Disconnect`/`WizardOpen`/
+  `wipe_and_restart_wizard` membatalkannya. Test:
+  `deferred_pair_start_is_dropped_when_wizard_close_queued_during_teardown`,
+  `deferred_pair_start_is_cancelled_by_queued_cancel_pair`,
+  `finish_wizard_auto_connect_survives_queued_wizard_close`,
+  `finish_wizard_auto_connect_is_dropped_after_queued_disconnect`,
+  `cable_usb_deferred_connect_is_dropped_when_wizard_opens`.
 - **Wizard close/open.** `Command::WizardOpen`/`WizardClose` disinkronkan ke
   `wizard_active` engine; `on_wizard_open` invalidasi probe + tutup modal kabel
   dan, bila `id` baru berbeda dari `wizard_id`, memanggil `cancel_wizard_tasks()`
@@ -713,10 +733,18 @@ sebagai event baru.
   cancel/timeout; engine menyimpan `ts_scan_cancel`/`ts_scan_task`,
   `invalidate_scan_epochs` mengirim cancel, `stop_tailscale_scan` menunggu task
   selesai sebelum `wipe_data`, dan `spawn_tailscale_list` menghentikan scan
-  lama sebelum memulai yang baru. Test
+  lama lalu merantai `JoinHandle`-nya sebelum memulai scan baru. Test
   `device::ddi::tests::cancelled_extraction_leaves_no_cache_or_staging`,
   `device::tailscale::tests::cancelled_list_devices_does_not_extract_or_spawn`,
+  `app::tests::rescan_tailscale_cancels_previous_and_chains_handle`,
   `stop_tailscale_scan_signals_cancel_and_reaps_task`.
+- **Klasifikasi penolakan pairing.** `validate_pairing` hanya menganggap
+  `RemotePairingError::PairVerifyFailed`/`PairingRejected` (atau string
+  setara) sebagai penolakan permanen; timeout, socket, dan error protokol
+  dianggap transien sehingga tidak memicu status "pasangkan ulang lewat USB"
+  palsu saat Wi-Fi/Tailscale sedang naik. Test
+  `validate_pairing_only_marks_explicit_rejections_permanent`,
+  `rejected_connect_error_is_permanent_and_transient_is_not`.
 - **Modal/UI.** `cable_detected` menutup settings + confirm + focus dan
   diabaikan saat wizard terbuka; `cable_gone`/`disconnected` hanya membersihkan
   confirm `CableRepair`; `pair_done` pada wizard tertutup tidak membuka/
@@ -761,6 +789,7 @@ sebagai event baru.
   `successful_pair_done_records_pairing_once`,
   `unlock_secret_validation_accepts_empty_pin_and_password`,
   `set_unlock_secret_saves_single_credential_and_clears_legacy_fields`,
+  `startup_secret_is_empty_without_credential_and_reads_stored_secret`,
   `wizard_close_preserves_ready_when_no_prepare_is_running`,
   `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`,
   `pair_clears_reconnect_timer_and_connect_refuses_while_pairing`,
@@ -768,19 +797,20 @@ sebagai event baru.
   `reconnect_timer_holds_while_the_wizard_is_open`,
   `prepare_and_pairing_guards_block_stale_wizard_work`,
   `stop_tailscale_scan_signals_cancel_and_reaps_task`,
+  `rescan_tailscale_cancels_previous_and_chains_handle`,
   `scan_commands_are_ignored_while_the_wizard_is_closed`.
   `device/ddi.rs`: `cancelled_extraction_leaves_no_cache_or_staging`.
   `device/tailscale.rs`: `cancelled_list_devices_does_not_extract_or_spawn`.
   `config.rs`: `update_if_rejects_stale_host_after_reset`.
   `ui/state.rs`: `begin_finish_blocks_double_submit_until_a_result_arrives`,
   `pair_done_with_closed_wizard_keeps_it_closed_and_idle`,
-  `cancelled_pair_done_does_not_advance_an_open_wizard`,
   `prepare_events_are_ignored_while_the_wizard_is_closed`,
   `pair_progress_only_lands_while_the_wizard_is_open`,
   `cable_gone_closes_the_cable_modal`,
   `wizard_open_suppresses_cable_modal_and_closes_any_open_prompt`,
   `wizard_close_returns_wizard_close_command`,
   `pair_progress_after_cancel_is_ignored_until_pair_done_clears_it`,
+  `forced_close_saves_dirty_credential_once_for_wizard_and_cable`,
   `failed_settings_reply_clears_pending_without_closing_the_sheet`,
   `stale_failed_settings_reply_preserves_a_newer_pending_save`,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
@@ -797,28 +827,33 @@ sebagai event baru.
   `stale_wizard_done_does_not_close_a_reopened_wizard`,
   `stale_scan_results_after_close_or_reopen_are_dropped`,
   `stale_settings_updated_does_not_clobber_a_newer_credential_edit`,
-  `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`.
+  `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`,
+  `pair_done_after_cancel_click_advances_because_engine_committed`.
+  `device/network.rs`: `validate_pairing_only_marks_explicit_rejections_permanent`,
+  `rejected_connect_error_is_permanent_and_transient_is_not`.
   `video.rs`: `stale_decoder_publish_after_stop_or_restart_is_dropped`.
   `ui/mod.rs`: `initial_rect_uses_full_work_height_and_keeps_aspect`,
   `resize_aspect_anchors_opposite_edges_and_corners`,
   `maximize_fits_work_area_without_covering_taskbar`,
   `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
 - **Batasan audit.** Semua race di atas ditutup di batas event/state engine dan
-  diuji offline; bukti live pada iPhone untuk alur pairing/re-pair/cable/wizard
-  baru belum dijalankan pada commit ini (tidak ada iPhone USB saat build).
+  diuji offline; lihat bagian 20 untuk bukti uji interaktif terbatas pada
+  iPhone fisik dengan data terpisah (`target/interactive-test`), sementara alur
+  modal kabel, Trust prompt, dan pengujian visual lengkap tetap memerlukan
+  validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **245 passed, 0 failed** (245 test
-  terdaftar; termasuk seluruh test race, upload, cable, frame-still, kredensial,
-  media/decoder token, DDI cancel, Tailscale scan cancel, config/vault lock,
-  dan UI baru).
+- `cargo test --release` pada tree ini: **270 passed, 0 failed** (270 test
+  terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
+  frame-still, kredensial, media/decoder token, DDI cancel, Tailscale scan
+  cancel, config/vault lock, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.041.600
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.076.928
   byte**, SHA-256
-  `BEB3517C01152079F38088B256503737A610B773856E5F1BA0BE729BC5CA0287`
-  (2027-01-01 09:52:16).
+  `91B48C4EA631A254686BF93FDCECCBCA995D41EF29A2403FEC2602905FDDA81F`
+  (2027-01-01 11:50:12).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -837,6 +872,28 @@ sebagai event baru.
   (metadata NTFS `C:\$Mft`/`C:\$LogFile`, paging I/O, riwayat eksekusi Windows
   BAM, `RegSetInfoKey` handle-tag). Analisis ini belum diulang untuk fitur baru
   (winget deps, FileService upload) dan untuk child `tailscale.exe`.
+- **Uji interaktif build release ini (2027-01-01, data terpisah).** Exe dengan
+  SHA-256 `91B48C4EA631A254686BF93FDCECCBCA995D41EF29A2403FEC2602905FDDA81F`
+  disalin ke `target/interactive-test` dan dijalankan dari folder itu; data
+  live `target/release/data/` tidak disentuh. Log sesi 04:50:38Z-04:53:57Z
+  mencatat pairing USB dengan iPhone fisik `Widew` (`iPhone15,5`, UDID
+  `00008120-0018748A0CC3601E`): `lockdown pair dimulai` -> `lockdown pair
+  diterima` -> `Wi-Fi lockdown & Remote Pairing diaktifkan lewat USB` ->
+  `media stream up` (1290x2796, audio RTCP) lalu `Wi-Fi lockdown & Remote
+  Pairing siap lewat USB`. Setelah adapter USB tertutup (`video udp recv
+  berhenti: adapter closed`, 04:52:15Z), engine reconnect otomatis lewat Wi-Fi
+  lokal mDNS `Widew-2.local ([2404:c0:ba05:248e:1443:58ae:18db:8f35]:49152)`
+  dan `media stream up` pada 04:52:32Z; 04:53:01Z stream kembali `up` dan
+  `... siap lewat USB`. Pada 04:53:44Z tercatat `data pairing dihapus; wizard
+  dimulai ulang` (jalur wipe re-pair live, data folder uji), lalu window
+  ditutup 04:53:57Z dengan log bersih `window close requested` -> `engine
+  requested exit` -> `UI loop ended, exiting`. Screenshot bukti:
+  `%TEMP%\ifluent-interactive.png`, `ifluent-interactive2.png`,
+  `ifluent-interactive3.png`. Setelah sesi, `target/interactive-test/data`
+  berada di state wizard segar (key/settings baru), proses uji sudah keluar;
+  `target/release/data/` tetap data live. Bukti ini terbatas pada pairing USB,
+  reconnect Wi-Fi, wipe re-pair, dan close bersih; pengujian fisik lain yang
+  belum tercakup daftar di bawah tetap terbuka.
 
 ## Batas platform yang tersisa dan yang belum tervalidasi fisik
 
