@@ -1433,9 +1433,17 @@ impl UiState {
             "settings_updated" => {
                 if ev.get("ok").and_then(Value::as_bool) == Some(false) {
                     // Rejected save (validation/vault error): the sheet stays
-                    // open on the edited value, but the pending handshake is
-                    // over so a later close can send a corrected value.
-                    if self.settings_secret_pending.is_some() {
+                    // open on the edited value. Drop the pending handshake only
+                    // when this failure belongs to the save it is waiting for;
+                    // a stale failure must not cancel a newer in-flight save.
+                    let stale_failure = match (
+                        self.settings_secret_pending.as_deref(),
+                        ev.get("attempted").and_then(Value::as_str),
+                    ) {
+                        (Some(pending), Some(attempted)) => pending != attempted,
+                        _ => false,
+                    };
+                    if !stale_failure {
                         self.settings_secret_pending = None;
                     }
                     return cmds;
@@ -2729,7 +2737,7 @@ mod tests {
         s.settings_secret_pending = Some("12".into());
         s.on_engine_event(
             "settings_updated",
-            &json!({"ok": false, "error": "PIN angka harus 4-8 digit."}),
+            &json!({"ok": false, "attempted": "12", "error": "PIN angka harus 4-8 digit."}),
             now,
         );
         assert!(s.settings_open, "rejected save leaves the sheet open");
@@ -2737,6 +2745,48 @@ mod tests {
         assert_eq!(s.settings_secret, "12");
         assert_eq!(s.settings.unlock_secret, "hunter2");
         assert!(s.settings_credential_dirty());
+    }
+
+    #[test]
+    fn stale_failed_settings_reply_preserves_a_newer_pending_save() {
+        let mut s = UiState::default();
+        let now = Instant::now();
+        s.open_settings();
+        s.settings.unlock_secret = "hunter2".into();
+        s.sync_settings_credential();
+        s.settings_secret = "12".into();
+        s.settings_secret_pending = Some("12".into());
+
+        // A newer valid edit is sent before the failure for "12" lands.
+        s.settings_secret = "1234".into();
+        s.settings_secret_pending = Some("1234".into());
+        s.on_engine_event(
+            "settings_updated",
+            &json!({"ok": false, "attempted": "12", "error": "PIN angka harus 4-8 digit."}),
+            now,
+        );
+        assert!(s.settings_open);
+        assert_eq!(
+            s.settings_secret_pending.as_deref(),
+            Some("1234"),
+            "an older failure must not cancel the newer save handshake"
+        );
+        assert_eq!(s.settings_secret, "1234");
+        assert_eq!(s.settings.unlock_secret, "hunter2");
+        assert!(s.settings_credential_dirty());
+
+        // The matching success still closes the sheet and toasts.
+        let cmds = s.on_engine_event(
+            "settings_updated",
+            &json!({"hasUnlock": true, "unlockSecret": "1234"}),
+            now,
+        );
+        assert!(cmds.is_empty());
+        assert!(!s.settings_open);
+        assert!(s.settings_secret_pending.is_none());
+        assert_eq!(s.settings_secret, "1234");
+        assert_eq!(s.settings_secret_original, "1234");
+        assert!(!s.settings_credential_dirty());
     }
 
     #[test]

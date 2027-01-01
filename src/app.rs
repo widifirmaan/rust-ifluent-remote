@@ -767,7 +767,13 @@ impl Engine {
                 self.ready = true;
                 self.on_ready();
             }
-            Command::ListUsb => self.spawn_usb_list(),
+            Command::ListUsb => {
+                // Device scans belong to an open wizard. A delayed scan
+                // command must not spawn work after the wizard closed.
+                if self.wizard_active {
+                    self.spawn_usb_list();
+                }
+            }
             Command::PairUsb { udid } => {
                 // Pairing belongs to an open wizard. A delayed command that
                 // arrives after the wizard closed must not start a trust
@@ -793,7 +799,14 @@ impl Engine {
                 self.pair_cancel.store(true, Ordering::Relaxed);
             }
             Command::PrepareDevice => self.start_wizard_prepare(),
-            Command::ListTailscale => self.spawn_tailscale_list().await,
+            Command::ListTailscale => {
+                // The Tailscale scan runs/extracts `data/tools/tailscale.exe`.
+                // Ignore a delayed command once the wizard is closed so it
+                // cannot start against a tree that is being wiped or idle.
+                if self.wizard_active {
+                    self.spawn_tailscale_list().await;
+                }
+            }
             Command::FinishWizard {
                 tailscale_host,
                 tailscale_name,
@@ -1234,13 +1247,19 @@ impl Engine {
     }
 
     fn set_unlock_secret(&mut self, secret: String) {
+        // Echo the raw attempted value on failure so the UI can tell whether
+        // this reply belongs to its current in-flight save or a superseded one.
+        let attempted = secret.clone();
         let rejected = |engine: &Self, message: String| {
             engine.notice("error", message.clone());
             // Explicit failure reply so the settings sheet drops its pending
             // handshake instead of waiting forever after a rejected save.
-            engine.emit("settings_updated", json!({ "ok": false, "error": message }));
+            engine.emit(
+                "settings_updated",
+                json!({ "ok": false, "error": message, "attempted": attempted }),
+            );
         };
-        let secret = match validate_unlock_secret(&secret) {
+        let secret = match validate_unlock_secret(&attempted) {
             Ok(s) => s,
             Err(message) => {
                 rejected(self, message);
@@ -4073,6 +4092,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_commands_are_ignored_while_the_wizard_is_closed() {
+        let dir = scratch("scan-closed");
+        let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
+        engine.wizard_active = false;
+        let usb_epoch = engine.usb_scan_epoch;
+        let ts_epoch = engine.ts_scan_epoch;
+        assert!(!engine.handle_command(Command::ListUsb).await);
+        assert!(!engine.handle_command(Command::ListTailscale).await);
+        assert_eq!(engine.usb_scan_epoch, usb_epoch);
+        assert_eq!(engine.ts_scan_epoch, ts_epoch);
+        assert!(engine.ts_scan_task.is_none());
+        assert!(engine.ts_scan_cancel.is_none());
+        assert!(events.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn stale_connect_status_is_dropped_by_epoch_and_state() {
         let dir = scratch("stale-connect-status");
         let (mut engine, events, _config, _vault) = engine_with_recording(&dir);
@@ -4748,6 +4784,7 @@ mod tests {
                 .find(|(n, _)| n == "settings_updated")
                 .expect("failed settings_updated reply");
             assert_eq!(rejected.1["ok"], false);
+            assert_eq!(rejected.1["attempted"], "12");
             assert!(rejected.1.get("unlockSecret").is_none());
         }
 

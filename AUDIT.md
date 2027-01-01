@@ -146,12 +146,15 @@ perangkat menunggu iPhone tersambung.
   `Command::SetUnlockSecret` memakai validasi yang sama. `settings_json`
   menyertakan `unlockSecret`; `SetUnlockSecret` sukses mengirim
   `settings_updated { ok:true, hasUnlock, unlockSecret }` dan UI menutup sheet;
-  error validasi/vault/save mengirim `settings_updated { ok:false, error }`
-  (plus notice) sehingga UI membuang pending tanpa menutup sheet atau menimpa
+  error validasi/vault/save mengirim `settings_updated { ok:false, error,
+  attempted }` (plus notice) dengan nilai mentah yang dicoba. UI membuang
+  pending hanya bila `attempted` cocok dengan save yang sedang ditunggu, jadi
+  kegagalan lama tidak membatalkan save baru; sheet tetap terbuka tanpa menimpa
   isian. Test:
   `unlock_secret_validation_accepts_empty_pin_and_password`,
   `set_unlock_secret_saves_single_credential_and_clears_legacy_fields`,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
+  `stale_failed_settings_reply_preserves_a_newer_pending_save`,
   `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
 - **Notifikasi unlock dihapus**: `input::unlock` me-return string kosong;
   `HidJob::Unlock`/`Startup` tidak mengirim notice sukses; unlock tanpa
@@ -656,7 +659,10 @@ sebagai event baru.
   Settings tidak lagi membuka wizard di UI sebelum `init_state` otoritatif.
 - **Scan.** `usb_scan_epoch` dan `ts_scan_epoch` terpisah; hasil basi dibuang
   (`stale_scan_results_are_dropped_by_epoch`); `init_state` mengosongkan cache
-  daftar/pilihan di UI.
+  daftar/pilihan di UI. `Command::ListUsb`/`Command::ListTailscale` diabaikan
+  saat `wizard_active` false sehingga perintah scan yang terlambat tidak
+  menjalankan CLI/ekstraksi setelah wizard ditutup atau di tengah wipe
+  (`scan_commands_are_ignored_while_the_wizard_is_closed`).
 - **Pairing vs reconnect/config.** `PairUsb` membersihkan `reconnect_at` dan
   `backoff_attempt` (saat sudah wizard aktif dan tidak sedang pairing) sebelum
   disconnect/`start_pair`; `start_pair` juga membersihkannya; `begin_connect`,
@@ -674,10 +680,14 @@ sebagai event baru.
   ditutup/dibuka ulang hanya memperbarui `settings_secret_original` (dan
   menyinkronkan editor hanya bila tidak dirty), membiarkan edit serta sheet
   terbuka. `SetUnlockSecret` yang ditolak validasi/vault/save selalu mengirim
-  `settings_updated {ok:false, error}`; UI membuang `settings_secret_pending`
-  tanpa menutup sheet atau menimpa edit yang belum tersimpan. Test
+  `settings_updated {ok:false, error, attempted}` berisi nilai mentah yang
+  dicoba; UI membuang `settings_secret_pending` hanya bila `attempted` cocok
+  (fallback membuang bila field lama tidak ada) sehingga kegagalan save lama
+  tidak membatalkan save baru yang masih in-flight, tanpa menutup sheet atau
+  menimpa edit yang belum tersimpan. Test
   `stale_settings_updated_does_not_clobber_a_newer_credential_edit`,
   `stale_settings_reply_after_cable_close_and_reopen_does_not_close_or_clobber`,
+  `stale_failed_settings_reply_preserves_a_newer_pending_save`,
   `failed_settings_reply_clears_pending_without_closing_the_sheet`.
 - **Disk / wipe vs helper latar.** `paths::lock_data_disk()` (mutex global)
   menyerialisasi `wipe_data` terhadap penulis `data/`: ekstraksi DDI
@@ -757,7 +767,8 @@ sebagai event baru.
   `remember_wifi_ip_ignores_a_stale_host_after_repair`,
   `reconnect_timer_holds_while_the_wizard_is_open`,
   `prepare_and_pairing_guards_block_stale_wizard_work`,
-  `stop_tailscale_scan_signals_cancel_and_reaps_task`.
+  `stop_tailscale_scan_signals_cancel_and_reaps_task`,
+  `scan_commands_are_ignored_while_the_wizard_is_closed`.
   `device/ddi.rs`: `cancelled_extraction_leaves_no_cache_or_staging`.
   `device/tailscale.rs`: `cancelled_list_devices_does_not_extract_or_spawn`.
   `config.rs`: `update_if_rejects_stale_host_after_reset`.
@@ -771,6 +782,7 @@ sebagai event baru.
   `wizard_close_returns_wizard_close_command`,
   `pair_progress_after_cancel_is_ignored_until_pair_done_clears_it`,
   `failed_settings_reply_clears_pending_without_closing_the_sheet`,
+  `stale_failed_settings_reply_preserves_a_newer_pending_save`,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
   `cable_detected_closes_settings_and_confirm_and_ignores_open_wizard`,
   `cable_disconnect_and_gone_clear_only_cable_confirmation`,
@@ -796,7 +808,7 @@ sebagai event baru.
   baru belum dijalankan pada commit ini (tidak ada iPhone USB saat build).
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **243 passed, 0 failed** (243 test
+- `cargo test --release` pada tree ini: **245 passed, 0 failed** (245 test
   terdaftar; termasuk seluruh test race, upload, cable, frame-still, kredensial,
   media/decoder token, DDI cancel, Tailscale scan cancel, config/vault lock,
   dan UI baru).
@@ -805,8 +817,8 @@ sebagai event baru.
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.041.600
   byte**, SHA-256
-  `39285E9DCF77093E9A8726BA29CFEF5603D67D8F916DAC0F3A2E95F11DACD7FF`
-  (2027-01-01 09:43:57).
+  `BEB3517C01152079F38088B256503737A610B773856E5F1BA0BE729BC5CA0287`
+  (2027-01-01 09:52:16).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
