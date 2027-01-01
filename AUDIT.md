@@ -889,18 +889,18 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **290 passed, 0 failed** (290 test
+- `cargo test --release` pada tree ini: **292 passed, 0 failed** (292 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
-  cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak, dan
-  UI baru).
+  cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
+  single-instance guard, dan UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.083.072
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.111.232
   byte**, SHA-256
-  `E36BF9E0403E64683102661E2878661C653B23ECA95772BB7CA8486E5484F751`
-  (2027-01-01 15:38:15).
+  `11BCC04698B51C1891CF20A22EBA9F9FC731E80E471A526D61BD4A0A66223F95`
+  (2027-01-01 15:52:57).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -978,6 +978,17 @@ sebagai event baru.
   senama dalam satu batch di-dedupe case-insensitive oleh `unique_upload_name`.
   `WM_QUERYENDSESSION`/`WM_ENDSESSION` menjalankan teardown berurutan yang sama
   dengan close biasa, dibatasi `CLOSE_GRACE`.
+- **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
+  `Local\iFluentRemote-<hash folder exe>` lewat
+  `win::acquire_single_instance(exe_dir)` sebelum `AppPaths::init()` menyentuh
+  `data/` atau `deps::spawn_auto_install()` meminta UAC. Dua instance dari
+  folder yang sama tidak bisa berbagi `settings.json`/`key.bin`/`secrets.enc`/
+  log, membuka sesi remote ganda, atau saling menghapus `data/` saat re-pair;
+  instance kedua mendapat pesan jelas dan keluar. Instance portable di folder
+  lain tetap bisa berjalan bersamaan karena nama memuat hash path canonical
+  (case-insensitive). Handle dilepas otomatis saat proses keluar/crash. Test:
+  `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
+  `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`.
 - **Test hardening:** `vault::tests::damaged_key_is_backed_up_and_replaced_instead_of_bricking_startup`,
   `vault::tests::load_for_repair_quarantines_unreadable_secrets_so_pairing_can_replace_them`,
   `config::tests::corrupt_settings_file_is_backed_up_and_replaced_with_defaults`,
@@ -986,7 +997,9 @@ sebagai event baru.
   `ui::state::tests::type_char_shares_field_cap_and_ignores_controls`,
   `ui::state::tests::paste_strips_controls_and_respects_focus_and_cap`,
   `ui::state::tests::busy_finish_rejection_clears_pending_without_changing_step`,
-  `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`, serta
+  `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`,
+  `win::tests::instance_lock_rejects_second_holder_and_releases_on_drop`,
+  `win::tests::instance_mutex_name_is_folder_scoped_and_case_insensitive`, serta
   pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
   `unlock_secret_validation_accepts_empty_pin_and_password`, dan
   `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`.

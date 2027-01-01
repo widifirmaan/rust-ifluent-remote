@@ -1,16 +1,21 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -24,6 +29,64 @@ pub fn message_box_error(title: &str, text: &str) {
     unsafe {
         MessageBoxW(ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
     }
+}
+
+/// Named-mutex handle guarding one executable folder for the process lifetime.
+#[derive(Debug)]
+pub struct InstanceLock {
+    handle: HANDLE,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Mutex name scoped to the session and to the canonical executable folder, so
+/// portable copies in different folders can run side by side while two starts
+/// from the same folder cannot share `data/`.
+fn instance_mutex_name(exe_dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+    let key = canonical.to_string_lossy().to_lowercase();
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("Local\\iFluentRemote-{hex}")
+}
+
+/// Rejects a second instance from the same folder before it can touch `data/`.
+/// Two instances would load/write settings, vault files, logs, pairing records
+/// and iPhone sessions concurrently, which can corrupt state or open competing
+/// remote sessions.
+pub fn acquire_single_instance(exe_dir: &Path) -> Result<InstanceLock, String> {
+    let name = instance_mutex_name(exe_dir);
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        SetLastError(0);
+    }
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, wide_name.as_ptr()) };
+    if handle.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Tidak bisa membuat pengunci aplikasi (kode {code}). Tutup aplikasi lain lalu coba lagi."
+        ));
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Err(format!(
+            "iFluent Remote sudah berjalan dari folder ini:\n{}\n\nTutup jendela yang sudah terbuka lalu jalankan lagi.",
+            exe_dir.display()
+        ));
+    }
+    Ok(InstanceLock { handle })
 }
 
 const OPEN_RETRIES: u32 = 8;
@@ -246,6 +309,40 @@ mod tests {
 
     // The real clipboard is process-global; hold this across tests that touch it.
     static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn instance_lock_rejects_second_holder_and_releases_on_drop() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ifluent-instance-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = acquire_single_instance(&dir).expect("first lock");
+        let second = acquire_single_instance(&dir).expect_err("second instance rejected");
+        assert!(second.contains("sudah berjalan"), "{second}");
+        drop(first);
+        let third = acquire_single_instance(&dir).expect("lock released after drop");
+        drop(third);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn instance_mutex_name_is_folder_scoped_and_case_insensitive() {
+        let a = Path::new(r"C:\Some\Folder");
+        let b = Path::new(r"C:\Some\Other");
+        // Non-existent paths fall back to the raw value; case folding and
+        // hashing still keep different folders apart deterministically.
+        let (na, nb) = (instance_mutex_name(a), instance_mutex_name(b));
+        assert!(na.starts_with("Local\\iFluentRemote-"));
+        assert_eq!(na.len(), "Local\\iFluentRemote-".len() + 32);
+        assert_ne!(na, nb);
+        assert_eq!(
+            instance_mutex_name(Path::new(r"c:\some\folder")),
+            na,
+            "Windows paths compare case-insensitively"
+        );
+    }
 
     #[test]
     fn write_then_read_roundtrip() {

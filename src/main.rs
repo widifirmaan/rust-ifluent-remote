@@ -33,6 +33,14 @@ fn main() {
 }
 
 fn bootstrap() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Cannot locate the application executable: {e}"))?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| "Cannot determine the application folder.".to_string())?;
+    // Reject a second launch from the same folder before it touches `data/`
+    // or asks winget for dependencies. Held until the process exits.
+    let _instance = win::acquire_single_instance(exe_dir)?;
     let paths = AppPaths::init()?;
     // Child processes (shell helpers, IDE tools) inherit TEMP/TMP; point
     // both at data/tmp before anything spawns so scratch stays inside data/.
