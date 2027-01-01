@@ -674,14 +674,24 @@ sebagai event baru.
   aktif: `UsbActivePresent` mempertahankan presence dan menutup prompt,
   sedangkan `UsbActiveAbsent` membersihkan presence, menutup prompt, lalu
   menjalankan `fallback_from_usb_unplug` (teardown sesi USB dan reconnect
-  `NetworkOnly` ke Wi-Fi lalu Tailscale, tanpa kembali ke USB). `set_usb_presence`
+  `NetworkOnly` ke Wi-Fi lalu Tailscale, tanpa kembali ke USB).
+  `network_only_reconnect` dipertahankan setelah fallback sehingga retry
+  otomatis berikutnya tetap `NetworkOnly`; flag dibersihkan saat pengguna
+  memilih USB dari prompt (`CableChoice("usb")`), manual connect, wizard
+  open/pair, wipe/re-pair, dan saat transport USB benar-benar aktif. Timer
+  reconnect di `tick()` tetap armed dan tidak menembak selama wizard atau modal
+  kabel terbuka (termasuk prompt replug), jadi prompt tidak hilang sendiri dan
+  tidak ada koneksi USB diam-diam di belakangnya. `set_usb_presence`
   menerbitkan `usb_presence {present}` hanya saat berubah dan `init_state`
   membawa `usbPresent`; UI menyimpan `usb_present`, baris Re-pair Settings
   hanya bisa di-hit/dirender aktif saat presence true, konfirmasi Re-pair
   ditutup saat kabel dicabut, dan `Command::Repair` divalidasi ulang di engine
   (tanpa `cable_present` hanya notice, tidak wipe). `disconnect` manual tetap
   mempertahankan `cable_present` dengan alasan terdokumentasi, sedangkan wizard
-  open/close, wipe, finish, dan config tidak valid membersihkannya. `cable_choice`
+  open/close (hanya bila wizard benar-benar aktif), wipe, finish, dan config
+  tidak valid membersihkannya; `WizardClose` tanpa wizard terbuka (mis. lintasan
+  `init_state` saat start pada device berpasangan) tidak menghapus presence USB
+  sesi hidup. `cable_choice`
   divalidasi terhadap modal terbuka + wizard tertutup; opsi `"usb"` ditolak saat
   `pair_running`, opsi `"repair"` tetap boleh membatalkan pairing lalu wipe.
   `Command::PairUsb` hanya diproses saat wizard aktif, menghentikan sesi hidup
@@ -799,6 +809,11 @@ sebagai event baru.
   `repair_command_requires_usb_presence_before_wiping_data`,
   `usb_presence_is_published_on_change_and_in_init_state`,
   `usb_unplug_fallback_starts_network_only_connect`,
+  `usb_unplug_fallback_retries_network_only_and_preserves_replug_prompt`,
+  `cable_choice_usb_clears_network_only_reconnect_mode`,
+  `reconnect_timer_waits_while_cable_prompt_is_open`,
+  `spurious_wizard_close_does_not_clear_usb_presence`,
+  `ready_emits_fresh_or_paired_init_and_only_paired_starts_connect`,
   `cable_choice_requires_an_open_modal_and_closed_wizard`,
   `successful_pair_done_records_pairing_once`,
   `unlock_secret_validation_accepts_empty_pin_and_password`,
@@ -859,7 +874,7 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **276 passed, 0 failed** (276 test
+- `cargo test --release` pada tree ini: **281 passed, 0 failed** (281 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, dan UI baru).
@@ -868,8 +883,8 @@ sebagai event baru.
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.062.592
   byte**, SHA-256
-  `C8AA9747C33E2C4F78DFA3873C83A23FE91EF11E93B998302BDD4846233B15D8`
-  (2027-01-01 14:55:29).
+  `923FA37760BDC57DFCA799203BD4E1568DA88B31EEA991F2868C9A2D5897D68E`
+  (2027-01-01 15:10:05).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
