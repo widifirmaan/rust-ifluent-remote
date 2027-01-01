@@ -50,10 +50,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SM_CXSCREEN, SM_CYSCREEN,
     SPI_GETWORKAREA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MINIMIZE, SW_SHOW, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_DROPFILES, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
+    SW_MINIMIZE, SW_SHOW, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DROPFILES,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_MINIMIZEBOX,
+    WS_POPUP,
 };
 
 use crate::app::{Command, Emit, Engine};
@@ -64,7 +65,7 @@ use crate::win;
 
 use render::{CursorKind, HitAction, RenderOutput, Renderer, ResizeDir, SettingsRowKind};
 use state::next_idle_timeout;
-use state::{ConfirmKind, FocusField, OverlayAction, UiState};
+use state::{ConfirmKind, FocusField, OverlayAction, ToastKind, UiState};
 
 const WM_EVENT: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -77,6 +78,9 @@ const MIN_H: i32 = 720;
 // reaches the iPhone.
 const CLOSE_GRACE: Duration = Duration::from_secs(15);
 const TOUCH_INTERVAL: Duration = Duration::from_millis(16);
+/// Hard cap on files accepted from one Explorer drop. Beyond this the window
+/// would enqueue thousands of uploads without a human able to track them.
+const MAX_DROP_PATHS: usize = 4096;
 
 enum Drag {
     None,
@@ -567,6 +571,26 @@ impl Shell {
             ShowWindow(self.hwnd, SW_HIDE);
         }
         self.sync_timer();
+    }
+
+    /// Runs the ordered engine teardown on Windows shutdown/logoff. Called
+    /// inside `WM_ENDSESSION` with the window procedure already borrowing
+    /// `Shell`, so it drains queued engine events directly and briefly sleeps
+    /// instead of pumping a nested `DispatchMessageW` (which would alias the
+    /// mutable shell pointer).
+    fn finish_for_session_end(&mut self) {
+        self.request_close();
+        while !self.exit_requested {
+            if self
+                .close_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            self.process_events(Instant::now());
+        }
+        self.quit();
     }
 
     fn dispatch(&mut self, action: HitAction, now: Instant) {
@@ -1237,11 +1261,27 @@ impl Shell {
                 }
                 None
             }
+            WM_QUERYENDSESSION => Some(1),
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    self.finish_for_session_end();
+                }
+                Some(0)
+            }
             WM_DROPFILES => {
                 let hdrop = wparam as HDROP;
+                if self.closing {
+                    // The window is hidden and teardown is in flight; ignore
+                    // late drops instead of starting work on a dying session.
+                    unsafe {
+                        DragFinish(hdrop);
+                    }
+                    return Some(0);
+                }
                 let mut paths = Vec::new();
                 let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
-                for i in 0..count.min(4096) {
+                let total = count as usize;
+                for i in 0..count.min(MAX_DROP_PATHS as u32) {
                     let len = unsafe { DragQueryFileW(hdrop, i, null_mut(), 0) };
                     if len == 0 {
                         continue;
@@ -1256,6 +1296,10 @@ impl Shell {
                 }
                 unsafe {
                     DragFinish(hdrop);
+                }
+                if let Some(warning) = drop_overflow_warning(total) {
+                    self.state.toast(&warning, ToastKind::Warn, now);
+                    self.paint(now);
                 }
                 if !paths.is_empty() {
                     self.send(Command::UploadFiles { paths });
@@ -1410,6 +1454,16 @@ fn settings_close_action(state: &mut UiState) -> Option<Command> {
         state.close_settings();
         None
     }
+}
+
+/// Warning shown when one drop exceeds `MAX_DROP_PATHS`; `None` for normal
+/// drops so they stay silent.
+fn drop_overflow_warning(total: usize) -> Option<String> {
+    (total > MAX_DROP_PATHS).then(|| {
+        format!(
+            "Terlalu banyak file ({total}); hanya {MAX_DROP_PATHS} file pertama yang dikirim."
+        )
+    })
 }
 
 const START_ASPECT: f64 = 2.0 / 3.0;
@@ -1815,6 +1869,15 @@ mod tests {
         assert_eq!(q.len(), cap);
         assert!(q.iter().any(|(n, _)| n == "init_state"));
         assert!(q.iter().any(|(n, _)| n == "exit"));
+    }
+
+    #[test]
+    fn drop_overflow_warning_only_triggers_past_the_cap() {
+        assert!(drop_overflow_warning(0).is_none());
+        assert!(drop_overflow_warning(MAX_DROP_PATHS).is_none());
+        let warning = drop_overflow_warning(MAX_DROP_PATHS + 1).expect("overflow is reported");
+        assert!(warning.contains(&(MAX_DROP_PATHS + 1).to_string()));
+        assert!(warning.contains(&MAX_DROP_PATHS.to_string()));
     }
 
     #[test]

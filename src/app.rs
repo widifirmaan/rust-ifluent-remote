@@ -4,7 +4,7 @@
 //! Everything here is driven by `Command` values from the UI and reports back
 //! through the `Emit` callback. The engine never touches windowing APIs.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -311,6 +311,29 @@ fn cancel_active_upload(slot: &mut Option<ActiveUpload>) -> Option<(u64, u64)> {
         u.cancel.store(true, Ordering::Relaxed);
         (u.done, u.total)
     })
+}
+
+/// Picks a destination name inside `iFluent/` that is unique within this
+/// drop batch. Explorer can include same-named files from different folders;
+/// uploading both as `iFluent/<name>` would collide or overwrite on the
+/// phone. Collisions are compared case-insensitively (iOS volumes are) and
+/// the ` (n)` suffix is inserted before the extension.
+fn unique_upload_name(used: &mut HashSet<String>, name: &str) -> String {
+    if used.insert(name.to_lowercase()) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 => (&name[..idx], &name[idx..]),
+        _ => (name, ""),
+    };
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{stem} ({n}){ext}");
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn upload_event_is_current(
@@ -2245,6 +2268,7 @@ impl Engine {
             }
             let mut queue: Vec<(PathBuf, String, u64)> = Vec::new();
             let mut total: u64 = 0;
+            let mut used_names: HashSet<String> = HashSet::new();
             for path in files {
                 if cancelled() {
                     return;
@@ -2268,8 +2292,9 @@ impl Engine {
                             );
                             continue;
                         }
+                        let remote_name = unique_upload_name(&mut used_names, &name);
                         total = total.saturating_add(meta.len());
-                        queue.push((path, name, meta.len()));
+                        queue.push((path, remote_name, meta.len()));
                     }
                     Ok(_) => send_upload_notice(
                         &internal,
@@ -3220,6 +3245,11 @@ fn upload_payload(
 fn validate_unlock_secret(secret: &str) -> Result<String, String> {
     if secret.chars().any(char::is_control) {
         return Err("PIN/password tidak boleh memuat karakter kontrol.".into());
+    }
+    if !secret.is_ascii() {
+        return Err(
+            "PIN/password hanya boleh memuat karakter ASCII (huruf, angka, simbol standar).".into(),
+        );
     }
     let trimmed = secret.trim();
     if trimmed.is_empty() {
@@ -5563,6 +5593,27 @@ mod tests {
     }
 
     #[test]
+    fn upload_names_are_deduped_case_insensitively_without_losing_extensions() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_upload_name(&mut used, "photo.jpg"), "photo.jpg");
+        assert_eq!(unique_upload_name(&mut used, "photo.jpg"), "photo (2).jpg");
+        assert_eq!(unique_upload_name(&mut used, "PHOTO.JPG"), "PHOTO (3).JPG");
+        // A naturally named " (2)" file reserves its own slot, so the next
+        // duplicate skips over it.
+        assert_eq!(unique_upload_name(&mut used, "photo (2).jpg"), "photo (2) (2).jpg");
+        assert_eq!(unique_upload_name(&mut used, "readme"), "readme");
+        assert_eq!(unique_upload_name(&mut used, "README"), "README (2)");
+        // Dotfiles have no extension to preserve.
+        assert_eq!(unique_upload_name(&mut used, ".env"), ".env");
+        assert_eq!(unique_upload_name(&mut used, ".env"), ".env (2)");
+        assert_eq!(unique_upload_name(&mut used, "archive.tar.gz"), "archive.tar.gz");
+        assert_eq!(
+            unique_upload_name(&mut used, "archive.tar.gz"),
+            "archive.tar (2).gz"
+        );
+    }
+
+    #[test]
     fn cancel_active_upload_clears_id_and_marks_cancel() {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut slot = active_upload(3, &cancel);
@@ -6094,10 +6145,16 @@ mod tests {
         assert_eq!(validate_unlock_secret(" 1234 ").unwrap(), "1234");
         assert_eq!(validate_unlock_secret("hunter2").unwrap(), "hunter2");
         assert_eq!(validate_unlock_secret("correct horse").unwrap(), "correct horse");
+        assert_eq!(validate_unlock_secret("p@ss W0rd!").unwrap(), "p@ss W0rd!");
         assert!(validate_unlock_secret("123").is_err());
         assert!(validate_unlock_secret("123456789").is_err());
         assert!(validate_unlock_secret("12\n34").is_err());
         assert!(validate_unlock_secret("pass\tword").is_err());
+        // HID typing maps ASCII only; a non-ASCII secret would silently fail
+        // to unlock, so reject it while the user can still fix it.
+        assert!(validate_unlock_secret("pässword").is_err());
+        assert!(validate_unlock_secret("密码1234").is_err());
+        assert!(validate_unlock_secret("1234😀").is_err());
     }
 
     #[tokio::test]
