@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use base64::Engine as _;
@@ -81,6 +82,21 @@ pub fn encode_b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Moves a damaged state file beside itself as `<name>.corrupt`. Best effort:
+/// a failed rename (for example a locked file) still lets the caller overwrite
+/// or replace the original path through its normal save path.
+fn backup_file(path: &std::path::Path) {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".corrupt");
+    let backup = PathBuf::from(backup);
+    let _ = fs::remove_file(&backup);
+    match fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!("salinan data rusak disimpan di {}", backup.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("gagal memindahkan {}: {e}", path.display()),
+    }
+}
+
 #[derive(Debug)]
 pub enum VaultError {
     Io(std::io::Error),
@@ -112,14 +128,27 @@ impl Vault {
             let bytes = fs::read(&key_path)
                 .map_err(|e| format!("Cannot read {}: {e}", key_path.display()))?;
             if bytes.len() != KEY_LEN {
-                return Err(format!(
-                    "{} is damaged (expected {KEY_LEN} bytes). Restore it from backup or delete data/ to reset.",
-                    key_path.display()
-                ));
+                // A truncated/oversized key cannot decrypt any existing
+                // secrets. Preserve the damaged file for inspection and issue
+                // a fresh key so the app can still start and re-pair instead
+                // of bricking startup with a message box.
+                tracing::warn!(
+                    "{} rusak ({} byte, seharusnya {KEY_LEN}); menyimpan salinan dan membuat kunci baru",
+                    key_path.display(),
+                    bytes.len()
+                );
+                backup_file(&key_path);
+                let mut key = [0u8; KEY_LEN];
+                rand::rng().fill_bytes(&mut key);
+                paths
+                    .write_atomic(&key_path, &key)
+                    .map_err(|e| format!("Cannot create {}: {e}", key_path.display()))?;
+                key
+            } else {
+                let mut key = [0u8; KEY_LEN];
+                key.copy_from_slice(&bytes);
+                key
             }
-            let mut key = [0u8; KEY_LEN];
-            key.copy_from_slice(&bytes);
-            key
         } else {
             let mut key = [0u8; KEY_LEN];
             rand::rng().fill_bytes(&mut key);
@@ -175,6 +204,28 @@ impl Vault {
             .decrypt(nonce, &raw[MAGIC.len() + NONCE_LEN..])
             .map_err(|_| VaultError::Crypto)?;
         serde_json::from_slice(&plain).map_err(|_| VaultError::Corrupt)
+    }
+
+    /// Loads secrets for a fresh USB pairing. If the ciphertext is corrupt or
+    /// was sealed with a different key (for example after `key.bin` was
+    /// repaired or restored from another PC), the unreadable file is moved
+    /// aside and an empty record is returned so the new pairing can be saved
+    /// instead of failing forever. I/O errors still propagate: an unreadable
+    /// disk/permission problem must not be mistaken for an absent pairing.
+    pub fn load_for_repair(&self) -> Result<Secrets, VaultError> {
+        match self.load() {
+            Ok(secrets) => Ok(secrets),
+            Err(e @ (VaultError::Corrupt | VaultError::Crypto)) => {
+                let path = self.paths.secrets_file();
+                tracing::warn!(
+                    "{} tidak bisa dibaca ({e}); pairing baru akan menggantikannya",
+                    path.display()
+                );
+                backup_file(&path);
+                Ok(Secrets::default())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn save(&self, secrets: &Secrets) -> Result<(), VaultError> {
@@ -293,6 +344,56 @@ mod tests {
         let loaded = vault.load().unwrap();
         assert!(loaded.pin.is_empty());
         assert_eq!(loaded.unlock_secret(), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn damaged_key_is_backed_up_and_replaced_instead_of_bricking_startup() {
+        let dir = scratch("badkey");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        fs::write(paths.key_file(), b"short").unwrap();
+        let vault = Vault::open(paths.clone()).unwrap();
+        let new_key = fs::read(paths.key_file()).unwrap();
+        assert_eq!(new_key.len(), KEY_LEN);
+        assert_ne!(new_key, b"short");
+        let backup = dir.join("data").join("key.bin.corrupt");
+        assert_eq!(fs::read(&backup).unwrap(), b"short");
+        // A valid re-seal with the new key works despite the old damage.
+        vault.save(&sample()).unwrap();
+        assert_eq!(vault.load().unwrap().unlock_secret(), Some("123456"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_for_repair_quarantines_unreadable_secrets_so_pairing_can_replace_them() {
+        let dir = scratch("repair");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let vault = Vault::open(paths.clone()).unwrap();
+        vault.save(&sample()).unwrap();
+        fs::write(paths.secrets_file(), b"garbage").unwrap();
+        assert!(matches!(vault.load(), Err(VaultError::Corrupt)));
+
+        let previous = vault.load_for_repair().unwrap();
+        assert_eq!(previous.unlock_secret(), None);
+        assert_eq!(previous.rp_pairing(), None);
+        let backup = dir.join("data").join("secrets.enc.corrupt");
+        assert_eq!(fs::read(&backup).unwrap(), b"garbage");
+
+        let fresh = Secrets {
+            pair_record_b64: encode_b64(b"new-pair"),
+            rp_pairing_b64: encode_b64(b"new-rp"),
+            ..Default::default()
+        };
+        vault.save(&fresh).unwrap();
+        let loaded = vault.load().unwrap();
+        assert_eq!(loaded.pair_record().unwrap(), b"new-pair");
+        assert_eq!(loaded.rp_pairing().unwrap(), b"new-rp");
+
+        // A wrong-key ciphertext is handled the same way as corruption.
+        fs::write(paths.key_file(), [9u8; 32]).unwrap();
+        let other = Vault::open(paths).unwrap();
+        assert!(matches!(other.load(), Err(VaultError::Crypto)));
+        assert_eq!(other.load_for_repair().unwrap().unlock_secret(), None);
         let _ = fs::remove_dir_all(dir);
     }
 }

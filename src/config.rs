@@ -65,8 +65,20 @@ impl ConfigStore {
         let mut settings = if file.exists() {
             let raw = fs::read(&file)
                 .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
-            serde_json::from_slice::<Settings>(&raw)
-                .map_err(|e| format!("{} is invalid: {e}", file.display()))?
+            match serde_json::from_slice::<Settings>(&raw) {
+                Ok(settings) => settings,
+                Err(e) => {
+                    // A truncated or hand-edited settings.json must not brick
+                    // startup. Preserve it for inspection and continue with
+                    // fresh defaults so the wizard can re-establish pairing.
+                    tracing::warn!(
+                        "{} tidak valid ({e}); memakai pengaturan default",
+                        file.display()
+                    );
+                    backup_file(&file);
+                    Settings::default()
+                }
+            }
         } else {
             Settings::default()
         };
@@ -152,6 +164,20 @@ impl ConfigStore {
         self.paths
             .write_atomic(&self.paths.settings_file(), &raw)
             .map_err(|e| format!("Cannot write settings: {e}"))
+    }
+}
+
+/// Moves an invalid settings file aside as `<name>.corrupt`. Best effort: even
+/// if the rename fails, the fresh settings write replaces the original path.
+fn backup_file(path: &std::path::Path) {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".corrupt");
+    let backup = std::path::PathBuf::from(backup);
+    let _ = fs::remove_file(&backup);
+    match fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!("salinan pengaturan rusak disimpan di {}", backup.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("gagal memindahkan {}: {e}", path.display()),
     }
 }
 
@@ -294,6 +320,39 @@ mod tests {
         fs::write(paths.settings_file(), legacy).unwrap();
         let migrated = ConfigStore::open(paths).unwrap();
         assert_eq!(migrated.get().idle_seconds, DEFAULT_IDLE_SECONDS);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_backed_up_and_replaced_with_defaults() {
+        let dir = scratch("corrupt");
+        let paths = AppPaths::from_exe_dir(dir.clone()).unwrap();
+        let store = ConfigStore::open(paths.clone()).unwrap();
+        let old_host = store.get().host_id;
+        store
+            .update(|s| {
+                s.udid = "00008110-0011223344556677".into();
+                s.wizard_done = true;
+                s.tailscale_ip = "100.64.0.2".into();
+                s.idle_seconds = 0;
+            })
+            .unwrap();
+        drop(store);
+        fs::write(paths.settings_file(), b"{not-json").unwrap();
+        let recovered = ConfigStore::open(paths.clone()).unwrap();
+        let s = recovered.get();
+        assert_eq!(s.host_id.len(), 36);
+        assert_ne!(s.host_id, old_host);
+        assert!(s.udid.is_empty());
+        assert!(!s.wizard_done);
+        assert!(s.tailscale_ip.is_empty());
+        assert_eq!(s.idle_seconds, DEFAULT_IDLE_SECONDS);
+        let backup = dir.join("data").join("settings.json.corrupt");
+        assert_eq!(fs::read(&backup).unwrap(), b"{not-json");
+        // The healed file is valid on the next launch.
+        drop(recovered);
+        let again = ConfigStore::open(paths).unwrap();
+        assert_eq!(again.get().host_id, s.host_id);
         let _ = fs::remove_dir_all(dir);
     }
 

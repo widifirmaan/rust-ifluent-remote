@@ -1067,7 +1067,7 @@ impl Engine {
 
     fn on_ready(&mut self) {
         let settings = self.config.get();
-        let secrets = self.vault.load().unwrap_or_default();
+        let secrets = vault_secrets_logged(&self.vault, "startup");
         let has_pairing = secrets.rp_pairing().is_some();
         // Pairing records or the device identity gone while the wizard was
         // marked done: the device must be paired again, fall back to wizard.
@@ -1093,7 +1093,7 @@ impl Engine {
 
     fn emit_init(&self) {
         // (emit_init remains the single authoritative snapshot for the UI.)
-        let secrets = self.vault.load().unwrap_or_default();
+        let secrets = vault_secrets_logged(&self.vault, "init state");
         let has_pairing = secrets.rp_pairing().is_some();
         let has_unlock = secrets.unlock_secret().is_some();
         let settings = self.config.get();
@@ -1121,11 +1121,9 @@ impl Engine {
 
     fn settings_json(&self) -> Value {
         let s = self.config.get();
-        let unlock_secret = self
-            .vault
-            .load()
-            .ok()
-            .and_then(|v| v.unlock_secret().map(str::to_string))
+        let unlock_secret = vault_secrets_logged(&self.vault, "settings snapshot")
+            .unlock_secret()
+            .map(str::to_string)
             .unwrap_or_default();
         json!({
             "deviceName": s.device_name,
@@ -1259,12 +1257,19 @@ impl Engine {
             // alongside a pairing that is still writing trust records.
             return;
         }
-        let Some(secrets) = self.vault.load().ok() else {
-            self.emit_wizard(
-                "wizard_prepare_error",
-                json!({ "message": "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB." }),
-            );
-            return;
+        let secrets = match self.vault.load() {
+            Ok(secrets) => secrets,
+            Err(e) => {
+                self.emit_wizard(
+                    "wizard_prepare_error",
+                    json!({
+                        "message": format!(
+                            "data/secrets.enc tidak bisa dibaca ({e}). Pasangkan ulang iPhone lewat USB untuk memulihkan."
+                        )
+                    }),
+                );
+                return;
+            }
         };
         let (Some(rp), Some(pair_record)) = (secrets.rp_pairing(), secrets.pair_record()) else {
             self.emit_wizard(
@@ -1362,9 +1367,12 @@ impl Engine {
     }
 
     fn save_pairing(&self, info: &usb::PairedInfo) -> Result<(), String> {
+        // A corrupt/unreadable ciphertext must never block re-pairing: move it
+        // aside and start from an empty record so the fresh trust records can
+        // be saved. Real I/O failures still abort and are reported.
         let previous = self
             .vault
-            .load()
+            .load_for_repair()
             .map_err(|e| format!("data/secrets.enc tidak bisa dibaca: {e}"))?;
         let mut next = previous.clone();
         next.pair_record_b64 = encode_b64(&info.pair_record);
@@ -1690,7 +1698,20 @@ impl Engine {
             return;
         }
         let settings = self.config.get();
-        let secrets = self.vault.load().ok().unwrap_or_default();
+        let secrets = match self.vault.load() {
+            Ok(secrets) => secrets,
+            Err(e) => {
+                self.emit(
+                    "connection_error",
+                    json!({
+                        "message": format!(
+                            "data/secrets.enc tidak bisa dibaca ({e}). Pasangkan ulang iPhone lewat USB untuk memulihkan."
+                        )
+                    }),
+                );
+                return;
+            }
+        };
         let Some(rp) = secrets.rp_pairing() else {
             self.emit(
                 "connection_error",
@@ -1756,7 +1777,10 @@ impl Engine {
             return;
         }
         let settings = self.config.get();
-        if !settings.wizard_done || self.vault.load().ok().and_then(|s| s.rp_pairing()).is_none() {
+        let has_pairing = vault_secrets_logged(&self.vault, "manual connect")
+            .rp_pairing()
+            .is_some();
+        if !settings.wizard_done || !has_pairing {
             self.on_ready();
             return;
         }
@@ -1882,7 +1906,7 @@ impl Engine {
         sending_host: &str,
         active: &mut Active,
     ) {
-        let Some(rp) = vault.load().ok().and_then(|s| s.rp_pairing()) else {
+        let Some(rp) = vault_secrets_logged(vault, "wake Wi-Fi").rp_pairing() else {
             return;
         };
         let settings = config.get();
@@ -2032,11 +2056,9 @@ impl Engine {
                 self.spawn_hid(&mut active);
                 // Resuming the stream must also wake/unlock the iPhone; the
                 // user already pressed Lanjutkan, so this needs no extra step.
-                let secret = self
-                    .vault
-                    .load()
-                    .ok()
-                    .and_then(|s| s.unlock_secret().map(str::to_string))
+                let secret = vault_secrets_logged(&self.vault, "resume unlock")
+                    .unlock_secret()
+                    .map(str::to_string)
                     .unwrap_or_default();
                 if let Some(hid) = &active.hid {
                     let _ = hid.tx.send(HidJob::Unlock { secret });
@@ -2141,11 +2163,9 @@ impl Engine {
     }
 
     async fn unlock(&mut self) {
-        let secret = self
-            .vault
-            .load()
-            .ok()
-            .and_then(|s| s.unlock_secret().map(str::to_string))
+        let secret = vault_secrets_logged(&self.vault, "unlock")
+            .unlock_secret()
+            .map(str::to_string)
             .unwrap_or_default();
         if !matches!(self.state, State::Active(_)) {
             return;
@@ -2700,12 +2720,17 @@ impl Engine {
                     self.notice("error", "Belum ada iPhone yang dipasangkan.");
                     return;
                 }
-                let Some(secrets) = self.vault.load().ok() else {
-                    self.notice(
-                        "error",
-                        "Data pairing tidak ditemukan di data/. Pasangkan ulang iPhone lewat USB.",
-                    );
-                    return;
+                let secrets = match self.vault.load() {
+                    Ok(secrets) => secrets,
+                    Err(e) => {
+                        self.notice(
+                            "error",
+                            format!(
+                                "data/secrets.enc tidak bisa dibaca ({e}). Pasangkan ulang iPhone lewat USB untuk memulihkan."
+                            ),
+                        );
+                        return;
+                    }
                 };
                 let Some(rp) = secrets.rp_pairing() else {
                     self.notice(
@@ -3580,11 +3605,23 @@ fn clipboard_event_is_current(
 /// device has no PIN/password configured so wake/click and level floors still
 /// run.
 fn startup_secret(vault: &Vault) -> String {
-    vault
-        .load()
-        .ok()
-        .and_then(|s| s.unlock_secret().map(str::to_string))
+    vault_secrets_logged(vault, "startup automation")
+        .unlock_secret()
+        .map(str::to_string)
         .unwrap_or_default()
+}
+
+/// Loads the vault for non-destructive display/automation paths. Errors are
+/// logged instead of silently pretending the vault is empty; repair flows use
+/// `load_for_repair` so a new pairing can still be written.
+fn vault_secrets_logged(vault: &Vault, context: &str) -> Secrets {
+    match vault.load() {
+        Ok(secrets) => secrets,
+        Err(e) => {
+            tracing::warn!("gagal membaca data/secrets.enc saat {context}: {e}");
+            Secrets::default()
+        }
+    }
 }
 
 fn clear_awake(awake: &Arc<Mutex<SyncAwake>>) {
