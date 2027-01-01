@@ -1008,6 +1008,9 @@ impl Shell {
     fn on_keydown(&mut self, vk: u32, now: Instant) {
         if self.state.focus != FocusField::None {
             let ctrl = is_down(VK_CONTROL as i32);
+            let alt = is_down(VK_MENU as i32);
+            let win_key = is_down(VK_LWIN as i32) || is_down(VK_RWIN as i32);
+            let field_shortcut = field_ctrl_shortcut(ctrl, alt, win_key);
             match vk {
                 v if v == VK_BACK as u32 => {
                     if self.state.backspace(now) {
@@ -1019,12 +1022,12 @@ impl Shell {
                         self.paint(now);
                     }
                 }
-                v if v == VK_A as u32 && ctrl => {
+                v if v == VK_A as u32 && field_shortcut => {
                     if self.state.select_all(now) {
                         self.paint(now);
                     }
                 }
-                v if v == VK_V as u32 && ctrl => {
+                v if v == VK_V as u32 && field_shortcut => {
                     // Bound the clipboard read before state truncates to the
                     // 4096-character field cap, leaving headroom for stripped
                     // control characters.
@@ -1096,7 +1099,7 @@ impl Shell {
         let ctrl = is_down(VK_CONTROL as i32);
         let alt = is_down(VK_MENU as i32);
         let win_key = is_down(VK_LWIN as i32) || is_down(VK_RWIN as i32);
-        let altgr = ctrl && alt && !win_key;
+        let altgr = is_altgr(ctrl, alt, win_key);
         if (ctrl || alt || win_key) && !altgr {
             return;
         }
@@ -1370,6 +1373,20 @@ fn shortcut_key(vk: u32) -> Option<String> {
     }
 }
 
+/// On Windows AltGr arrives as Ctrl+Alt without Win. Many keyboard layouts use
+/// it to produce characters through WM_CHAR, so it must never be treated as a
+/// Ctrl/Win shortcut chord.
+fn is_altgr(ctrl: bool, alt: bool, win_key: bool) -> bool {
+    ctrl && alt && !win_key
+}
+
+/// True when Ctrl is a shortcut modifier for the focused text field (Ctrl+A
+/// select all, Ctrl+V paste). AltGr combinations stay text input so layout
+/// characters such as `@` reach the field instead of pasting the clipboard.
+fn field_ctrl_shortcut(ctrl: bool, alt: bool, win_key: bool) -> bool {
+    ctrl && !is_altgr(ctrl, alt, win_key)
+}
+
 /// Resolves a non-text key press into the remote key name and modifiers.
 /// Modifier chords become shortcuts (Ctrl/Win -> Command), while plain named
 /// keys still carry Shift so Shift+Tab, Shift+Arrow, Shift+Home/End and
@@ -1382,7 +1399,7 @@ fn remote_key_chord(
     win_key: bool,
     shift: bool,
 ) -> Option<(String, Vec<String>)> {
-    let altgr = ctrl && alt && !win_key;
+    let altgr = is_altgr(ctrl, alt, win_key);
     if (ctrl || alt || win_key) && !altgr {
         let name = shortcut_key(vk)?;
         let mut modifiers = Vec::new();
@@ -1963,8 +1980,21 @@ mod tests {
             remote_key_chord(VK_RETURN as u32, true, true, false, false),
             Some(("enter".to_string(), Vec::new()))
         );
+        assert_eq!(remote_key_chord(0x5A, true, true, false, false), None);
         // Bare letters are typed through WM_CHAR, not as named keys.
         assert_eq!(remote_key_chord(0x41, false, false, false, false), None);
+    }
+
+    #[test]
+    fn altgr_is_not_a_field_or_remote_shortcut() {
+        assert!(!is_altgr(false, false, false));
+        assert!(!is_altgr(true, false, false));
+        assert!(is_altgr(true, true, false));
+        assert!(!is_altgr(true, true, true));
+        assert!(field_ctrl_shortcut(true, false, false));
+        assert!(!field_ctrl_shortcut(true, true, false));
+        assert!(field_ctrl_shortcut(true, true, true));
+        assert!(!field_ctrl_shortcut(false, false, false));
     }
 
     #[test]

@@ -889,7 +889,7 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **302 passed, 0 failed** (302 test
+- `cargo test --release` pada tree ini: **303 passed, 0 failed** (303 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
@@ -897,14 +897,15 @@ sebagai event baru.
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
   batas baca clipboard, teks host 64 MB, pembersihan folder staging clipboard
   saat task dibatalkan, penulisan clipboard yang mempertahankan isi lama saat
-  alokasi/gagal, serta UI baru).
+  alokasi/gagal, AltGr bukan shortcut field/remote, notice teks host terlalu
+  besar sebagai warning sidebar, serta UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.116.864
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.116.352
   byte**, SHA-256
-  `AC234B4025703A1A9346BB0D4FDED6897FF3F0978F4538426B127B4832A37B26`
-  (2027-01-01 22:08:59).
+  `DA759B7BC139D9B065C367A4AACBA8530327D5BBB09B34CF02A84E1B3560B1D7`
+  (2027-01-01 23:58:36).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -986,6 +987,21 @@ sebagai event baru.
   shortcut Ctrl/Win -> Command; AltGr tetap lewat WM_CHAR. Klik pada field
   mempertahankan fokus/seleksi, sedangkan klik tombol/stage/title bar/backdrop
   mem-blur field (`click_keeps_field_focus`).
+- **AltGr di field teks bukan Ctrl+A/Ctrl+V.** Windows mengirim AltGr sebagai
+  Ctrl+Alt tanpa Win; keydown field yang sebelumnya mengintersepsi Ctrl+A/Ctrl+V
+  menelan karakter layout AltGr dan bahkan menempel clipboard ke field
+  kredensial/IP. `is_altgr`/`field_ctrl_shortcut` mengecualikan AltGr dari
+  shortcut field sehingga karakter layout dikirim lewat WM_CHAR, konsisten
+  dengan `remote_key_chord` yang berbagi `is_altgr`. Test:
+  `ui::tests::altgr_is_not_a_field_or_remote_shortcut` dan perluasan
+  `ui::tests::remote_key_chord_preserves_shift_and_maps_shortcuts`.
+- **Notice teks clipboard PC terlalu besar tampil sebagai warning sidebar.**
+  `CLIP_NOTICE_KINDS` di `UiState::on_clipboard_event` sebelumnya tidak memuat
+  `host_text_too_large`, sehingga `Teks di clipboard PC melebihi batas 64 MB.
+  Salin teks yang lebih pendek.` muncul sebagai toast info alih-alih notice
+  peringatan seperti `host_file_too_large`; kini dipetakan ke
+  `sidebar_notice(..., "warning", ..)` dan dicakup
+  `ui::state::tests::host_file_rejections_are_sidebar_warnings`.
 - **Drop dan shutdown.** `WM_DROPFILES` diabaikan saat `closing` dan saat modal
   wizard/settings/cable/confirm terbuka (`drop_is_ignored`); drop yang melebihi
   `MAX_DROP_PATHS = 4096` hanya memproses 4096 path pertama dan memunculkan
@@ -1061,6 +1077,8 @@ sebagai event baru.
   `ui::state::tests::select_all_replaces_or_clears_the_focused_field`,
   `ui::state::tests::busy_finish_rejection_clears_pending_without_changing_step`,
   `ui::tests::remote_key_chord_preserves_shift_and_maps_shortcuts`,
+  `ui::tests::altgr_is_not_a_field_or_remote_shortcut`,
+  `ui::state::tests::host_file_rejections_are_sidebar_warnings`,
   `ui::tests::clicks_outside_fields_blur_but_field_hits_keep_focus`,
   `ui::tests::drops_are_ignored_while_closing_or_modal`,
   `ui::tests::drop_overflow_warning_only_triggers_past_the_cap`,

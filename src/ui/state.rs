@@ -1277,6 +1277,7 @@ impl UiState {
                     "host_file_multiple",
                     "host_file_empty",
                     "host_file_too_large",
+                    "host_text_too_large",
                     "host_file_unknown_type",
                     "host_file_verify_failed",
                     "host_write_failed",
@@ -2260,6 +2261,7 @@ mod tests {
             "host_file_multiple",
             "host_file_empty",
             "host_file_too_large",
+            "host_text_too_large",
             "host_file_unknown_type",
             "host_file_verify_failed",
         ] {
