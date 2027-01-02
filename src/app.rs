@@ -422,8 +422,10 @@ enum ConnectMode {
     NetworkOnly,
 }
 
-/// Frame-still screen-idle state for the active session. Fresh frames and the
-/// clipboard keep-awake window extend `last_activity`; PC input does not.
+/// Frame-still screen-idle state for the active session. Fresh content frames
+/// (the bus activity counter ignores duplicate frames and status-bar clock
+/// ticks) and the clipboard keep-awake window extend `last_activity`; PC input
+/// does not.
 fn note_stream_activity(
     media_running: bool,
     frame_gen: u64,
@@ -1887,7 +1889,7 @@ impl Engine {
             media: Some(media),
             clipboard,
             awake: Arc::new(Mutex::new(SyncAwake::default())),
-            last_frame_gen: self.video.frame_generation(),
+            last_frame_gen: self.video.activity_generation(),
             last_activity: Instant::now(),
             idle_seconds: settings.idle_seconds,
             transport,
@@ -2086,7 +2088,7 @@ impl Engine {
             Ok(media) => {
                 let mut active = active;
                 active.media = Some(media);
-                active.last_frame_gen = self.video.frame_generation();
+                active.last_frame_gen = self.video.activity_generation();
                 active.last_activity = Instant::now();
                 self.spawn_hid(&mut active);
                 // Resuming the stream must also wake/unlock the iPhone; the
@@ -2145,7 +2147,7 @@ impl Engine {
                 }
             }
         }
-        let frame_gen = self.video.frame_generation();
+        let frame_gen = self.video.activity_generation();
         if let State::Active(a) = &mut self.state {
             let now = Instant::now();
             // Screen timeout follows frame arrival, not PC input: a still
@@ -2169,6 +2171,7 @@ impl Engine {
             _ => false,
         };
         if idle {
+            tracing::info!("stream dihentikan: layar iPhone tidak berubah (idle timeout)");
             self.stop_media("idle".to_string()).await;
         }
     }
