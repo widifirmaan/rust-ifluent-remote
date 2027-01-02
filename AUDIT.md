@@ -401,6 +401,19 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   USB ... 04:33:03.193Z`). Pengguna juga mengonfirmasi tidak ada dialog Trust
   baru saat kabel dicolok ulang (`23ddd89`). Screenshot latar berisi konten
   pribadi dihapus setelah inspeksi.
+- **Bukti fisik CTA Settings dan refit monitor/work area 2027-01-02**
+  (`target/acceptance-20270102`, binary SHA-256 `DEBFDE3B...935F61`, data
+  acceptance terpisah): sheet Settings awalnya menampilkan 6 titik dan CTA
+  `Selesai`. Klik field `PIN / Password` + `WM_CHAR 'x'` mengubahnya menjadi
+  7 titik dan CTA `Simpan` (dirty); setelah window kehilangan fokus,
+  klik field kembali + `VK_BACK` mengembalikan 6 titik dan CTA `Selesai`,
+  lalu klik `Selesai` menutup sheet tanpa menyimpan perubahan. Uji
+  `SetWindowPos` ke 1800,-50 900x1350 lalu `WM_DISPLAYCHANGE` mengembalikan
+  window ke 1181,32 739x1108 di dalam work area 0,32..1920,1140 dengan rasio
+  tetap; window mini 10,10 100x150 lalu `WM_SETTINGCHANGE(SPI_SETWORKAREA)`
+  menjadi 10,32 480x720; rect awal 590,32 739x1108 dipulihkan. Refit
+  `WM_DPICHANGED` dan drag resize interaktif tetap diverifikasi unit test;
+  screenshot sementara berisi konten pribadi dihapus setelah inspeksi.
 
 ### 9. Pairing, cancel, dan error state (live + audit)
 - Pairing USB, `pair_progress`, `wizard_prepare` progress, DDI prepare,
@@ -1098,11 +1111,10 @@ sebagai event baru.
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
   **70.181.888 byte**, SHA-256
   `DEBFDE3BEA64A0CB83E8734AC2B4B6F9BA908187DFD50C45BE61457EF9935F61`
-  (2027-01-02, setelah hardening HID/audio/deps/DPI; bukan binary acceptance).
-  Binary acceptance yang diuji fisik lebih awal tetap tersimpan di
-  `target\acceptance-20270102\ifluent-remote.exe`: 70.104.064 byte, SHA-256
-  `B49C0CE6A26C9FC521FC9A6A9E180D99A0B12DC223BE8695765714E7B098852C`
-  (commit `ffa1f29`).
+  (2027-01-02, setelah hardening HID/audio/deps/DPI). Binary yang sama
+  disalin ke `target\acceptance-20270102\ifluent-remote.exe` untuk uji fisik
+  acceptance: 70.181.888 byte, SHA-256
+  `DEBFDE3BEA64A0CB83E8734AC2B4B6F9BA908187DFD50C45BE61457EF9935F61`.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -1411,12 +1423,14 @@ sebagai event baru.
   Settings dan modal kabel (plus Batal), Settings tertutup otomatis saat prompt
   kabel tampil, fallback Wi-Fi saat unplug dan reconnect USB via `Lanjut via
   kabel`, serta tidak adanya dialog Trust ulang saat replug sudah terbukti di
-  iPhone fisik 2027-01-02 (§5, §6, §8, §16, §17). Shortcut chord punctuation,
-  alert in-screen (selain banner upload), perubahan CTA Selesai->Simpan,
-  resize/aspect-lock live, perubahan monitor/DPI/work-area, gating audio
+  iPhone fisik 2027-01-02 (§5, §6, §8, §16, §17). Perubahan CTA
+  Selesai->Simpan dan refit `WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE` sudah
+  diverifikasi live pada acceptance 2027-01-02 (§8). Yang belum dijalankan
+  fisik: shortcut chord punctuation, alert in-screen (selain banner upload),
+  drag resize/aspect-lock interaktif,
+  `WM_DPICHANGED` live, gating audio
   setelah startup/resume, startup brightness/volume/audio, lock saat
   close/force-close, re-pair `Ya` (wipe data + wizard ulang), notice kegagalan
-  dependensi, geometri device model lain (17/18/duo/iPad), dan performa 720p
-  belum dijalankan fisik.
+  dependensi, geometri device model lain (17/18/duo/iPad), dan performa 720p.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.
