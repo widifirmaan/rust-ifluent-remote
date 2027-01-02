@@ -51,10 +51,12 @@ pub struct TailscaleDevice {
 struct StatusJson {
     #[serde(rename = "Self")]
     _self: Option<serde_json::Value>,
+    /// Tailscale encodes an empty peer map as `"Peer": null` (for example
+    /// before login), so the field must accept null as well as an object.
     #[serde(rename = "Peer", default)]
-    peer: HashMap<String, PeerJson>,
+    peer: Option<HashMap<String, PeerJson>>,
     #[serde(rename = "BackendState", default)]
-    backend_state: String,
+    backend_state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,20 +408,16 @@ async fn find_binary(tools_dir: &Path, cancel: &mut watch::Receiver<bool>) -> Op
     None
 }
 
-/// Runs `tailscale status --json` and returns every peer sorted with online
-/// devices first. Fails with an actionable message when the CLI is missing or
-/// the backend is not running.
-pub async fn list_devices(
+async fn status_raw(
     tools_dir: &Path,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<Vec<TailscaleDevice>, String> {
-    const CANCELLED: &str = "Tailscale scan dibatalkan.";
+) -> Result<String, String> {
     if *cancel.borrow() {
-        return Err(CANCELLED.to_string());
+        return Err(TAILSCALE_CANCELLED.to_string());
     }
     let bin = find_binary(tools_dir, cancel).await.ok_or_else(|| {
         if *cancel.borrow() {
-            return CANCELLED.to_string();
+            return TAILSCALE_CANCELLED.to_string();
         }
         "Tailscale CLI tidak ditemukan dan tidak bisa diekstrak ke data/tools. Pasang Tailscale untuk Windows, login, lalu muat ulang daftar perangkat."
             .to_string()
@@ -427,38 +425,89 @@ pub async fn list_devices(
     let output = run_cli(&bin, &["status", "--json"], STATUS_TIMEOUT, cancel)
         .await
         .map_err(|e| match e {
-            CliError::Cancelled => CANCELLED.to_string(),
+            CliError::Cancelled => TAILSCALE_CANCELLED.to_string(),
             CliError::Timeout => {
                 "Tailscale tidak menjawab dalam 12 detik. Pastikan layanan Tailscale berjalan lalu coba lagi."
                     .to_string()
             }
             CliError::Failed(msg) => format!("Gagal menjalankan tailscale: {msg}"),
         })?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!(
-            "Tailscale tidak berjalan atau belum login{}. Jalankan Tailscale lalu coba lagi.",
-            if err.is_empty() { String::new() } else { format!(": {err}") }
-        ));
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        return Ok(raw);
     }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    parse_status(&raw, &output.status.to_string())
+    // Some builds print a valid status document even on a non-zero exit (for
+    // example when logged out). Prefer the specific backend reason over a
+    // generic process failure whenever it is available.
+    if let Ok(parsed) = parse_status_json(&raw) {
+        check_backend(backend_state(&parsed))?;
+    }
+    let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(format!(
+        "Tailscale tidak berjalan atau belum login{}. Jalankan Tailscale lalu coba lagi.",
+        if err.is_empty() { String::new() } else { format!(": {err}") }
+    ))
 }
 
-fn parse_status(raw: &str, _status_note: &str) -> Result<Vec<TailscaleDevice>, String> {
-    let parsed: StatusJson =
-        serde_json::from_str(raw).map_err(|e| format!("Output tailscale status tidak bisa dibaca: {e}"))?;
-    if parsed.peer.is_empty()
-        && !parsed.backend_state.is_empty()
-        && parsed.backend_state != "Running"
-    {
-        return Err(format!(
-            "Tailscale backend berstatus {}. Jalankan dan login ke Tailscale terlebih dahulu.",
-            parsed.backend_state
-        ));
+fn parse_status_json(raw: &str) -> Result<StatusJson, String> {
+    serde_json::from_str(raw).map_err(|e| format!("Output tailscale status tidak bisa dibaca: {e}"))
+}
+
+fn backend_state(status: &StatusJson) -> &str {
+    status.backend_state.as_deref().unwrap_or("").trim()
+}
+
+/// Every non-`Running` backend state is rejected even when the document still
+/// carries a stale peer map, so a logged-out PC can never list or dial peers.
+fn check_backend(state: &str) -> Result<(), String> {
+    match state {
+        "Running" => Ok(()),
+        "NeedsLogin" => Err(
+            "Tailscale di PC ini belum login (NeedsLogin). Buka aplikasi Tailscale di PC, login dengan akun yang sama seperti iPhone, lalu coba lagi."
+                .to_string(),
+        ),
+        "NeedsMachineAuth" => Err(
+            "PC ini belum disetujui di tailnet (NeedsMachineAuth). Setujui perangkat di konsol admin Tailscale, lalu coba lagi."
+                .to_string(),
+        ),
+        "Stopped" => Err(
+            "Tailscale sedang berhenti (Stopped). Jalankan Tailscale di PC ini lalu coba lagi."
+                .to_string(),
+        ),
+        "Starting" => Err(
+            "Tailscale sedang memulai (Starting). Tunggu beberapa detik lalu coba lagi.".to_string(),
+        ),
+        "NoState" => Err(
+            "Tailscale belum siap atau belum login (NoState). Buka aplikasi Tailscale di PC, login, lalu coba lagi."
+                .to_string(),
+        ),
+        "" => Err(
+            "Tailscale belum login atau layanan di PC ini belum siap. Buka aplikasi Tailscale, login, lalu coba lagi."
+                .to_string(),
+        ),
+        other => Err(format!(
+            "Tailscale di PC ini belum siap (BackendState {other}). Jalankan dan login ke Tailscale, lalu coba lagi."
+        )),
     }
+}
+
+fn parse_running_status(raw: &str) -> Result<StatusJson, String> {
+    let parsed = parse_status_json(raw)?;
+    check_backend(backend_state(&parsed))?;
+    Ok(parsed)
+}
+
+fn ensure_ready_from_status(raw: &str) -> Result<(), String> {
+    parse_running_status(raw).map(|_| ())
+}
+
+fn parse_status(raw: &str) -> Result<Vec<TailscaleDevice>, String> {
+    devices_from_status(parse_running_status(raw)?)
+}
+
+fn devices_from_status(status: StatusJson) -> Result<Vec<TailscaleDevice>, String> {
     let mut devices: Vec<TailscaleDevice> = Vec::new();
-    for peer in parsed.peer.into_values() {
+    for peer in status.peer.unwrap_or_default().into_values() {
         let Some(ip) = peer
             .tailscale_ips
             .iter()
@@ -503,6 +552,28 @@ fn parse_status(raw: &str, _status_note: &str) -> Result<Vec<TailscaleDevice>, S
         );
     }
     Ok(devices)
+}
+
+/// Runs `tailscale status --json` and returns every peer sorted with online
+/// devices first. Fails with an actionable message when the CLI is missing or
+/// the backend is not running.
+pub async fn list_devices(
+    tools_dir: &Path,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Vec<TailscaleDevice>, String> {
+    let raw = status_raw(tools_dir, cancel).await?;
+    parse_status(&raw)
+}
+
+/// Verifies Tailscale on this PC is logged in and the backend is running
+/// before opening a Tailscale transport, so a logged-out PC fails fast with an
+/// actionable message instead of a generic network timeout.
+pub async fn ensure_ready(
+    tools_dir: &Path,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let raw = status_raw(tools_dir, cancel).await?;
+    ensure_ready_from_status(&raw)
 }
 
 #[cfg(test)]
@@ -557,7 +628,7 @@ mod tests {
 
     #[test]
     fn lists_every_peer_and_prefers_ipv4_online_first() {
-        let devices = parse_status(SAMPLE, "").unwrap();
+        let devices = parse_status(SAMPLE).unwrap();
         assert_eq!(devices.len(), 4);
         assert_eq!(devices[0].hostname, "iPhone-15");
         assert!(devices[0].online);
@@ -573,15 +644,70 @@ mod tests {
     #[test]
     fn reports_when_tailnet_has_no_peers() {
         let raw = r#"{"BackendState":"Running","Peer":{}}"#;
-        let err = parse_status(raw, "").unwrap_err();
+        let err = parse_status(raw).unwrap_err();
         assert!(err.contains("Tailscale"));
     }
 
     #[test]
     fn reports_non_running_backend() {
         let raw = r#"{"BackendState":"Stopped","Peer":{}}"#;
-        let err = parse_status(raw, "").unwrap_err();
+        let err = parse_status(raw).unwrap_err();
         assert!(err.contains("Stopped"));
+    }
+
+    #[test]
+    fn accepts_null_peer_map_when_logged_out() {
+        let raw = r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/abc","Peer":null}"#;
+        let err = parse_status(raw).unwrap_err();
+        assert!(err.contains("NeedsLogin"), "{err}");
+        assert!(err.contains("belum login"), "{err}");
+        assert!(!err.contains("tidak bisa dibaca"), "{err}");
+        let err = ensure_ready_from_status(raw).unwrap_err();
+        assert!(err.contains("NeedsLogin"), "{err}");
+    }
+
+    #[test]
+    fn null_peer_map_while_running_reports_no_peers() {
+        let raw = r#"{"BackendState":"Running","Peer":null}"#;
+        let err = parse_status(raw).unwrap_err();
+        assert!(err.contains("Tidak ada perangkat Tailscale"), "{err}");
+    }
+
+    #[test]
+    fn stale_peers_cannot_pass_a_logged_out_or_stopped_backend() {
+        for state in ["NeedsLogin", "NeedsMachineAuth", "Stopped", "Starting", "NoState"] {
+            let raw = SAMPLE.replace("\"Running\"", &format!("\"{state}\""));
+            let err = parse_status(&raw).unwrap_err();
+            assert!(err.contains(state), "{state}: {err}");
+            let err = ensure_ready_from_status(&raw).unwrap_err();
+            assert!(err.contains(state), "{state}: {err}");
+        }
+    }
+
+    #[test]
+    fn backend_errors_are_specific_and_actionable() {
+        let cases = [
+            ("NeedsMachineAuth", "disetujui"),
+            ("Stopped", "Jalankan Tailscale"),
+            ("Starting", "Tunggu"),
+            ("NoState", "belum login"),
+            ("Unexpected", "Unexpected"),
+        ];
+        for (state, needle) in cases {
+            let raw = format!(r#"{{"BackendState":"{state}","Peer":{{}}}}"#);
+            let err = ensure_ready_from_status(&raw).unwrap_err();
+            assert!(err.contains(state), "{state}: {err}");
+            assert!(err.contains(needle), "{state}: {err}");
+        }
+        let err = ensure_ready_from_status(r#"{"Peer":{}}"#).unwrap_err();
+        assert!(err.contains("belum login"), "{err}");
+    }
+
+    #[test]
+    fn running_backend_is_ready_with_or_without_peers() {
+        assert!(ensure_ready_from_status(r#"{"BackendState":"Running","Peer":{}}"#).is_ok());
+        assert!(ensure_ready_from_status(r#"{"BackendState":"Running","Peer":null}"#).is_ok());
+        assert!(ensure_ready_from_status(SAMPLE).is_ok());
     }
 
     #[tokio::test]
@@ -631,8 +757,18 @@ mod tests {
     #[test]
     fn tolerates_missing_ipv4_peer() {
         let raw = r#"{"BackendState":"Running","Peer":{"k":{"HostName":"iPhone","OS":"iOS","TailscaleIPs":["fd7a::1"],"Online":true}}}"#;
-        let devices = parse_status(raw, "").unwrap();
+        let devices = parse_status(raw).unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].ip, "fd7a::1");
+    }
+
+    #[tokio::test]
+    async fn cancelled_ensure_ready_does_not_extract_or_spawn() {
+        let dir = scratch("ready-cancelled");
+        let (_tx, mut rx) = watch::channel(true);
+        let err = ensure_ready(&dir, &mut rx).await.unwrap_err();
+        assert!(err.contains("dibatalkan"));
+        assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

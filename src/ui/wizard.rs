@@ -497,12 +497,11 @@ impl Renderer {
                         HitAction::TsDevice(i),
                     ));
                 }
-                let extras = state.ts_force_extras || state.ts_devices.is_empty();
-                if extras {
-                    b.gap(20.0);
-                    b.hint(&state.ts_hint);
-                    b.row(input_row("IP manual", FocusField::TsIp, &state.ts_ip, "100.x.y.z", false));
-                }
+                // Manual IP is always reachable, including while Tailscale is
+                // logged out or the peer list is still scanning.
+                b.gap(20.0);
+                b.hint(&state.ts_hint);
+                b.row(input_row("IP manual", FocusField::TsIp, &state.ts_ip, "100.x.y.z", false));
                 if let Some(e) = &state.ts_error {
                     b.gap(24.0);
                     b.banner(e, false);
@@ -1309,6 +1308,61 @@ mod tests {
         }
         // Unknown steps fall back to the final pane instead of panicking.
         assert_eq!(step_header(9), step_header(4));
+    }
+
+    #[test]
+    fn tailscale_step_always_exposes_hint_and_manual_ip_even_when_logged_out() {
+        use crate::ui::state::TailscaleDevice;
+        let s = 1108.0 / 1920.0;
+        let content_w = CARD_W - 2.0 * CARD_PAD_X;
+        let mut renderer = Renderer::new();
+        let blocked_hint = "Tailscale di PC ini belum login (NeedsLogin). Boleh dilewati atau isi IP manual.";
+        let mut state = UiState {
+            wizard_step: 3,
+            ts_hint: blocked_hint.into(),
+            ts_error: Some("Tailscale di PC ini belum login (NeedsLogin).".into()),
+            ..Default::default()
+        };
+
+        let manual_ip = |ops: &[Op]| {
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::Row { row, .. } if row.label == "IP manual"
+                        && matches!(
+                            &row.trailing,
+                            Trailing::Input { field: FocusField::TsIp, .. }
+                        )
+                )
+            })
+        };
+
+        let (ops, _) = renderer.layout_wizard(&state, s, content_w);
+        assert!(manual_ip(&ops), "manual IP row must exist while logged out");
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::Text { spec, .. }
+                if spec.spans.iter().any(|span| span.text == blocked_hint)
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::Banner { text, ok: false, .. } if text.contains("NeedsLogin")
+        )));
+
+        state.ts_error = None;
+        state.ts_hint = "Tailscale aktif. Pilih perangkat atau isi IP manual.".into();
+        state.ts_devices.push(TailscaleDevice {
+            hostname: "iphone".into(),
+            dns_name: "iphone.tail.ts.net".into(),
+            ip: "100.64.0.2".into(),
+        });
+        let (ops, _) = renderer.layout_wizard(&state, s, content_w);
+        assert!(manual_ip(&ops), "manual IP row must stay visible beside peers");
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::Row { row, .. }
+                if row.action == Some(HitAction::TsDevice(0))
+        )));
     }
 
     #[test]

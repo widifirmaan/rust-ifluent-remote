@@ -166,6 +166,12 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `settings_updated_closes_sheet_and_clears_dirty_flag`,
   `stale_failed_settings_reply_preserves_a_newer_pending_save`,
   `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
+- Bukti fisik 2027-01-02: wizard re-pair memakai satu field `PIN / Password`;
+  pengguna mengisi PIN/password langsung di field aplikasi (Settings pasca-
+  repair menampilkan 6 titik) lalu menekan `Selesai`. Di Settings, mengubah
+  field mengubah CTA `Selesai` menjadi `Simpan` (dirty), dan `VK_BACK`
+  mengembalikannya ke 6 titik + `Selesai` (§8, §17). Validasi PIN 4/6 digit,
+  password penuh, dan kosong = tanpa password dicakup unit test.
 - **Notifikasi unlock dihapus**: `input::unlock` me-return string kosong;
   `HidJob::Unlock`/`Startup` tidak mengirim notice sukses; unlock tanpa
   kredensial/terputus tidak lagi mengisi notice. `unlock()` saat stream pause
@@ -285,6 +291,45 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   memilih IPv4 lalu fallback IPv6, melewati peer tanpa IP valid, urut online
   dulu lalu hostname. Test: `lists_every_peer_and_prefers_ipv4_online_first`,
   `reports_when_tailnet_has_no_peers`, `tolerates_missing_ipv4_peer`.
+- **Status Tailscale belum login / berhenti.** `StatusJson.Peer` menerima
+  `null` (bentuk saat logout/kosong) dan `BackendState` opsional. Semua
+  `BackendState` selain `Running` ditolak **sebelum** membaca peer walau
+  dokumen masih membawa peer lama, dengan pesan spesifik untuk `NeedsLogin`,
+  `NeedsMachineAuth`, `Stopped`, `Starting`, `NoState`, kosong, dan nilai tak
+  dikenal. Jika CLI keluar non-zero tetapi mengeluarkan JSON status valid,
+  alasan backend tetap dipakai. `AuthURL` tidak pernah ditampilkan/dicatat.
+  `list_devices` dan `ensure_ready` berbagi jalur status ini. Test:
+  `accepts_null_peer_map_when_logged_out`,
+  `null_peer_map_while_running_reports_no_peers`,
+  `stale_peers_cannot_pass_a_logged_out_or_stopped_backend`,
+  `backend_errors_are_specific_and_actionable`,
+  `running_backend_is_ready_with_or_without_peers`,
+  `reports_non_running_backend`, `cancelled_ensure_ready_does_not_extract_or_spawn`.
+  `deps::tailscale_ready` hanya memeriksa service Windows `Tailscale` berjalan;
+  status login selalu dicek oleh `list_devices`/`ensure_ready`.
+- **Preflight connect Tailscale.** Sebelum membuka transport Tailscale, task
+  connect menjalankan `tailscale::ensure_ready` dengan status
+  `"Memeriksa Tailscale di PC ini..."` sehingga PC belum login/berhenti gagal
+  cepat dengan alasan nyata, bukan timeout TCP generik. Watch cancel mematikan
+  dan me-reap child CLI; `teardown_state` memberi grace `400 ms`
+  (`CONNECT_CLI_STOP_GRACE`) hanya bila preflight CLI sedang berjalan lalu
+  meng-abort task, sehingga wipe re-pair aman menghapus `data/tools/`. Test:
+  `teardown_state_waits_for_tailscale_cli_cancel_to_reap_before_wiping`,
+  `teardown_state_aborts_a_tailscale_cli_task_that_ignores_cancel_after_grace`,
+  `teardown_state_aborts_connect_task_when_no_tailscale_cli_is_running`.
+- **Wizard langkah 3 saat Tailscale belum login.** Langkah 3 selalu menampilkan
+  hint (`ts_hint`) dan input `IP manual`; `tailscale_error` menaruh alasan
+  spesifik + `"Boleh dilewati atau isi IP manual."` di hint, mengosongkan
+  daftar/pilihan basi tetapi mempertahankan IP manual yang diketik, dan wizard
+  tetap bisa dilewati. Polling otomatis 6 detik tetap aktif dan pulih saat
+  Tailscale login; IP manual yang tidak cocok tidak ditimpa peer hasil scan.
+  Test: `tailscale_error_allows_skip_manual_ip_and_recovers_on_next_scan`,
+  `tailscale_error_clears_selection_but_keeps_manual_ip`,
+  `tailscale_step_always_exposes_hint_and_manual_ip_even_when_logged_out`.
+  Status PC pengembang saat audit: Tailscale `1.104.5-t788384763-gd9218e278`,
+  `BackendState: Running`, 3 peer. Logout fisik belum dilakukan karena
+  memerlukan izin pengguna (berisiko memutus koneksi Tailscale aktif);
+  perilaku belum-login di atas baru terverifikasi unit test.
 - Test UI: `wizard_polls_usb_and_tailscale_on_its_own`,
   `developer_guide_hides_once_mode_is_active`,
   `init_state_clears_cached_scan_lists_and_wizard_transients`.
@@ -296,8 +341,10 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `single_lockdown_pair_request_reuses_connection` (lihat `src/device/usb.rs`).
   Live 2027-01-02: dua siklus cabut/colok kabel USB saat aplikasi berjalan
   tidak memunculkan dialog Trust lagi di iPhone (pengguna mengonfirmasi tidak
-  ada dialog Trust saat replug, `04:23Z` dan sesudahnya); pairing ulang penuh
-  tidak dijalankan karena menghapus `data/`.
+  ada dialog Trust saat replug, `04:23Z` dan sesudahnya). Re-pair penuh lewat
+  Settings `Ya, Re-pair` pada `05:45:05Z` memang memunculkan Trust lagi karena
+  pairing lama dihapus bersama `data/`; pengguna menekan Trust + passcode,
+  wizard 3 langkah selesai, dan stream USB kembali aktif (§17).
 - Live pada salinan bersih `target/fresh-check` (PID 3408, tanpa `data/` lama):
   pengguna menyelesaikan wizard penuh. iPhone muncul otomatis di langkah 1,
   petunjuk Developer Mode tidak tampil saat aktif, semua perangkat Tailscale
@@ -305,8 +352,8 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `iPhone15,5`, `widi-iphone.parore-bushi.ts.net` / `100.83.41.24`; log
   `media stream up` 07:46:22Z. Log selama auto-scan pra-pairing mencatat
   `DeveloperModeStatus tidak terbaca: this request was prohibited` (sesi
-  lockdown belum ada sebelum pairing); wizard tetap selesai. Bukti ini berasal
-  dari wizard multi-field lama; single-field baru terverifikasi offline.
+  lockdown belum ada sebelum pairing); wizard tetap selesai. Wizard single-
+  field baru juga terverifikasi fisik saat re-pair penuh 2027-01-02 (§17).
 
 ### 8. UI transparan, kontrol window, rail gating, dan modal
 - **Backdrop transparan & kontrol window.** Hanya layar iPhone dan tombol
@@ -389,8 +436,9 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `04:28:21Z` menutup konfirmasi dan sheet Settings tetap terbuka. Sebelumnya
   dari modal kabel, klik `Re-pair` `04:26:24Z` memunculkan konfirmasi
   `Re-pair lewat kabel?` dengan `Ya, Re-pair`/`Batal`; `Batal` `04:26:39Z`
-  kembali ke modal kabel. Tombol `Ya, Re-pair` (wipe `data/`) tidak ditekan
-  secara fisik; jalurnya diverifikasi unit test. Lalu dengan Settings terbuka,
+  kembali ke modal kabel. Tombol `Ya, Re-pair` dari modal kabel belum ditekan
+  fisik; jalur modal kabel memakai command wipe/repair yang sama dengan
+  Settings yang sudah terbukti fisik (§17) dan dicakup unit test. Lalu dengan Settings terbuka,
   kabel USB dicabut `04:29:13Z` (`video udp recv berhenti: adapter closed`) dan
   sesi fallback ke Wi-Fi lokal (`media stream up 04:29:14.771Z`); setelah kabel
   dicolok kembali, Settings otomatis tertutup dan modal kabel
@@ -459,8 +507,8 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   frame hasil decode/rotate (`scaled_dims`, round-half-up) sebelum diserahkan ke
   UI; perangkat tetap meng-encode resolusi native. Test `scaled_dims_cap_longest_side_at_720p`,
   `no_downscale_keeps_native_size_for_small_frames`,
-  `downscale_fits_max_side_and_packs_rgba`. Validasi beban GPU/CPU nyata
-  menunggu iPhone.
+  `downscale_fits_max_side_and_packs_rgba`. Pengukuran beban GPU/CPU
+  kuantitatif dan validasi model selain iPhone 15 belum dijalankan.
 
 ### 11. Drag-in file Windows -> iPhone (domain Temporary iFluent)
 - Win32 `DragAcceptFiles` + `WM_DROPFILES` di `src/ui/mod.rs` membaca path
@@ -531,16 +579,20 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `directory_requests_set_mode_and_mobile_attributes`,
   `directory_repair_detects_missing_mode_and_root_ownership`,
   `upload_error_event_and_notice_show_one_banner`.
-- **Bukti fisik upload 2027-01-02** (`target/acceptance-20270102`, binary
-  SHA-256 `A9276AFD...3545A3E`, log `data/logs/ifluent-remote.log`):
+- **Bukti fisik upload 2027-01-02**: sesi acceptance sebelumnya (binary
+  SHA-256 `A9276AFD...3545A3E`, log `data/logs/ifluent-remote.log`) mencatat
   upload 86 B inline (`unggah dimulai/selesai: 1 file, 86 B`) dan 65.536 B
   streaming (`unggah selesai: 1 file, 65536 B`) berhasil ke
   `Temporary/iFluent`; kartu `Terkirim ke iFluent 86 B · selesai` dan satu
-  banner sukses iOS-style terlihat di screenshot
-  `%LOCALAPPDATA%\Temp\opencode\ifluent-upload-clean-20270102.png`. Sesi
+  banner sukses iOS-style terlihat saat inspeksi. Sesi acceptance final
+  (`target/acceptance-20270102`, binary SHA-256
+  `DEBFDE3B...935F61`) mencatat
+  `unggah dimulai/selesai: 1 file, 65536 B ke Temporary/iFluent` pada
+  `05:43:10Z`, yang dikonfirmasi pengguna sebagai drag sengaja. Sesi
   acceptance lama ditutup benar lewat `WM_CLOSE` (`engine requested exit` ->
-  `UI loop ended`). Catatan: domain `Temporary` CoreDevice tetap tidak tampil
-  di Files "On My iPhone" (root `/private/var/tmp/com.apple.CoreDevice`).
+  `UI loop ended`); screenshot sementara dihapus setelah inspeksi. Catatan:
+  domain `Temporary` CoreDevice tetap tidak tampil di Files "On My iPhone"
+  (root `/private/var/tmp/com.apple.CoreDevice`).
 
 ### 12. Auto-install dependensi saat launch
 - `src/deps.rs`: `Prereq { AppleUsbmux, Tailscale }`. `usbmux_ready()` mengecek
@@ -582,8 +634,17 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `input::parse_key`, sehingga chord seperti Win+`;`, Win+Shift+`=`, atau
   numpad `-` dikirim sebagai HID usage nyata, bukan diabaikan/dianggap hex.
 - Test `input::tests::shortcut_keys_and_modifiers_map_to_hid_usages` dan
-  `ui::tests::shortcut_punctuation_and_numpad_map_to_real_hid_usages`; validasi
-  di iPhone (Cmd+A/C/V dan punctuation di text field) menunggu perangkat.
+  `ui::tests::shortcut_punctuation_and_numpad_map_to_real_hid_usages`.
+- Bukti fisik 2027-01-02 (Notes iPhone terbuka, acceptance
+  `target/acceptance-20270102`, binary SHA-256 `DEBFDE3B...935F61`): teks
+  `alpha` diketik lewat HID; `Enter` membuat baris kedua; `Ctrl+V` menempel
+  `alpha` di baris kedua; `Ctrl+Z` undo paste; `Ctrl+A` memilih teks;
+  `Ctrl+C` menyalinnya ke clipboard PC (`clipboard_matches_alpha=True`,
+  panjang 5). Modifier live disuntikkan sementara lewat `AttachThreadInput` +
+  `SetKeyboardState` (Ctrl + high-bit `0xA2`), event tombol dikirim lewat
+  `PostMessageW`, lalu keyboard state dipulihkan dan thread di-detach di
+  `finally`. Mapping punctuation/numpad tetap dicakup unit test; chord utama
+  Ctrl+A/C/V/Z dan Enter/End/teks terbukti di perangkat.
 
 ### 14. Prioritas koneksi: USB -> Wi-Fi lokal -> Tailscale
 - `connect_plan(usb_attached, tailscale_configured)`: bila device terpasang
@@ -620,6 +681,12 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `disconnect_emits_cable_gone_and_retains_presence`,
   `cable_choice_requires_an_open_modal_and_closed_wizard`,
   `wizard_open_suppresses_cable_poll_and_wizard_close_rearms`.
+- Bukti fisik 2027-01-02: setelah re-pair dengan kabel USB tercolok, Settings
+  menunjukkan `Koneksi: Kabel` dan log mencatat
+  `Wi-Fi lockdown & Remote Pairing siap lewat USB`; saat kabel dicabut sesi
+  fallback ke Wi-Fi lokal (`media stream up` 04:29:14Z, §8). Transfer file
+  lewat Wi-Fi lokal/Tailscale belum diuji fisik; upload yang terbukti memakai
+  USB (§11).
 
 ### 15. Audio forwarding ke PC (AAC-ELD + WASAPI)
 - Sumber protokol: `pymobiledevice3/remote/core_device/{aac_eld.py,audio_player.py,
@@ -650,9 +717,14 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - Test offline: decode/queue/ASC dan RTP payload,
   `audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly`,
   `app::tests::audio_ready_matches_generation_and_epoch_only`, dan
-  `app::tests::audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`;
-  playback nyata, kompatibilitas AU AAC-ELD iPhone, dan WASAPI init belum diuji
-  di perangkat.
+  `app::tests::audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`.
+- Bukti fisik 2027-01-02: audio iPhone terdengar di PC setelah startup/resume
+  automation (pengguna mengonfirmasi `Semua terkonfirmasi` untuk audio,
+  brightness, dan volume), dan berhenti saat iPhone terkunci setelah close
+  `WM_CLOSE` maupun force-close terkontrol `WM_ENDSESSION` (pengguna
+  mengonfirmasi `Terkunci, audio berhenti`). Live acceptance memakai USB;
+  audio lewat Wi-Fi lokal/Tailscale dan pengukuran latency/drift belum diuji
+  terpisah secara fisik.
 
 ### 16. Startup automation dan stop prosedur (lock + unkeep-awake)
 - **Auto start saat aplikasi dibuka.** `on_ready()` (setelah `init_state`)
@@ -717,9 +789,19 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - Live 2027-01-02: unlock dari PC; lock manual lewat rail; resume setelah
   idle timeout berhasil auto-unlock dari layar mati ke home screen
   (`ifluent-idle-resumed-unlocked-20270102.png`, log `media stream up`
-  02:58:31Z setelah Lock 02:57:06Z). Gating audio setelah startup/resume,
-  validasi startup automation brightness/volume/audio, dan lock otomatis saat
-  close/disconnect/force-close tetap menunggu perangkat.
+  02:58:31Z setelah Lock 02:57:06Z). Relaunch acceptance tanpa interaksi
+  otomatis connect, auto-unlock ke home screen, dan menjalankan startup setup
+  (brightness/volume floor + audio forward); pengguna mengonfirmasi
+  `Semua terkonfirmasi`. `WM_CLOSE` ke PID 27012/hwnd 13962384 pada
+  `05:42:02Z` selesai 0,47 s dengan log `window close requested` ->
+  `engine requested exit` -> `UI loop ended, exiting`; pengguna mengonfirmasi
+  iPhone terkunci dan audio berhenti. Force-close terkontrol: relaunch
+  PID 11408/hwnd 29428788 auto-connect/unlock (`media stream up`
+  `05:42:46Z`), `WM_QUERYENDSESSION` mengembalikan 1, `WM_ENDSESSION` wparam=1
+  pada `05:43:13Z` selesai 0,37 s dengan urutan stop yang sama; pengguna
+  mengonfirmasi iPhone terkunci dan audio berhenti. Jalur
+  `Command::Disconnect` berbagi teardown yang sama dan diuji unit test;
+  disconnect manual murni tanpa exit belum diuji fisik terpisah.
 
 ### 17. Re-pair menghapus `data/` dan mengulang wizard
 - Modal kabel saat device terpasang menawarkan `"Lanjut via kabel"`
@@ -744,8 +826,20 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   kabel; Settings `Re-pair` membuka konfirmasi `Re-pair iPhone?`
   (`Ya, Re-pair`/`Batal`), `Batal` mempertahankan sheet Settings. `Lanjut via
   kabel` menyambung ulang USB (`media stream up` + Wi-Fi lockdown siap lewat
-  USB). `Ya, Re-pair` tidak ditekan di perangkat karena menghapus `data/`;
-  jalur wipe + wizard ulang diverifikasi test Engine/UI.
+  USB). Lalu dari Settings, `Ya, Re-pair` ditekan pada `05:45:05Z`: log
+  mencatat `data pairing dihapus; wizard dimulai ulang`, `secrets.enc` lama
+  hilang, `key.bin`/`settings.json` dibuat ulang dengan `host_id` baru
+  `4F3C12BC-E955-4F0C-BCC5-8D793330CD7D`, dan `data/tools/tailscale.exe`
+  terekstrak ulang otomatis. Wizard 3 langkah dijalankan fisik: `Pair iPhone`
+  -> `Menunggu Trust` -> pengguna menekan Trust + passcode (`lockdown pair
+  diterima` `05:45:57Z`) -> Developer Mode/DDI siap -> pilih Tailscale
+  `widi-iphone` -> isi PIN/password langsung di field aplikasi + `Selesai` ->
+  `media stream up` `05:47:14Z` dan `Wi-Fi lockdown & Remote Pairing siap
+  lewat USB` `05:47:15Z` dengan home screen unlocked. Settings pasca-repair
+  menunjukkan `Koneksi: Kabel` dan `PIN / Password` 6 titik. Screenshot
+  sementara dihapus setelah inspeksi. `Ya, Re-pair` dari modal kabel belum
+  ditekan fisik, tetapi memakai command wipe/repair yang sama dan dicakup
+  test Engine/UI.
 
 ### 18. Wizard iOS 27-style glass header dan in-screen alerts
 - `src/ui/wizard.rs` (commit `ff4ca6e`): tiap langkah punya `step_header`
@@ -764,8 +858,12 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `alerts_dedupe_notice_and_toast_with_same_message`,
   `alerts_are_newest_first_and_capped`, `alert_kinds_follow_notice_severity`,
   `render::tests::notifications_render_inside_the_phone_stage`.
-- Preview render offline disimpan di `%TEMP%\ifluent-alert-main.png` dan
-  `%TEMP%\ifluent-alert-wizard.png`. Tampilan di perangkat nyata belum dicek.
+- Bukti fisik 2027-01-02: setelah wipe re-pair, banner iOS-style in-screen
+  `iFluent Remote / Data pairing dihapus. Jalankan wizard ulang lewat USB.`
+  tampil di atas wizard; banner sukses upload `Terkirim ke iFluent
+  86 B · selesai` juga tampil di sesi acceptance sebelumnya. Screenshot
+  sementara dihapus setelah inspeksi; dedupe/limit/severity tetap dicakup
+  unit test.
 
 ### 19. Audit race: pairing, re-pair, koneksi, upload, clipboard, HID, cable, UI
 Prinsip: engine loop tetap single-task, tetapi semua task spawned (connect,
@@ -1084,17 +1182,22 @@ sebagai event baru.
   `closed_cancel_channel_aborts_pause_instead_of_returning_early`;
   `audio.rs`: `audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly`;
   `deps.rs`: `failure_notice_is_silent_when_ready_and_names_every_failed_prereq`.
-- **Batasan audit.** Semua race di atas ditutup di batas event/state engine dan
-  diuji offline; lihat bagian 20 untuk bukti uji interaktif terbatas pada
-  iPhone fisik dengan data terpisah (`target/interactive-test`), sementara alur
-  modal kabel, Trust prompt, dan pengujian visual lengkap tetap memerlukan
-  validasi fisik.
+- **Cakupan bukti.** Semua race di atas ditutup di batas event/state engine dan
+  diuji offline; bukti fisik 2027-01-02 pada `target/acceptance-20270102`
+  mencakup modal kabel/confirm, Trust saat re-pair setelah wipe, reconnect
+  tanpa Trust ulang saat replug biasa, wizard penuh, upload, shortcut chord,
+  alert in-screen, dan stop/lock (§8, §11, §13, §15-§18). Pengukuran beban,
+  varian model, dan jalur jaringan yang belum diuji fisik tetap tercantum di
+  bagian batas platform.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **320 passed, 0 failed** (320 test
+- `cargo test --release` pada tree ini: **331 passed, 0 failed** (331 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
-  cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
+  cancel, Tailscale scan cancel, status backend Tailscale belum login/`Peer:
+  null`/pesan spesifik, preflight `ensure_ready`, teardown grace/abort CLI
+  Tailscale, hint + IP manual wizard saat logout dan pemulihan auto-scan,
+  config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
   batas baca clipboard, teks host 64 MB, pembersihan folder staging clipboard
@@ -1109,12 +1212,15 @@ sebagai event baru.
   `Connected(Box<Hid>)` agar tidak memicu `large_enum_variant`).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
-  **70.181.888 byte**, SHA-256
-  `DEBFDE3BEA64A0CB83E8734AC2B4B6F9BA908187DFD50C45BE61457EF9935F61`
-  (2027-01-02, setelah hardening HID/audio/deps/DPI). Binary yang sama
-  disalin ke `target\acceptance-20270102\ifluent-remote.exe` untuk uji fisik
-  acceptance: 70.181.888 byte, SHA-256
-  `DEBFDE3BEA64A0CB83E8734AC2B4B6F9BA908187DFD50C45BE61457EF9935F61`.
+  **70.166.016 byte**, SHA-256
+  `A0F11C3101A3290C3539C026881A925A7425D0371AF4B8C0D4CBFE8FDCAC8AB8`
+  (2027-01-02, setelah hardening Tailscale belum-login/preflight/teardown).
+  Binary yang sama disalin ke
+  `target\acceptance-20270102\ifluent-remote.exe`: 70.166.016 byte, SHA-256
+  `A0F11C3101A3290C3539C026881A925A7425D0371AF4B8C0D4CBFE8FDCAC8AB8`.
+  Bukti fisik di §8-§19 diambil dengan binary acceptance sebelumnya
+  (`DEBFDE3B...935F61`); binary baru ini belum menjalani uji fisik, termasuk
+  logout Tailscale yang menunggu izin pengguna.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -1153,8 +1259,15 @@ sebagai event baru.
   `ifluent-interactive3.png`. Setelah sesi, `target/interactive-test/data`
   berada di state wizard segar (key/settings baru), proses uji sudah keluar;
   `target/release/data/` tetap data live. Bukti ini terbatas pada pairing USB,
-  reconnect Wi-Fi, wipe re-pair, dan close bersih; pengujian fisik lain yang
-  belum tercakup daftar di bawah tetap terbuka.
+  reconnect Wi-Fi, wipe re-pair, dan close bersih.
+- **Sesi acceptance final 2027-01-02** (`target/acceptance-20270102`, binary
+  SHA-256 `DEBFDE3B...935F61`, data acceptance terpisah; data live
+  `target/release/data/` tidak disentuh): startup automation + audio forward,
+  `WM_CLOSE` lock, `WM_ENDSESSION` force-close lock, upload drag 65.536 B,
+  shortcut chord di Notes, re-pair penuh lewat Settings + wizard fisik,
+  alert in-screen, dan Settings pasca-repair (`Koneksi: Kabel`, kredensial
+  6 titik) tercatat di log `data/logs/ifluent-remote.log` dan dikonfirmasi
+  pengguna (§11, §13, §15-§18).
 
 ### 21. Hardening kondisi salah pakai dan pemulihan file rusak
 - **Pemulihan data rusak (PC).** Kerusakan file state tidak lagi membuat
@@ -1347,7 +1460,10 @@ sebagai event baru.
   `unlock_secret_validation_accepts_empty_pin_and_password`, dan
   `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`.
 - Semua hardening di atas diverifikasi offline (unit test, clippy, build);
-  validasi fisik iPhone untuk upload/shutdown/lock tetap menunggu perangkat.
+  bukti fisik 2027-01-02 mencakup upload drag-in, lock + audio stop saat
+  `WM_CLOSE`/`WM_ENDSESSION`, re-pair `Ya` + wizard penuh, alert in-screen,
+  dan shortcut chord (§11, §13, §15-§18). Sisa yang belum tervalidasi fisik
+  tercantum di bagian batas platform di bawah.
 
 ## Batas platform yang tersisa dan yang belum tervalidasi fisik
 
@@ -1386,29 +1502,38 @@ sebagai event baru.
   IPv6 link-local `Widew-2.local`; `wifi_ip` IPv4 belum tersimpan pada sesi itu.
 - **Audio forwarding**: decode AAC-ELD + WASAPI + RTP audio dan gating lazy
   `AudioGate` (baru aktif setelah `Startup`/`ResumeUnlock` sukses) terverifikasi
-  offline lewat unit test/clippy/build; playback nyata di speaker PC dan
-  latency/drift vs video belum diuji di perangkat.
+  offline lewat unit test/clippy/build. Bukti fisik 2027-01-02: audio iPhone
+  terdengar di PC setelah startup/resume automation dan berhenti saat terkunci
+  setelah close/force-close (§15). Audio live memakai USB; audio lewat Wi-Fi
+  lokal/Tailscale dan pengukuran latency/drift vs video belum diuji fisik
+  terpisah.
 - **Startup automation (unlock, brightness/volume terendah)**: brightness/volume
-  hanya lewat tombol Consumer HID berulang (16x), bukan set absolut; butuh
-  iPhone untuk memastikan level terendah dan tidak mengganggu fokus/Siri.
-  Resume auto-unlock sudah terverifikasi fisik 2027-01-02 (§16); level
-  brightness/volume, gating audio nyata, dan retry automation saat Indigo
-  sempat gagal belum diuji di perangkat.
+  hanya lewat tombol Consumer HID berulang (16x), bukan set absolut. Resume
+  auto-unlock, relaunch auto-connect + auto-unlock ke home screen, brightness/
+  volume floor, dan audio forward sudah terverifikasi fisik 2027-01-02 (§15,
+  §16). Retry automation saat Indigo sempat gagal belum diuji fisik.
 - **Stop/lock saat close/force-close**: `CLOSE_GRACE` 15 s, prioritas Lock
-  `lock_tx`, pembatalan `cancel`, dan timeout keep-awake sudah dihitung serta
-  diuji offline; bukti Lock benar-benar sampai ke iPhone saat close atau
-  force-close belum diulang di perangkat.
+  `lock_tx`, pembatalan `cancel`, dan timeout keep-awake diuji offline.
+  Bukti fisik 2027-01-02: `WM_CLOSE` (keluar 0,47 s) dan `WM_ENDSESSION`
+  force-close terkontrol (keluar 0,37 s) membuat iPhone terkunci dan audio
+  berhenti (§16). Jalur `Command::Disconnect` berbagi teardown yang sama dan
+  diuji unit test; disconnect manual murni tanpa exit belum diuji fisik
+  terpisah.
 - **Upload FileService**: upload inline 86 B dan streaming 65.536 B, kartu
   progres, dan satu banner sukses sudah terbukti di iPhone fisik (2027-01-02,
   `target/acceptance-20270102`); cancel dan file mendekati 1 GiB belum diuji
   di perangkat. Folder `iFluent` CoreDevice tetap di domain `Temporary` yang
   tidak terlihat di Files tanpa companion FileProvider.
 - **Re-pair di modal kabel/Settings**: modal konfirmasi yes/no fisik di kedua
-  entry point sudah diverifikasi (`Batal` kembali ke asal; `Ya` tidak ditekan
-  karena wipe `data/`), Settings otomatis tertutup saat modal kabel muncul,
-  unplug USB fallback ke Wi-Fi lokal, replug mendeteksi kabel dan `Lanjut via
-  kabel` menyambung USB, serta tidak ada dialog Trust baru saat replug
-  (`23ddd89`). Jalur hapus `data/` + wizard ulang tetap diverifikasi lewat test
+  entry point sudah diverifikasi (`Batal` kembali ke asal). `Ya, Re-pair` dari
+  Settings sudah dijalankan penuh 2027-01-02: `data/` dihapus, `secrets.enc`
+  lama hilang, `key.bin`/`settings.json` dan `host_id` baru dibuat, wizard
+  3 langkah fisik selesai termasuk Trust ulang + passcode, lalu stream USB
+  kembali `up` dengan `Koneksi: Kabel` (§17). Settings otomatis tertutup saat
+  modal kabel muncul, unplug USB fallback ke Wi-Fi lokal, replug mendeteksi
+  kabel dan `Lanjut via kabel` menyambung USB, serta tidak ada dialog Trust
+  baru saat replug biasa (`23ddd89`). `Ya, Re-pair` dari modal kabel belum
+  ditekan fisik, tetapi memakai command wipe/repair yang sama dan dicakup test
   Engine/UI.
 - **Dependensi sistem**: `winget` harus tersedia; instalasi driver Apple dan
   Tailscale bisa meminta UAC/administrator. Kegagalan sekarang muncul sebagai
@@ -1416,21 +1541,26 @@ sebagai event baru.
   progress dialog saat instalasi masih berjalan. `tailscale.exe` child tidak
   difilter di Process Monitor; prompt UAC nyata dan kegagalan dependensi belum
   diuji di mesin bersih.
-- **Validasi fisik item milestone baru**: timeout frame-still, resume
-  auto-unlock, clipboard always-active Device -> PC teks, rail top-align/gap
-  setengah/urutan x sebelum -, stage corner tanpa blackbar, gating rail saat
-  Settings terbuka/stream berhenti/modal kabel, modal konfirmasi Re-pair di
-  Settings dan modal kabel (plus Batal), Settings tertutup otomatis saat prompt
-  kabel tampil, fallback Wi-Fi saat unplug dan reconnect USB via `Lanjut via
-  kabel`, serta tidak adanya dialog Trust ulang saat replug sudah terbukti di
-  iPhone fisik 2027-01-02 (§5, §6, §8, §16, §17). Perubahan CTA
-  Selesai->Simpan dan refit `WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE` sudah
-  diverifikasi live pada acceptance 2027-01-02 (§8). Yang belum dijalankan
-  fisik: shortcut chord punctuation, alert in-screen (selain banner upload),
-  drag resize/aspect-lock interaktif,
-  `WM_DPICHANGED` live, gating audio
-  setelah startup/resume, startup brightness/volume/audio, lock saat
-  close/force-close, re-pair `Ya` (wipe data + wizard ulang), notice kegagalan
-  dependensi, geometri device model lain (17/18/duo/iPad), dan performa 720p.
+- **Validasi fisik item milestone baru**: bukti fisik 2027-01-02 pada
+  `target/acceptance-20270102` (data terpisah) mencakup timeout frame-still,
+  resume/startup auto-unlock, brightness/volume floor, audio forward, upload
+  drag-in 86 B + 65.536 B, clipboard always-active Device -> PC teks, rail
+  top-align/gap setengah/urutan x sebelum -, stage corner tanpa blackbar,
+  gating rail saat Settings terbuka/stream berhenti/modal kabel, modal
+  konfirmasi Re-pair di Settings dan modal kabel (`Batal`), Settings tertutup
+  otomatis saat prompt kabel tampil, fallback Wi-Fi saat unplug dan reconnect
+  USB via `Lanjut via kabel`, tidak adanya dialog Trust ulang saat replug
+  biasa, CTA `Selesai`->`Simpan`, refit
+  `WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE`, shortcut chord
+  Ctrl+A/C/V/Z + Enter/End/teks di Notes, close/`WM_CLOSE` dan force-close
+  `WM_ENDSESSION` lock + audio stop, re-pair `Ya` + wizard 3 langkah + Trust
+  ulang + `Koneksi: Kabel`, alert in-screen, dan field kredensial tunggal
+  6 titik pasca-repair (§5, §6, §8, §11, §13, §15-§18). Yang belum dijalankan
+  fisik: drag resize/aspect-lock interaktif, `WM_DPICHANGED` live, shortcut
+  punctuation/numpad selain chord utama, disconnect manual murni tanpa exit,
+  audio/transfer file lewat Wi-Fi lokal atau Tailscale, cancel upload, file
+  mendekati 1 GiB, retry automation saat Indigo gagal sementara, notice
+  kegagalan dependensi/UAC di mesin bersih, geometri model selain iPhone15,5
+  (17/18/duo/iPad), pengukuran latency/drift audio, dan performa 720p.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.

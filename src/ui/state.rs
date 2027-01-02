@@ -235,7 +235,6 @@ pub struct UiState {
     pub ts_touched: bool,
     pub ts_ip: String,
     pub ts_hint: String,
-    pub ts_force_extras: bool,
     pub ts_scan_pending: bool,
     pub next_ts_scan: Option<Instant>,
     pub ts_error: Option<String>,
@@ -327,7 +326,6 @@ impl Default for UiState {
             ts_touched: false,
             ts_ip: String::new(),
             ts_hint: "Memindai Tailscale di komputer ini…".into(),
-            ts_force_extras: true,
             ts_scan_pending: false,
             next_ts_scan: None,
             ts_error: None,
@@ -720,7 +718,6 @@ impl UiState {
 
     pub fn refresh_tailscale(&mut self, now: Instant) -> Vec<Command> {
         self.ts_hint = "Memindai Tailscale di komputer ini…".into();
-        self.ts_force_extras = true;
         self.ts_scan_pending = true;
         self.next_ts_scan = Some(now + Duration::from_millis(TAILSCALE_SCAN_INTERVAL_MS));
         vec![Command::ListTailscale]
@@ -1461,9 +1458,9 @@ impl UiState {
                     }
                 }
                 if self.selected_ts.is_none() && !current_ip.is_empty() {
-                    self.preselect_tailscale();
+                    self.apply_tailscale_selection();
                 }
-                if self.selected_ts.is_none() && !self.ts_touched {
+                if self.selected_ts.is_none() && !self.ts_touched && current_ip.is_empty() {
                     let saved = if !self.settings.tailscale_ip.is_empty() {
                         self.ts_devices
                             .iter()
@@ -1476,6 +1473,7 @@ impl UiState {
                     if let Some(p) = pick {
                         self.selected_ts = Some(p.key());
                         self.ts_ip = p.ip.clone();
+                        self.ts_error = None;
                     }
                 }
                 self.ts_hint = if !self.ts_devices.is_empty() {
@@ -1483,7 +1481,6 @@ impl UiState {
                 } else {
                     "Tidak ada perangkat Tailscale ditemukan. Boleh dilewati atau isi IP manual.".into()
                 };
-                self.ts_force_extras = false;
             }
             "tailscale_error" => {
                 if !self.wizard_event_is_current(ev) {
@@ -1499,7 +1496,6 @@ impl UiState {
                     msg.to_string()
                 };
                 self.ts_hint = format!("{msg} Boleh dilewati atau isi IP manual.");
-                self.ts_force_extras = true;
             }
             "wizard_error" => {
                 if !self.wizard_event_is_current(ev) {
@@ -3507,6 +3503,60 @@ mod tests {
         assert!(s.selected_ts.is_none());
         assert!(s.ts_devices.is_empty());
         assert_eq!(s.ts_ip, "100.64.0.77");
+    }
+
+    #[test]
+    fn tailscale_error_allows_skip_manual_ip_and_recovers_on_next_scan() {
+        let now = Instant::now();
+        let mut s = UiState {
+            wizard_open: true,
+            wizard_step: 3,
+            ..Default::default()
+        };
+        let cmds = s.refresh_tailscale(now);
+        assert!(cmds.iter().any(|c| matches!(c, Command::ListTailscale)));
+        assert!(s.ts_scan_pending);
+
+        s.on_engine_event(
+            "tailscale_error",
+            &json!({"message":"Tailscale di PC ini belum login (NeedsLogin). Buka aplikasi Tailscale."}),
+            now,
+        );
+        assert!(!s.ts_scan_pending);
+        assert!(s.ts_devices.is_empty());
+        assert!(s.ts_hint.contains("NeedsLogin"), "{}", s.ts_hint);
+        assert!(s.ts_hint.contains("dilewati"), "{}", s.ts_hint);
+        // Skipping Tailscale is valid: empty selection still finishes.
+        assert_eq!(s.ts_selection(), (String::new(), String::new(), String::new()));
+
+        // User can enter a manual IP even while Tailscale is logged out.
+        s.ts_ip = "100.64.0.77".into();
+        s.ts_ip_edited();
+        assert_eq!(
+            s.ts_selection(),
+            (String::new(), String::new(), "100.64.0.77".to_string())
+        );
+
+        // The 6-second poll stays armed and recovers once Tailscale logs in.
+        let later = now + Duration::from_millis(TAILSCALE_SCAN_INTERVAL_MS);
+        let cmds = s.poll_scans(later);
+        assert!(cmds.iter().any(|c| matches!(c, Command::ListTailscale)));
+        assert!(s.ts_scan_pending);
+        s.on_engine_event(
+            "tailscale_list",
+            &json!({"devices":[{"hostname":"iphone","dns_name":"iphone.tail.ts.net","ip":"100.64.0.2"}]}),
+            later,
+        );
+        assert!(!s.ts_scan_pending);
+        assert_eq!(s.ts_devices.len(), 1);
+        // A manual IP is never overwritten by an unrelated discovered peer.
+        assert!(s.selected_ts.is_none());
+        assert_eq!(s.ts_ip, "100.64.0.77");
+        assert_eq!(
+            s.ts_selection(),
+            (String::new(), String::new(), "100.64.0.77".to_string())
+        );
+        assert!(s.ts_hint.contains("IP manual"));
     }
 
     #[test]

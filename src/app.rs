@@ -44,6 +44,9 @@ const HID_KEEP_AWAKE_RETRY: Duration = Duration::from_secs(5);
 /// After this many failed Indigo connects for startup/resume automation, tell
 /// the user once that the automation is still retrying in the background.
 const HID_AUTOMATION_NOTICE_AFTER: u32 = 3;
+/// How long a cancelled connect task may take to kill and reap a Tailscale
+/// status CLI child before the task is aborted outright.
+const CONNECT_CLI_STOP_GRACE: Duration = Duration::from_millis(400);
 
 /// Deadline of the temporary screen keep-awake window. Only an in-flight
 /// clipboard transfer extends it; it expires on its own if the transfer task
@@ -672,6 +675,13 @@ pub struct Engine {
     /// Cancel flag owned by the in-flight connect task. Replaced on every
     /// attempt, set on disconnect/wipe/re-pair.
     connect_cancel: Arc<AtomicBool>,
+    /// Watch cancellation for the Tailscale status preflight inside the
+    /// in-flight connect task, so its CLI child is killed and reaped before a
+    /// re-pair wipe deletes `data/tools/`.
+    connect_cli_cancel: Option<watch::Sender<bool>>,
+    /// True while that Tailscale status preflight is running; only then does
+    /// cancelling a connect wait briefly for the task instead of aborting it.
+    connect_cli_running: Arc<AtomicBool>,
     /// Bumped for every USB scan; older USB results are dropped so a slow scan
     /// cannot overwrite a newer list or repopulate a wiped UI. Independent
     /// from the Tailscale epoch so one list's scan never drops the other's
@@ -773,6 +783,8 @@ impl Engine {
             session_generation: 0,
             connect_epoch: 0,
             connect_cancel: Arc::new(AtomicBool::new(false)),
+            connect_cli_cancel: None,
+            connect_cli_running: Arc::new(AtomicBool::new(false)),
             usb_scan_epoch: 0,
             ts_scan_epoch: 0,
             ts_scan_cancel: None,
@@ -905,11 +917,7 @@ impl Engine {
             }
         }
         let state = std::mem::replace(&mut self.state, State::Idle);
-        match state {
-            State::Connecting { task } => task.abort(),
-            State::Active(active) => teardown(*active).await,
-            State::Idle => {}
-        }
+        self.teardown_state(state).await;
         self.reconnect_at = None;
         self.invalidate_scan_epochs();
         self.stop_tailscale_scan().await;
@@ -1659,6 +1667,30 @@ impl Engine {
 
     // ---- connect / reconnect / teardown ----------------------------------
 
+    /// Stops the current `State`, giving a Tailscale status preflight in a
+    /// connecting task a short grace window to kill and reap its CLI child
+    /// before aborting, so a following wipe can delete `data/tools/` safely.
+    async fn teardown_state(&mut self, state: State) {
+        self.connect_cancel.store(true, Ordering::Relaxed);
+        if let Some(cancel) = self.connect_cli_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        match state {
+            State::Connecting { mut task } => {
+                let graceful = self.connect_cli_running.load(Ordering::Relaxed)
+                    && tokio::time::timeout(CONNECT_CLI_STOP_GRACE, &mut task)
+                        .await
+                        .is_ok();
+                if !graceful {
+                    task.abort();
+                }
+            }
+            State::Active(active) => teardown(*active).await,
+            State::Idle => {}
+        }
+        self.connect_cli_running = Arc::new(AtomicBool::new(false));
+    }
+
     /// Spawns one connect attempt and assigns `State::Connecting` before any
     /// status event can reach the UI. `UsbOnly` skips the USB presence probe
     /// and runs the USB tunnel directly (the cable prompt already proved it);
@@ -1670,11 +1702,19 @@ impl Engine {
         self.backoff_attempt = 0;
         self.connect_intent_epoch = self.connect_intent_epoch.wrapping_add(1);
         self.connect_cancel.store(true, Ordering::Relaxed);
+        if let Some(cancel) = self.connect_cli_cancel.take() {
+            let _ = cancel.send(true);
+        }
         self.connect_epoch = self.connect_epoch.wrapping_add(1);
         let epoch = self.connect_epoch;
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect_cancel = cancel.clone();
+        let (cli_cancel_tx, mut cli_cancel_rx) = watch::channel(false);
+        self.connect_cli_cancel = Some(cli_cancel_tx);
+        let cli_running = Arc::new(AtomicBool::new(false));
+        self.connect_cli_running = cli_running.clone();
         let ddi_root = self.config.paths().ddi.clone();
+        let tools_dir = ctx.config.paths().tools.clone();
         let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
             let cancelled = || cancel.load(Ordering::Relaxed);
@@ -1707,6 +1747,21 @@ impl Engine {
             for transport in plan {
                 if cancelled() {
                     return;
+                }
+                if transport == Transport::Tailscale {
+                    // Fail fast with the real reason (not logged in, stopped,
+                    // needs approval) instead of a generic TCP timeout.
+                    status("tailscale", "Memeriksa Tailscale di PC ini...".into());
+                    cli_running.store(true, Ordering::Relaxed);
+                    let ready = tailscale::ensure_ready(&tools_dir, &mut cli_cancel_rx).await;
+                    cli_running.store(false, Ordering::Relaxed);
+                    if cancelled() {
+                        return;
+                    }
+                    if let Err(message) = ready {
+                        failures.push((transport, ConnectError::transient(message)));
+                        continue;
+                    }
                 }
                 match transport {
                     Transport::Usb => status(
@@ -1888,11 +1943,7 @@ impl Engine {
         self.connect_cancel.store(true, Ordering::Relaxed);
         self.connect_epoch = self.connect_epoch.wrapping_add(1);
         let state = std::mem::replace(&mut self.state, State::Idle);
-        match state {
-            State::Connecting { task } => task.abort(),
-            State::Active(active) => teardown(*active).await,
-            State::Idle => {}
-        }
+        self.teardown_state(state).await;
         self.session_generation = self.session_generation.wrapping_add(1);
         self.drain_stale_events();
         if cable_was_open {
@@ -2859,11 +2910,7 @@ impl Engine {
                 let intent = self.connect_intent_epoch;
                 self.connect_cancel.store(true, Ordering::Relaxed);
                 let state = std::mem::replace(&mut self.state, State::Idle);
-                match state {
-                    State::Connecting { task } => task.abort(),
-                    State::Active(active) => teardown(*active).await,
-                    State::Idle => {}
-                }
+                self.teardown_state(state).await;
                 self.session_generation = self.session_generation.wrapping_add(1);
                 self.drain_stale_events();
                 let tailscale_ip = settings.tailscale_ip.parse().ok();
@@ -2936,11 +2983,7 @@ impl Engine {
         self.reconnect_at = None;
         self.backoff_attempt = 0;
         let state = std::mem::replace(&mut self.state, State::Idle);
-        match state {
-            State::Connecting { task } => task.abort(),
-            State::Active(active) => teardown(*active).await,
-            State::Idle => {}
-        }
+        self.teardown_state(state).await;
         self.session_generation = self.session_generation.wrapping_add(1);
         self.drain_stale_events();
         if cable_was_open {
@@ -2990,6 +3033,8 @@ impl Engine {
                 if epoch != self.connect_epoch || !matches!(self.state, State::Connecting { .. }) {
                     return;
                 }
+                self.connect_cli_cancel = None;
+                self.connect_cli_running = Arc::new(AtomicBool::new(false));
                 match result {
                     Ok(session) => {
                         self.reconnect_at = None;
@@ -5659,6 +5704,103 @@ mod tests {
         assert!(stopped.load(Ordering::SeqCst));
         assert!(engine.ts_scan_cancel.is_none());
         assert!(engine.ts_scan_task.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn wait_dropped(flag: &AtomicBool) {
+        for _ in 0..50 {
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_state_waits_for_tailscale_cli_cancel_to_reap_before_wiping() {
+        let dir = scratch("teardown-grace");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let reaped = Arc::new(AtomicBool::new(false));
+        let reaped_task = reaped.clone();
+        let task = tokio::spawn(async move {
+            let _ = cancel_rx.changed().await;
+            reaped_task.store(true, Ordering::SeqCst);
+        });
+        engine.connect_cli_cancel = Some(cancel_tx);
+        engine.connect_cli_running = Arc::new(AtomicBool::new(true));
+        engine.teardown_state(State::Connecting { task }).await;
+        assert!(reaped.load(Ordering::SeqCst));
+        assert!(engine.connect_cancel.load(Ordering::Relaxed));
+        assert!(engine.connect_cli_cancel.is_none());
+        assert!(!engine.connect_cli_running.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn teardown_state_aborts_connect_task_when_no_tailscale_cli_is_running() {
+        let dir = scratch("teardown-abort");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_task = dropped.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = DropFlag(dropped_task);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let _ = started_rx.await;
+        engine.connect_cli_cancel = Some(watch::channel(false).0);
+        engine.connect_cli_running = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        engine.teardown_state(State::Connecting { task }).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < CONNECT_CLI_STOP_GRACE / 2,
+            "no CLI child to reap; teardown waited {elapsed:?}"
+        );
+        wait_dropped(&dropped).await;
+        assert!(dropped.load(Ordering::SeqCst), "idle-CLI task must be aborted");
+        assert!(engine.connect_cli_cancel.is_none());
+        assert!(!engine.connect_cli_running.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn teardown_state_aborts_a_tailscale_cli_task_that_ignores_cancel_after_grace() {
+        let dir = scratch("teardown-grace-timeout");
+        let (mut engine, _events, _config, _vault) = engine_with_recording(&dir);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_task = dropped.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = DropFlag(dropped_task);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let _ = started_rx.await;
+        engine.connect_cli_cancel = Some(watch::channel(false).0);
+        engine.connect_cli_running = Arc::new(AtomicBool::new(true));
+        let started = Instant::now();
+        engine.teardown_state(State::Connecting { task }).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= CONNECT_CLI_STOP_GRACE - Duration::from_millis(25),
+            "must allow the grace window before aborting, waited {elapsed:?}"
+        );
+        assert!(elapsed < CONNECT_CLI_STOP_GRACE * 5, "teardown hung {elapsed:?}");
+        wait_dropped(&dropped).await;
+        assert!(dropped.load(Ordering::SeqCst), "stuck CLI task must be aborted");
+        assert!(engine.connect_cli_cancel.is_none());
+        assert!(!engine.connect_cli_running.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(dir);
     }
 
