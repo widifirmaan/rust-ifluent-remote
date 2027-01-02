@@ -18,9 +18,10 @@
 //! winget is launched elevated (`runas`) so Windows shows the UAC prompt; if
 //! the prompt is declined the install is retried every `UAC_RETRY_DELAY`
 //! until it is approved, the prerequisite becomes ready, or the app exits.
-//! Other failures (no winget, offline PC, winget non-zero exit) are logged and
-//! never block the app; the next launch retries automatically because
-//! detection is stateless.
+//! Other failures (no winget, offline PC, winget non-zero exit, or an install
+//! that finished while its service still failed to become ready) are logged,
+//! reported once as a warning notice in the UI, and never block the app; the
+//! next launch retries automatically because detection is stateless.
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -389,6 +390,7 @@ pub fn ensure_dependencies() -> Vec<String> {
                         "{} selesai dipasang tetapi layanan belum terdeteksi aktif; coba restart atau periksa layanan Windows.",
                         prereq.label()
                     );
+                    failed.push(prereq.label().to_string());
                 }
             }
             Err(message) => {
@@ -400,16 +402,52 @@ pub fn ensure_dependencies() -> Vec<String> {
     failed
 }
 
+/// User-facing warning for prerequisites that could not be made ready. The
+/// UI shows it once after startup so a PC without winget, an offline install
+/// failure, or a service that stayed inactive is not silently stuck.
+pub fn failure_notice(failed: &[String]) -> Option<String> {
+    if failed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Dependensi belum siap: {}. Pasang manual lalu buka ulang aplikasi.",
+        failed.join(", ")
+    ))
+}
+
 /// Starts the dependency check on a background thread so the first window
-/// appears immediately. Failures stay in the log; the app keeps running.
-pub fn spawn_auto_install() {
+/// appears immediately. When any prerequisite cannot be made ready, the
+/// callback runs on that worker thread with the failed labels; it must be
+/// thread-safe because it typically emits a UI notice.
+pub fn spawn_auto_install<F>(on_failed: F)
+where
+    F: FnOnce(Vec<String>) + Send + 'static,
+{
+    let callback = std::sync::Arc::new(std::sync::Mutex::new(Some(on_failed)));
+    let worker_callback = callback.clone();
     let spawned = std::thread::Builder::new()
         .name("ifluent-deps".into())
-        .spawn(|| {
-            let _ = ensure_dependencies();
+        .spawn(move || {
+            let failed = ensure_dependencies();
+            if !failed.is_empty() {
+                let callback = worker_callback
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(callback) = callback {
+                    callback(failed);
+                }
+            }
         });
     if let Err(e) = spawned {
         tracing::warn!("gagal memulai pemeriksaan dependensi: {e}");
+        let callback = callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(callback) = callback {
+            callback(vec!["pemeriksaan dependensi".to_string()]);
+        }
     }
 }
 
@@ -480,6 +518,19 @@ mod tests {
         ));
         assert_eq!(UAC_RETRY_DELAY, Duration::from_secs(2));
         assert_eq!(UAC_LOG_EVERY, 15);
+    }
+
+    #[test]
+    fn failure_notice_is_silent_when_ready_and_names_every_failed_prereq() {
+        assert_eq!(failure_notice(&[]), None);
+        let message = failure_notice(&[
+            "Apple Mobile Device Support".to_string(),
+            "Tailscale".to_string(),
+        ])
+        .expect("failed prerequisites must warn");
+        assert!(message.contains("Apple Mobile Device Support"));
+        assert!(message.contains("Tailscale"));
+        assert!(message.contains("Pasang manual"));
     }
 
     #[test]

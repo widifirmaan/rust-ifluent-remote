@@ -48,9 +48,6 @@ fn bootstrap() -> Result<(), String> {
     std::env::set_var("TMP", &paths.tmp);
     logging::init(&paths.log_file())?;
     tracing::info!("iFluent Remote starting from {}", paths.exe_dir.display());
-    // First-launch dependency bootstrap runs off the UI thread: winget installs
-    // Apple Mobile Device Support and Tailscale only when either is missing.
-    deps::spawn_auto_install();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

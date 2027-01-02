@@ -15,8 +15,43 @@ use idevice::core_device::hid::{
 use idevice::core_device::CoreDeviceServiceClient;
 use idevice::ReadWrite;
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::device::Session;
+
+/// Returned by cancellable HID operations when stop/teardown asked the worker
+/// to stop at the next safe boundary (never in the middle of a key/button).
+pub const HID_CANCELLED: &str = "Operasi HID dibatalkan.";
+
+fn check_cancel(cancel: &watch::Receiver<bool>) -> Result<(), String> {
+    if *cancel.borrow() {
+        Err(HID_CANCELLED.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Sleep that wakes immediately when teardown cancels the current HID job.
+/// Only used between complete HID reports, so cancelling never leaves a key
+/// or button held down.
+async fn pause(ms: u64, cancel: &mut watch::Receiver<bool>) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ok(()),
+            changed = cancel.changed() => {
+                match changed {
+                    Ok(()) => check_cancel(cancel)?,
+                    // A closed cancel channel means the worker handle is gone;
+                    // never treat it as an early successful pause.
+                    Err(_) => return Err(HID_CANCELLED.to_string()),
+                }
+            }
+        }
+    }
+}
 
 pub const DEVICE_INFO_SERVICE: &str = "com.apple.coredevice.deviceinfo";
 const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
@@ -422,9 +457,14 @@ impl Hid {
         result
     }
 
-    pub async fn type_text(&mut self, text: &str) -> Result<TypeReport, String> {
+    pub async fn type_text(
+        &mut self,
+        text: &str,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<TypeReport, String> {
         let mut report = TypeReport { typed: 0, skipped: 0 };
         for ch in text.chars() {
+            check_cancel(cancel)?;
             match ascii_to_usage(ch) {
                 Some((usage, shift)) => {
                     self.key(usage, shift).await?;
@@ -573,15 +613,23 @@ impl Hid {
     /// screen to raise the authentication sheet (agent-iphone `unlock.rs`),
     /// then type the password/PIN and Return without touching the screen.
     /// Media stream must already be active (HID auth gate).
-    pub async fn unlock(&mut self, secret: &str) -> Result<String, String> {
+    pub async fn unlock(
+        &mut self,
+        secret: &str,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        check_cancel(cancel)?;
         self.home_press(UNLOCK_WAKE_MS).await?;
-        tokio::time::sleep(std::time::Duration::from_millis(UNLOCK_WAKE_SETTLE_MS)).await;
+        pause(UNLOCK_WAKE_SETTLE_MS, cancel).await?;
+        check_cancel(cancel)?;
         self.home_press(UNLOCK_CLICK_MS).await?;
-        tokio::time::sleep(std::time::Duration::from_millis(UNLOCK_PROMPT_SETTLE_MS)).await;
+        pause(UNLOCK_PROMPT_SETTLE_MS, cancel).await?;
+        check_cancel(cancel)?;
         if secret.is_empty() {
             return Ok(String::new());
         }
-        self.type_text(secret).await?;
+        self.type_text(secret, cancel).await?;
+        check_cancel(cancel)?;
         self.key(KEY_RETURN, false).await?;
         Ok(String::new())
     }
@@ -592,10 +640,16 @@ impl Hid {
     /// setter, so the only documented way to reach the floor is repeated
     /// presses. iOS has 16 brightness steps; 16 bounded presses each is enough
     /// to saturate both levels regardless of the starting value. A press below
-    /// the floor is a no-op.
-    pub async fn startup_setup(&mut self, secret: &str) -> Result<(), String> {
-        self.unlock(secret).await?;
+    /// the floor is a no-op. Cancellation is checked between complete HID
+    /// reports so a stop request never leaves a button held down.
+    pub async fn startup_setup(
+        &mut self,
+        secret: &str,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        self.unlock(secret, cancel).await?;
         for id in startup_press_sequence() {
+            check_cancel(cancel)?;
             self.press_button(id).await?;
         }
         Ok(())
@@ -653,6 +707,38 @@ mod tests {
         assert_eq!(modifier_usage("shift"), Some(KEY_LEFT_SHIFT));
         assert_eq!(modifier_usage("option"), Some(KEY_LEFT_ALT));
         assert_eq!(modifier_usage("bogus"), None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_wakes_long_pauses_without_sending_anything() {
+        // Already-cancelled jobs fail before waiting.
+        let (already_tx, mut already_rx) = watch::channel(false);
+        already_tx.send(true).unwrap();
+        assert_eq!(
+            pause(60_000, &mut already_rx).await.unwrap_err(),
+            HID_CANCELLED
+        );
+        // With no cancellation the full pause would be far longer than the
+        // test deadline; cancelling wakes it immediately after the current
+        // complete HID report.
+        let (cancel_tx, mut rx) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = cancel_tx.send(true);
+        });
+        assert_eq!(pause(60_000, &mut rx).await.unwrap_err(), HID_CANCELLED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        wake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_cancel_channel_aborts_pause_instead_of_returning_early() {
+        let (cancel_tx, mut rx) = watch::channel(false);
+        drop(cancel_tx);
+        let started = std::time::Instant::now();
+        assert_eq!(pause(60_000, &mut rx).await.unwrap_err(), HID_CANCELLED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

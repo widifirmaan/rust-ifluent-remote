@@ -38,8 +38,12 @@ const HID_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const HID_STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HID_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const KEEP_AWAKE_PULSE: Duration = Duration::from_secs(12);
+const KEEP_AWAKE_PULSE_TIMEOUT: Duration = Duration::from_secs(1);
 const KEEP_AWAKE_HOLD: Duration = Duration::from_secs(30);
 const HID_KEEP_AWAKE_RETRY: Duration = Duration::from_secs(5);
+/// After this many failed Indigo connects for startup/resume automation, tell
+/// the user once that the automation is still retrying in the background.
+const HID_AUTOMATION_NOTICE_AFTER: u32 = 3;
 
 /// Deadline of the temporary screen keep-awake window. Only an in-flight
 /// clipboard transfer extends it; it expires on its own if the transfer task
@@ -198,6 +202,13 @@ enum Internal {
         generation: u64,
         kind: &'static str,
         message: String,
+    },
+    /// Startup automation or resume unlock completed successfully for a
+    /// specific media stream. Forwarding audio is unlocked only while the
+    /// session generation and audio epoch still match the live stream.
+    AudioReady {
+        generation: u64,
+        audio_epoch: u64,
     },
     /// Upload activity from the session generation that started it, routed
     /// through the engine loop so stale transfers cannot paint over the next
@@ -452,6 +463,20 @@ fn idle_timeout_expired(
     media_running && idle_seconds > 0 && now.duration_since(last_activity) >= Duration::from_secs(idle_seconds)
 }
 
+/// Audio forwarding only unlocks for the startup/resume attempt belonging to
+/// the live session and media stream; a completion queued before pause or
+/// reconnect carries an older generation/epoch and must be ignored.
+fn audio_ready_is_current(
+    generation: u64,
+    audio_epoch: u64,
+    active_generation: u64,
+    active_audio_epoch: u64,
+) -> bool {
+    audio_epoch != 0
+        && generation == active_generation
+        && audio_epoch == active_audio_epoch
+}
+
 enum HidJob {
     Pointer { action: String, x: f64, y: f64 },
     Text(String),
@@ -459,18 +484,36 @@ enum HidJob {
     KeyCombo { modifiers: Vec<String>, name: String },
     Button(String),
     Unlock { secret: String },
+    /// Auto-unlock after a paused/idle stream resumes; unlocks audio only
+    /// when this specific resume attempt succeeds.
+    ResumeUnlock { secret: String, audio_epoch: u64 },
     /// Startup automation after a paired connection: unlock, then lower
-    /// brightness and volume to their floors.
-    Startup { secret: String },
-    /// Best-effort lock before a tunnel or media stream goes away. The worker
-    /// clears keep-awake, reconnects Indigo once even if it was in cooldown,
-    /// and acknowledges whether the lock press was delivered.
-    Lock { ack: Option<oneshot::Sender<bool>> },
+    /// brightness and volume to their floors, then unlock audio forwarding.
+    Startup { secret: String, audio_epoch: u64 },
 }
 
 struct HidHandle {
     tx: UnboundedSender<HidJob>,
+    /// Priority channel for the stop-time Lock request. It is selected ahead
+    /// of queued input and can interrupt a long job at its next safe boundary
+    /// so teardown never waits behind startup automation or a long text.
+    lock_tx: UnboundedSender<oneshot::Sender<bool>>,
+    /// Cancellation flag set on stop; long HID jobs poll it between complete
+    /// reports and exit without leaving a key or button held down.
+    cancel: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+/// Audio epochs belong to startup/resume automation jobs; these are retried
+/// after a transient Indigo connect failure instead of being dropped, so
+/// audio forwarding and level floors still happen once HID comes up.
+fn hid_audio_epoch(job: &HidJob) -> Option<u64> {
+    match job {
+        HidJob::Startup { audio_epoch, .. } | HidJob::ResumeUnlock { audio_epoch, .. } => {
+            Some(*audio_epoch)
+        }
+        _ => None,
+    }
 }
 
 /// Pairing material needed to open a fresh tunnel on the same transport after
@@ -568,6 +611,9 @@ struct Active {
     /// Background Wi-Fi-over-USB wake task for this session; aborted on
     /// teardown so a stale wake cannot race the next connection.
     wake_task: Option<JoinHandle<()>>,
+    /// Incremented for each startup/resume automation job on the current
+    /// media stream; `AudioReady` from a paused or superseded stream is stale.
+    audio_epoch: u64,
 }
 
 struct ActiveUpload {
@@ -1897,6 +1943,7 @@ impl Engine {
             next_upload_id: 0,
             active_upload: None,
             wake_task: None,
+            audio_epoch: 0,
         };
         self.spawn_hid(&mut active);
         let name = if settings.device_name.is_empty() {
@@ -1968,23 +2015,40 @@ impl Engine {
     /// and muted; the secret is simply empty.
     fn queue_startup_setup(&mut self) {
         let secret = startup_secret(&self.vault);
-        if let State::Active(active) = &self.state {
+        if let State::Active(active) = &mut self.state {
+            active.audio_epoch = active.audio_epoch.wrapping_add(1).max(1);
+            let audio_epoch = active.audio_epoch;
             if let Some(hid) = &active.hid {
-                let _ = hid.tx.send(HidJob::Startup { secret });
+                if hid
+                    .tx
+                    .send(HidJob::Startup { secret, audio_epoch })
+                    .is_err()
+                {
+                    tracing::warn!("antrean startup automation terputus");
+                }
             }
         }
     }
 
     fn spawn_hid(&self, active: &mut Active) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (lock_tx, lock_rx) = mpsc::unbounded_channel();
+        let (cancel, cancel_rx) = watch::channel(false);
         let task = tokio::spawn(hid_worker(
             active.session.clone(),
             rx,
+            lock_rx,
+            cancel_rx,
             self.internal_tx.clone(),
             active.awake.clone(),
             active.generation,
         ));
-        active.hid = Some(HidHandle { tx, task });
+        active.hid = Some(HidHandle {
+            tx,
+            lock_tx,
+            cancel,
+            task,
+        });
     }
 
     fn drain_media_events(&mut self) {
@@ -2097,8 +2161,16 @@ impl Engine {
                     .unlock_secret()
                     .map(str::to_string)
                     .unwrap_or_default();
+                active.audio_epoch = active.audio_epoch.wrapping_add(1).max(1);
+                let audio_epoch = active.audio_epoch;
                 if let Some(hid) = &active.hid {
-                    let _ = hid.tx.send(HidJob::Unlock { secret });
+                    if hid
+                        .tx
+                        .send(HidJob::ResumeUnlock { secret, audio_epoch })
+                        .is_err()
+                    {
+                        tracing::warn!("antrean resume unlock terputus");
+                    }
                 }
                 let transport = active.transport;
                 // Restore Active before emitting: a Disconnect/Pause triggered
@@ -3105,6 +3177,28 @@ impl Engine {
                 }
                 self.notice(kind, message);
             }
+            Internal::AudioReady {
+                generation,
+                audio_epoch,
+            } => {
+                let current = match &self.state {
+                    State::Active(active) => audio_ready_is_current(
+                        generation,
+                        audio_epoch,
+                        active.generation,
+                        active.audio_epoch,
+                    ) && self.session_generation == generation,
+                    _ => false,
+                };
+                if !current {
+                    return;
+                }
+                if let State::Active(active) = &self.state {
+                    if let Some(media) = &active.media {
+                        media.enable_audio();
+                    }
+                }
+            }
             Internal::Upload {
                 generation,
                 upload_id,
@@ -3680,17 +3774,28 @@ fn clear_awake(awake: &Arc<Mutex<SyncAwake>>) {
 
 async fn stop_hid(hid: Option<HidHandle>, awake: &Arc<Mutex<SyncAwake>>) {
     clear_awake(awake);
-    let Some(HidHandle { tx, mut task }) = hid else {
+    let Some(HidHandle {
+        tx,
+        lock_tx,
+        cancel,
+        mut task,
+    }) = hid
+    else {
         return;
     };
+    // Ask the worker to finish its current job at the next safe boundary and
+    // put the Lock request on the priority channel so it cannot sit behind
+    // queued input or a long startup/text job.
+    let _ = cancel.send(true);
     let (ack_tx, ack_rx) = oneshot::channel();
-    if tx.send(HidJob::Lock { ack: Some(ack_tx) }).is_ok() {
+    if lock_tx.send(ack_tx).is_ok() {
         match tokio::time::timeout(HID_STOP_TIMEOUT, ack_rx).await {
             Ok(Ok(true)) => tracing::debug!("iPhone dikunci sebelum sesi berhenti"),
             _ => tracing::debug!("lock saat stop tidak terkirim (sesi mungkin sudah putus)"),
         }
     }
     drop(tx);
+    drop(lock_tx);
     if tokio::time::timeout(HID_STOP_JOIN_TIMEOUT, &mut task)
         .await
         .is_err()
@@ -3729,140 +3834,352 @@ async fn lock_before_stop(session: &Session, hid: &mut Option<Hid>) -> bool {
     ok
 }
 
-async fn hid_worker(
-    session: Session,
-    mut rx: UnboundedReceiver<HidJob>,
-    internal: UnboundedSender<Internal>,
-    awake: Arc<Mutex<SyncAwake>>,
-    generation: u64,
+async fn fulfill_lock(
+    session: &Session,
+    hid: &mut Option<Hid>,
+    awake: &Arc<Mutex<SyncAwake>>,
+    ack: oneshot::Sender<bool>,
 ) {
-    let mut hid: Option<Hid> = None;
-    let mut retry_at: Option<Instant> = None;
-    let mut last_pulse: Option<Instant> = None;
-    let mut pulse_tick = tokio::time::interval(Duration::from_secs(1));
-    pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    pulse_tick.tick().await;
-    loop {
-        let job = tokio::select! {
-            job = rx.recv() => match job {
-                Some(job) => job,
-                None => break,
-            },
-            _ = pulse_tick.tick() => {
-                let now = Instant::now();
-                if !awake_active(&awake, now) {
-                    last_pulse = None;
-                    continue;
-                }
-                if last_pulse.is_some_and(|at| now.duration_since(at) < KEEP_AWAKE_PULSE) {
-                    continue;
-                }
-                if hid.is_none() {
-                    if retry_at.is_some_and(|at| now < at) {
-                        continue;
-                    }
-                    // Keep-awake is best effort: if the Indigo gate is closed
-                    // (stream paused, device locked) retry quietly without
-                    // spamming the UI like an explicit user input would.
-                    match Hid::connect(&session).await {
-                        Ok(h) => {
-                            hid = Some(h);
-                            retry_at = None;
-                        }
-                        Err(_) => {
-                            retry_at = Some(now + HID_KEEP_AWAKE_RETRY);
-                            continue;
-                        }
-                    }
-                }
-                if let Some(h) = hid.as_mut() {
-                    if h.keep_awake_pulse().await.is_ok() {
-                        tracing::debug!("keep-awake pulse sent during clipboard sync");
-                        last_pulse = Some(Instant::now());
-                    } else {
-                        hid = None;
-                        retry_at = Some(Instant::now() + HID_KEEP_AWAKE_RETRY);
-                        last_pulse = None;
-                    }
-                }
-                continue;
-            }
-        };
-        if let HidJob::Lock { ack } = job {
-            clear_awake(&awake);
-            let ok = lock_before_stop(&session, &mut hid).await;
-            retry_at = None;
+    clear_awake(awake);
+    let ok = lock_before_stop(session, hid).await;
+    let _ = ack.send(ok);
+}
+
+enum HidConnectOutcome {
+    Connected(Box<Hid>),
+    LockHandled,
+    Failed(String),
+}
+
+/// Connects Indigo unless a priority Lock request arrives first. Dropping a
+/// pending connect future is safe because it has not sent any HID report yet.
+async fn connect_or_serve_lock(
+    session: &Session,
+    lock_rx: &mut UnboundedReceiver<oneshot::Sender<bool>>,
+    hid: &mut Option<Hid>,
+    awake: &Arc<Mutex<SyncAwake>>,
+) -> HidConnectOutcome {
+    tokio::select! {
+        biased;
+        ack = lock_rx.recv() => {
             if let Some(ack) = ack {
-                let _ = ack.send(ok);
+                fulfill_lock(session, hid, awake, ack).await;
             }
-            continue;
+            HidConnectOutcome::LockHandled
         }
-        if hid.is_none() {
-            // While the Indigo stream is down, drop queued input for one
-            // cooldown window instead of hammering connect and spamming the UI.
-            if retry_at.is_some_and(|at| Instant::now() < at) {
-                continue;
-            }
-            match Hid::connect(&session).await {
-                Ok(h) => {
-                    hid = Some(h);
-                    retry_at = None;
+        res = Hid::connect(session) => match res {
+            Ok(h) => HidConnectOutcome::Connected(Box::new(h)),
+            Err(e) => HidConnectOutcome::Failed(e),
+        },
+    }
+}
+
+/// Executes one HID job. Returns whether the Indigo connection stays usable.
+/// Cancellation is honored between complete HID reports; when it fires the
+/// result is discarded so teardown can serve the priority Lock and nothing
+/// stale (such as AudioReady) reaches the engine.
+async fn execute_hid_job(
+    hid: &mut Hid,
+    job: HidJob,
+    cancel: &mut watch::Receiver<bool>,
+    internal: &UnboundedSender<Internal>,
+    generation: u64,
+) -> bool {
+    let audio_epoch = hid_audio_epoch(&job);
+    let result: Result<Option<String>, String> = match job {
+        HidJob::Pointer { action, x, y } => hid.pointer(&action, x, y).await.map(|_| None),
+        HidJob::Text(text) => match hid.type_text(&text, cancel).await {
+            Ok(report) => {
+                if report.skipped > 0 {
+                    Ok(Some(format!(
+                        "{} karakter diketik, {} karakter non-ASCII dilewati (keyboard US).",
+                        report.typed, report.skipped
+                    )))
+                } else {
+                    Ok(None)
                 }
-                Err(e) => {
-                    retry_at = Some(Instant::now() + HID_RECONNECT_BACKOFF);
-                    let _ = internal.send(Internal::HidNotice {
-                        generation,
-                        kind: "error",
-                        message: e,
-                    });
-                    continue;
-                }
             }
+            Err(e) => Err(e),
+        },
+        HidJob::KeyName(name) => hid.press_named_key(&name).await.map(|_| None),
+        HidJob::KeyCombo { modifiers, name } => {
+            hid.press_combo(&modifiers, &name).await.map(|_| None)
         }
-        let Some(h) = hid.as_mut() else { continue };
-        let result: Result<Option<String>, String> = match job {
-            HidJob::Pointer { action, x, y } => h.pointer(&action, x, y).await.map(|_| None),
-            HidJob::Text(text) => match h.type_text(&text).await {
-                Ok(report) => {
-                    if report.skipped > 0 {
-                        Ok(Some(format!(
-                            "{} karakter diketik, {} karakter non-ASCII dilewati (keyboard US).",
-                            report.typed, report.skipped
-                        )))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Err(e) => Err(e),
-            },
-            HidJob::KeyName(name) => h.press_named_key(&name).await.map(|_| None),
-            HidJob::KeyCombo { modifiers, name } => {
-                h.press_combo(&modifiers, &name).await.map(|_| None)
+        HidJob::Button(name) => hid.press_button(&name).await.map(|_| None),
+        HidJob::Unlock { secret } => hid.unlock(&secret, cancel).await.map(|_| None),
+        HidJob::ResumeUnlock { secret, .. } => hid.unlock(&secret, cancel).await.map(|_| None),
+        HidJob::Startup { secret, .. } => hid.startup_setup(&secret, cancel).await.map(|_| None),
+    };
+    if *cancel.borrow() {
+        return true;
+    }
+    match result {
+        Ok(message) => {
+            if let Some(audio_epoch) = audio_epoch {
+                let _ = internal.send(Internal::AudioReady {
+                    generation,
+                    audio_epoch,
+                });
             }
-            HidJob::Button(name) => h.press_button(&name).await.map(|_| None),
-            HidJob::Unlock { secret } => h.unlock(&secret).await.map(|_| None),
-            HidJob::Startup { secret } => h.startup_setup(&secret).await.map(|_| None),
-            HidJob::Lock { .. } => Ok(None),
-        };
-        match result {
-            Ok(Some(message)) => {
+            if let Some(message) = message {
                 let _ = internal.send(Internal::HidNotice {
                     generation,
                     kind: "success",
                     message,
                 });
             }
-            Ok(None) => {}
-            Err(e) => {
-                // Drop the Indigo connection so the next job reconnects; the
-                // device auth-gates HID on the live media stream.
-                hid = None;
-                let _ = internal.send(Internal::HidNotice {
-                    generation,
-                    kind: "error",
-                    message: e,
-                });
+            true
+        }
+        Err(e) => {
+            // Drop the Indigo connection so the next job reconnects; the
+            // device auth-gates HID on the live media stream.
+            let _ = internal.send(Internal::HidNotice {
+                generation,
+                kind: "error",
+                message: e,
+            });
+            false
+        }
+    }
+}
+
+enum HidWorkerTurn {
+    Job(HidJob),
+    Pulse,
+}
+
+async fn hid_worker(
+    session: Session,
+    mut rx: UnboundedReceiver<HidJob>,
+    mut lock_rx: UnboundedReceiver<oneshot::Sender<bool>>,
+    mut cancel: watch::Receiver<bool>,
+    internal: UnboundedSender<Internal>,
+    awake: Arc<Mutex<SyncAwake>>,
+    generation: u64,
+) {
+    let mut hid: Option<Hid> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut pending_auto: Option<HidJob> = None;
+    let mut auto_retry_at: Option<Instant> = None;
+    let mut auto_failures: u32 = 0;
+    let mut last_pulse: Option<Instant> = None;
+    let mut pulse_tick = tokio::time::interval(Duration::from_secs(1));
+    pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pulse_tick.tick().await;
+    'worker: loop {
+        if *cancel.borrow() {
+            // Stop requested: ignore queued input and serve the priority Lock
+            // from stop_hid without running any more jobs.
+            if let Some(ack) = lock_rx.recv().await {
+                fulfill_lock(&session, &mut hid, &awake, ack).await;
             }
+            break;
+        }
+        if hid.is_some() {
+            if let Some(job) = pending_auto.take() {
+                if *cancel.borrow() {
+                    continue 'worker;
+                }
+                auto_retry_at = None;
+                auto_failures = 0;
+                let keep = match hid.as_mut() {
+                    Some(h) => {
+                        execute_hid_job(h, job, &mut cancel, &internal, generation).await
+                    }
+                    None => true,
+                };
+                if !keep {
+                    hid = None;
+                }
+                continue 'worker;
+            }
+        }
+        if hid.is_none()
+            && pending_auto.is_some()
+            && auto_retry_at.is_some_and(|at| Instant::now() >= at)
+        {
+            match connect_or_serve_lock(&session, &mut lock_rx, &mut hid, &awake).await {
+                HidConnectOutcome::Connected(h) => {
+                    hid = Some(*h);
+                    retry_at = None;
+                    auto_retry_at = None;
+                    auto_failures = 0;
+                    continue 'worker;
+                }
+                HidConnectOutcome::LockHandled => {
+                    retry_at = None;
+                    continue 'worker;
+                }
+                HidConnectOutcome::Failed(e) => {
+                    auto_failures = auto_failures.saturating_add(1);
+                    auto_retry_at = Some(Instant::now() + HID_RECONNECT_BACKOFF);
+                    tracing::debug!(
+                        "HID automation belum tersambung (percobaan {auto_failures}): {e}"
+                    );
+                    if auto_failures == HID_AUTOMATION_NOTICE_AFTER {
+                        let _ = internal.send(Internal::HidNotice {
+                            generation,
+                            kind: "warning",
+                            message: "HID iPhone belum siap; otomasi startup/resume dicoba ulang otomatis."
+                                .into(),
+                        });
+                    }
+                    continue 'worker;
+                }
+            }
+        }
+        let auto_wait = auto_retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(3600));
+        let turn = tokio::select! {
+            biased;
+            ack = lock_rx.recv() => {
+                match ack {
+                    Some(ack) => fulfill_lock(&session, &mut hid, &awake, ack).await,
+                    None => break 'worker,
+                }
+                retry_at = None;
+                if *cancel.borrow() {
+                    break 'worker;
+                }
+                continue 'worker;
+            }
+            _ = tokio::time::sleep(auto_wait),
+                if hid.is_none() && pending_auto.is_some() && auto_retry_at.is_some() =>
+            {
+                continue 'worker;
+            }
+            job = rx.recv() => match job {
+                Some(job) => HidWorkerTurn::Job(job),
+                None => break 'worker,
+            },
+            _ = pulse_tick.tick() => HidWorkerTurn::Pulse,
+        };
+        let job = match turn {
+            HidWorkerTurn::Job(job) => job,
+            HidWorkerTurn::Pulse => {
+                let now = Instant::now();
+                if !awake_active(&awake, now) {
+                    last_pulse = None;
+                    continue 'worker;
+                }
+                if last_pulse.is_some_and(|at| now.duration_since(at) < KEEP_AWAKE_PULSE) {
+                    continue 'worker;
+                }
+                if hid.is_none() {
+                    if retry_at.is_some_and(|at| now < at) {
+                        continue 'worker;
+                    }
+                    // Keep-awake is best effort: if the Indigo gate is closed
+                    // (stream paused, device locked) retry quietly without
+                    // spamming the UI like an explicit user input would. The
+                    // connect stays interruptible by a priority Lock request.
+                    match connect_or_serve_lock(&session, &mut lock_rx, &mut hid, &awake).await {
+                        HidConnectOutcome::Connected(h) => {
+                            hid = Some(*h);
+                            retry_at = None;
+                        }
+                        HidConnectOutcome::LockHandled => {
+                            retry_at = None;
+                            if *cancel.borrow() {
+                                break 'worker;
+                            }
+                            continue 'worker;
+                        }
+                        HidConnectOutcome::Failed(_) => {
+                            retry_at = Some(now + HID_KEEP_AWAKE_RETRY);
+                            continue 'worker;
+                        }
+                    }
+                }
+                if *cancel.borrow() {
+                    continue 'worker;
+                }
+                if let Some(h) = hid.as_mut() {
+                    // A hung keep-awake pulse must never block input or the
+                    // stop-time Lock indefinitely; drop the stale connection
+                    // and retry after the cooldown.
+                    match tokio::time::timeout(KEEP_AWAKE_PULSE_TIMEOUT, h.keep_awake_pulse())
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            tracing::debug!("keep-awake pulse sent during clipboard sync");
+                            last_pulse = Some(Instant::now());
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            hid = None;
+                            retry_at = Some(Instant::now() + HID_KEEP_AWAKE_RETRY);
+                            last_pulse = None;
+                        }
+                    }
+                }
+                continue 'worker;
+            }
+        };
+        if *cancel.borrow() {
+            continue 'worker;
+        }
+        let automation = hid_audio_epoch(&job).is_some();
+        if hid.is_none() {
+            if automation {
+                match connect_or_serve_lock(&session, &mut lock_rx, &mut hid, &awake).await {
+                    HidConnectOutcome::Connected(h) => {
+                        hid = Some(*h);
+                        retry_at = None;
+                        auto_failures = 0;
+                        auto_retry_at = None;
+                    }
+                    HidConnectOutcome::LockHandled => {
+                        retry_at = None;
+                        if *cancel.borrow() {
+                            break 'worker;
+                        }
+                        continue 'worker;
+                    }
+                    HidConnectOutcome::Failed(e) => {
+                        pending_auto = Some(job);
+                        auto_failures = 1;
+                        auto_retry_at = Some(Instant::now() + HID_RECONNECT_BACKOFF);
+                        tracing::debug!("HID automation gagal tersambung, dijadwalkan ulang: {e}");
+                        continue 'worker;
+                    }
+                }
+            } else {
+                // While the Indigo stream is down, drop queued input for one
+                // cooldown window instead of hammering connect and spamming the UI.
+                if retry_at.is_some_and(|at| Instant::now() < at) {
+                    continue 'worker;
+                }
+                match connect_or_serve_lock(&session, &mut lock_rx, &mut hid, &awake).await {
+                    HidConnectOutcome::Connected(h) => {
+                        hid = Some(*h);
+                        retry_at = None;
+                    }
+                    HidConnectOutcome::LockHandled => {
+                        retry_at = None;
+                        if *cancel.borrow() {
+                            break 'worker;
+                        }
+                        continue 'worker;
+                    }
+                    HidConnectOutcome::Failed(e) => {
+                        retry_at = Some(Instant::now() + HID_RECONNECT_BACKOFF);
+                        let _ = internal.send(Internal::HidNotice {
+                            generation,
+                            kind: "error",
+                            message: e,
+                        });
+                        continue 'worker;
+                    }
+                }
+            }
+        }
+        let keep = match hid.as_mut() {
+            Some(h) => execute_hid_job(h, job, &mut cancel, &internal, generation).await,
+            None => true,
+        };
+        if !keep {
+            hid = None;
         }
     }
 }
@@ -3928,6 +4245,14 @@ mod tests {
     }
 
     #[test]
+    fn audio_ready_matches_generation_and_epoch_only() {
+        assert!(audio_ready_is_current(3, 1, 3, 1));
+        assert!(!audio_ready_is_current(2, 1, 3, 1));
+        assert!(!audio_ready_is_current(3, 1, 3, 2));
+        assert!(!audio_ready_is_current(3, 0, 3, 0));
+    }
+
+    #[test]
     fn sync_awake_extends_only_while_a_transfer_runs_and_expires_on_its_own() {
         let t0 = Instant::now();
         let mut awake = SyncAwake::default();
@@ -3950,6 +4275,64 @@ mod tests {
         awake.lock().unwrap().extend(Instant::now());
         assert!(awake_active(&awake, Instant::now()));
         stop_hid(None, &awake).await;
+        assert!(!awake_active(&awake, Instant::now()));
+    }
+
+    #[test]
+    fn audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not() {
+        assert_eq!(
+            hid_audio_epoch(&HidJob::Startup {
+                secret: "1234".into(),
+                audio_epoch: 7,
+            }),
+            Some(7)
+        );
+        assert_eq!(
+            hid_audio_epoch(&HidJob::ResumeUnlock {
+                secret: String::new(),
+                audio_epoch: 9,
+            }),
+            Some(9)
+        );
+        assert_eq!(hid_audio_epoch(&HidJob::Text("a".into())), None);
+        assert_eq!(hid_audio_epoch(&HidJob::Button("lock".into())), None);
+    }
+
+    #[tokio::test]
+    async fn stop_hid_cancels_then_serves_priority_lock_ahead_of_queued_input() {
+        let awake = Arc::new(Mutex::new(SyncAwake::default()));
+        awake.lock().unwrap().extend(Instant::now());
+        let (tx, mut rx) = mpsc::unbounded_channel::<HidJob>();
+        let (lock_tx, mut lock_rx) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
+        let (cancel, mut cancel_rx) = watch::channel(false);
+        // A queued input job must not delay the stop-time lock.
+        tx.send(HidJob::Button("home".into())).unwrap();
+        let (queued_tx, queued_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            // Simulate a worker cancelled between safe HID steps: it must
+            // serve the priority lock without consuming queued input.
+            while !*cancel_rx.borrow() {
+                if cancel_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            if let Some(ack) = lock_rx.recv().await {
+                let _ = ack.send(true);
+            }
+            // Stopping ignores queued input; the channel still holds the
+            // never-processed Button job.
+            let _ = queued_tx.send(rx.try_recv().is_ok());
+        });
+        let handle = HidHandle {
+            tx,
+            lock_tx,
+            cancel,
+            task,
+        };
+        tokio::time::timeout(Duration::from_secs(1), stop_hid(Some(handle), &awake))
+            .await
+            .expect("stop_hid must not wait for queued input");
+        assert!(queued_rx.await.unwrap());
         assert!(!awake_active(&awake, Instant::now()));
     }
 

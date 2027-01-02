@@ -26,8 +26,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MonitorFromRect, MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -42,19 +43,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    UpdateLayeredWindow, CS_DBLCLKS,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
     CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA,
+    SPI_GETWORKAREA, SPI_SETWORKAREA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MINIMIZE, SW_SHOW, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DROPFILES,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_MINIMIZEBOX,
-    WS_POPUP,
+    SW_MINIMIZE, SW_SHOW, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DROPFILES, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
 };
 
 use crate::app::{Command, Emit, Engine};
@@ -508,55 +509,68 @@ impl Shell {
         self.pressed = None;
     }
 
+    fn set_window_rect(&mut self, rect: RECT) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
     fn toggle_maximize(&mut self) {
         if !self.maximized {
             let mut rect = RECT::default();
             if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
                 return;
             }
-            let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
-            mi.cbSize = size_of::<MONITORINFO>() as u32;
-            let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-            let mut work = rect;
-            let mut have_monitor = false;
-            if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
-                work = mi.rcWork;
-                have_monitor = true;
-            }
+            let work = monitor_work_for_window(self.hwnd);
             self.saved_rect = Some(rect);
             self.maximized = true;
-            let fitted = if have_monitor {
-                fit_work_aspect(work, aspect_of(rect))
-            } else {
-                rect
-            };
-            unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    HWND_TOP,
-                    fitted.left,
-                    fitted.top,
-                    fitted.right - fitted.left,
-                    fitted.bottom - fitted.top,
-                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
-                );
-            }
+            let fitted = work
+                .map(|work| fit_work_aspect(work, aspect_of(rect)))
+                .unwrap_or(rect);
+            self.set_window_rect(fitted);
         } else {
             self.maximized = false;
             if let Some(rect) = self.saved_rect.take() {
-                unsafe {
-                    SetWindowPos(
-                        self.hwnd,
-                        HWND_TOP,
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
-                    );
-                }
+                // The monitor layout may have changed while maximized; keep
+                // the restored window inside the current work area and aspect.
+                let fitted = monitor_work_for_window(self.hwnd)
+                    .map(|work| constrain_aspect_rect(rect, work, aspect_of(rect)))
+                    .unwrap_or(rect);
+                self.set_window_rect(fitted);
             }
         }
+    }
+
+    /// Keeps the window usable after a display/resolution/DPI/work-area
+    /// change: a maximized window refits the current monitor work area, and a
+    /// normal window shrinks if needed and moves fully back inside it while
+    /// preserving its aspect ratio. Returns without touching minimized state.
+    fn refit_for_display(&mut self) {
+        if unsafe { IsIconic(self.hwnd) } != 0 {
+            return;
+        }
+        let Some(work) = monitor_work_for_window(self.hwnd) else {
+            return;
+        };
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+            return;
+        }
+        let fitted = if self.maximized {
+            let aspect = self.saved_rect.map(aspect_of).unwrap_or_else(|| aspect_of(rect));
+            fit_work_aspect(work, aspect)
+        } else {
+            constrain_aspect_rect(rect, work, aspect_of(rect))
+        };
+        self.set_window_rect(fitted);
     }
 
     fn request_close(&mut self) {
@@ -1174,6 +1188,39 @@ impl Shell {
                 }
                 Some(0)
             }
+            WM_DPICHANGED => {
+                let suggested = lparam as *const RECT;
+                if !suggested.is_null() {
+                    let suggested = unsafe { *suggested };
+                    let aspect = {
+                        let mut current = RECT::default();
+                        if unsafe { GetWindowRect(self.hwnd, &mut current) } != 0 {
+                            aspect_of(current)
+                        } else {
+                            aspect_of(suggested)
+                        }
+                    };
+                    let monitor = unsafe { MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST) };
+                    let work = monitor_work(monitor).unwrap_or(suggested);
+                    let fitted = if self.maximized {
+                        fit_work_aspect(work, aspect)
+                    } else {
+                        constrain_aspect_rect(suggested, work, aspect)
+                    };
+                    self.set_window_rect(fitted);
+                }
+                Some(0)
+            }
+            WM_DISPLAYCHANGE => {
+                self.refit_for_display();
+                Some(0)
+            }
+            WM_SETTINGCHANGE => {
+                if wparam == SPI_SETWORKAREA as usize {
+                    self.refit_for_display();
+                }
+                Some(0)
+            }
             WM_PAINT => {
                 unsafe {
                     let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT =
@@ -1363,12 +1410,37 @@ fn named_key(vk: u32) -> Option<&'static str> {
 }
 
 /// Key part of a shortcut chord. Letters and digits arrive as their ASCII
-/// virtual-key codes on Windows; named keys reuse `named_key`.
+/// virtual-key codes on Windows; OEM punctuation and numpad keys map to the
+/// same printable characters accepted by `input::parse_key`, and named keys
+/// reuse `named_key`.
 fn shortcut_key(vk: u32) -> Option<String> {
     match vk {
         0x41..=0x5A => Some(((vk as u8) as char).to_ascii_lowercase().to_string()),
         0x30..=0x39 => Some(((vk as u8) as char).to_string()),
         0x20 => Some("space".to_string()),
+        // US-layout OEM keys: ; = , - . / ` [ \ ] '
+        0xBA => Some(";".to_string()),
+        0xBB => Some("=".to_string()),
+        0xBC => Some(",".to_string()),
+        0xBD => Some("-".to_string()),
+        0xBE => Some(".".to_string()),
+        0xBF => Some("/".to_string()),
+        0xC0 => Some("`".to_string()),
+        0xDB => Some("[".to_string()),
+        0xDC => Some("\\".to_string()),
+        0xDD => Some("]".to_string()),
+        0xDE => Some("'".to_string()),
+        // VK_OEM_102 (the extra ISO key beside left Shift) is backslash on
+        // the common US/ISO layout used by the rest of this map.
+        0xE2 => Some("\\".to_string()),
+        // Numpad digits and operators.
+        0x60..=0x69 => Some(((b'0' + (vk - 0x60) as u8) as char).to_string()),
+        0x6A => Some("*".to_string()),
+        0x6B => Some("+".to_string()),
+        0x6C => Some(",".to_string()),
+        0x6D => Some("-".to_string()),
+        0x6E => Some(".".to_string()),
+        0x6F => Some("/".to_string()),
         other => named_key(other).map(str::to_string),
     }
 }
@@ -1535,6 +1607,57 @@ fn aspect_of(rect: RECT) -> f64 {
     (w / h).clamp(0.2, 5.0)
 }
 
+fn monitor_work(monitor: HMONITOR) -> Option<RECT> {
+    if monitor.is_null() {
+        return None;
+    }
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut mi) } == 0 {
+        return None;
+    }
+    Some(mi.rcWork)
+}
+
+fn monitor_work_for_window(hwnd: HWND) -> Option<RECT> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_work(monitor)
+}
+
+/// Keeps a window's requested height, derives its width from the locked
+/// aspect ratio, shrinks it when the work area is smaller, enforces the
+/// minimum size when the work area allows it, and moves it fully inside the
+/// work area instead of leaving it off-screen after monitor/dock changes.
+fn constrain_aspect_rect(rect: RECT, work: RECT, aspect: f64) -> RECT {
+    let aspect = aspect.clamp(0.2, 5.0);
+    let work_w = (work.right - work.left).max(1) as f64;
+    let work_h = (work.bottom - work.top).max(1) as f64;
+    let mut h = ((rect.bottom - rect.top).max(1) as f64).min(work_h);
+    let mut w = h * aspect;
+    if w > work_w {
+        w = work_w;
+        h = w / aspect;
+    }
+    let min_w = (MIN_W as f64).max((MIN_H as f64) * aspect);
+    let min_h = min_w / aspect;
+    if w < min_w && min_w <= work_w && min_h <= work_h {
+        w = min_w;
+        h = min_h;
+    }
+    let w = w.round().max(1.0) as i32;
+    let h = h.round().max(1.0) as i32;
+    let max_left = (work.right - w).max(work.left);
+    let max_top = (work.bottom - h).max(work.top);
+    let left = rect.left.clamp(work.left, max_left);
+    let top = rect.top.clamp(work.top, max_top);
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 /// Fits a window with the given aspect ratio into the work area, using its
 /// full height and deriving the width (or the width when the work area is
 /// narrower than that). Keeps the taskbar and any dock untouched.
@@ -1681,6 +1804,7 @@ pub fn run(
     let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let emit = make_emit(events.clone(), hwnd_slot.clone());
+    let emit_for_deps = emit.clone();
     let (engine, cmd_tx, cmd_rx) = Engine::new(
         config,
         vault,
@@ -1783,6 +1907,15 @@ pub fn run(
         SetFocus(hwnd);
     }
     shell.send(Command::Ready);
+    // First-launch dependency bootstrap runs off the UI thread once the
+    // window can receive events: winget installs Apple Mobile Device Support
+    // and Tailscale only when either is missing, and failures surface as a
+    // warning notice instead of staying only in the log file.
+    crate::deps::spawn_auto_install(move |failed| {
+        if let Some(message) = crate::deps::failure_notice(&failed) {
+            emit_for_deps("notice", serde_json::json!({ "kind": "warning", "message": message }));
+        }
+    });
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -1952,6 +2085,63 @@ mod tests {
         let landscape = fit_work_aspect(work, 16.0 / 9.0);
         assert_eq!(size(landscape), (1600, 900));
         assert_eq!((landscape.left, landscape.top), (0, 50));
+    }
+
+    #[test]
+    fn shortcut_punctuation_and_numpad_map_to_real_hid_usages() {
+        for vk in [
+            0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xE2, 0x60,
+            0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D,
+            0x6E, 0x6F,
+        ] {
+            let name = shortcut_key(vk).unwrap_or_else(|| panic!("vk {vk:#x} should map"));
+            assert!(
+                crate::input::parse_key(&name).is_some(),
+                "vk {vk:#x} -> {name} must resolve to a HID usage"
+            );
+        }
+        assert_eq!(
+            remote_key_chord(0xBA, true, false, false, false),
+            Some((";".to_string(), vec!["cmd".to_string()]))
+        );
+        assert_eq!(
+            remote_key_chord(0xBB, true, false, false, true),
+            Some((
+                "=".to_string(),
+                vec!["cmd".to_string(), "shift".to_string()]
+            ))
+        );
+        assert_eq!(
+            remote_key_chord(0x6D, true, false, false, false),
+            Some(("-".to_string(), vec!["cmd".to_string()]))
+        );
+        assert_eq!(remote_key_chord(0x6D, false, false, false, false), None);
+    }
+
+    #[test]
+    fn display_changes_keep_window_inside_work_area_and_aspect_ratio() {
+        let work = rect(0, 0, 1366, 728);
+        // A window wider/taller than the work area shrinks preserving 2:3.
+        let oversized = rect(100, 100, 900, 1350);
+        let fitted = constrain_aspect_rect(oversized, work, aspect_of(oversized));
+        assert_eq!(size(fitted), (485, 728));
+        assert!(fitted.left >= work.left && fitted.right <= work.right);
+        assert!(fitted.top >= work.top && fitted.bottom <= work.bottom);
+        // An off-screen window shrinks to the work height and returns fully
+        // inside the new monitor while keeping its aspect ratio.
+        let offscreen = rect(1800, -50, 600, 900);
+        let fitted = constrain_aspect_rect(offscreen, work, aspect_of(offscreen));
+        assert_eq!(size(fitted), (485, 728));
+        assert_eq!((fitted.left, fitted.top, fitted.right, fitted.bottom), (881, 0, 1366, 728));
+        // Shrinking below the minimum grows back to 480x720 when work allows.
+        let tiny = rect(10, 10, 100, 150);
+        let fitted = constrain_aspect_rect(tiny, work, aspect_of(tiny));
+        assert_eq!(size(fitted), (480, 720));
+        // A work area too small for the minimum still caps a larger window to
+        // the work area instead of overflowing it.
+        let small_work = rect(0, 0, 320, 480);
+        let fitted = constrain_aspect_rect(oversized, small_work, aspect_of(oversized));
+        assert_eq!(size(fitted), (320, 480));
     }
 
     #[test]

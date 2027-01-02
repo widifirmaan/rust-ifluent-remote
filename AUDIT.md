@@ -25,10 +25,14 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   ke tier 720p (`swdecode::MAX_OUTPUT_SIDE = 1280`, lihat §10).
 - **Audio.** Sesi audio yang sama dengan display (`build_screen_audio_offer`,
   `build_start_audio_parameters`), RTP audio ke UDP lokal, decode AAC-ELD
-  (`src/audio.rs`, `rusty_aac`), output WASAPI shared polling. Lihat §15.
+  (`src/audio.rs`, `rusty_aac`), output WASAPI shared polling lewat `AudioGate`
+  lazy yang baru dibuat/diaktifkan setelah startup/resume automation sukses
+  (§15).
 - **Input.** `src/input.rs`: Indigo HID untuk pointer, keyboard (termasuk modifier
-  chord, §13), tombol hardware, unlock, dan startup automation (§16);
-  `src/app.rs` menjalankan worker HID dengan backoff reconnect.
+  chord, §13), tombol hardware, unlock, dan startup automation (§16) dengan
+  pembatalan aman (`watch`, `HID_CANCELLED`); `src/app.rs` menjalankan worker
+  HID dengan backoff reconnect, channel Lock prioritas, retry otomatis
+  startup/resume, dan timeout keep-awake.
 - **Clipboard.** `src/clipboard.rs` + `src/pasteboard.rs`: teks dua arah dan file
   lewat `com.apple.coredevice.pasteboardservice`. Sync selalu aktif selama sesi
   hidup; tidak ada tombol/command toggle clipboard.
@@ -61,7 +65,9 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   menampilkan judul "Switching Connection" dengan orb berputar untuk
   `reconnecting`/`stalled` dan phase `reconnecting`.
 - **Dependensi sistem.** `src/deps.rs` memasang Apple Mobile Device Support dan
-  Tailscale lewat winget saat launch bila belum siap (§12).
+  Tailscale lewat winget saat launch bila belum siap; dipicu dari `ui::run`
+  setelah window siap/`Command::Ready`, kegagalan dilaporkan sebagai notice
+  warning (§12).
 - **Penyimpanan.** `src/paths.rs`: seluruh state di `<exe>/data/`
   (`settings.json`, `key.bin`, `secrets.enc`, `logs/`, `clipboard/`, `tmp/`,
   `tools/`, `ddi/`). `src/main.rs` mengalihkan `TEMP`/`TMP` ke `data/tmp`.
@@ -319,6 +325,13 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `initial_rect_uses_full_work_height_and_keeps_aspect`,
   `resize_aspect_anchors_opposite_edges_and_corners`,
   `maximize_fits_work_area_without_covering_taskbar`.
+- **Perubahan monitor/DPI/work area.** `WM_DPICHANGED`, `WM_DISPLAYCHANGE`,
+  dan `WM_SETTINGCHANGE(SPI_SETWORKAREA)` memanggil
+  `refit_for_display`/`constrain_aspect_rect`: jendela maximized di-fit ke work
+  area monitor aktif dengan rasio tetap, jendela normal diperkecil sewajarnya
+  lalu digeser penuh ke dalam work area (minimum 480x720 bila muat), restore
+  maximized juga dikonstrain ke monitor baru, dan state minimized tidak
+  disentuh. Test `display_changes_keep_window_inside_work_area_and_aspect_ratio`.
 - **Rail top-aligned, gap setengah, gating.** `draw_rail` menaruh rail di
   `rail_x = stage_x + stage_w + gap` dan `y = stage_y` (bukan bottom); gap
   landscape 26 / portrait 21 (separuh nilai lama 52/42). Tombol kontrol
@@ -520,18 +533,30 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - `src/deps.rs`: `Prereq { AppleUsbmux, Tailscale }`. `usbmux_ready()` mengecek
   layanan `Apple Mobile Device Service` atau port TCP `127.0.0.1:27015` (300 ms);
   `tailscale_ready()` mengecek layanan `Tailscale`. Jika belum siap,
-  `spawn_auto_install()` (thread `ifluent-deps`, dipanggil dari `bootstrap()`
-  setelah log tracing siap) memasang lewat winget elevated:
-  `ShellExecuteExW` verb `runas`, `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`,
-  `SW_HIDE`, `WaitForSingleObject` 600 s, `GetExitCodeProcess`.
+  `spawn_auto_install(on_failed)` (thread `ifluent-deps`, dipanggil dari
+  `ui::run` setelah window siap dan `Command::Ready`, bukan dari `bootstrap()`)
+  memasang lewat winget elevated: `ShellExecuteExW` verb `runas`,
+  `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`, `SW_HIDE`,
+  `WaitForSingleObject` 600 s, `GetExitCodeProcess`.
 - Jika UAC ditolak (`ERROR_CANCELLED` 1223), `InstallError::UacDeclined`
   ditangani dengan menunggu 2 s lalu menanyakan UAC lagi terus-menerus sampai
   disetujui, dependensi terdeteksi aktif, atau aplikasi ditutup; log dibatasi
   tiap 15 percobaan. Exit 0 -> poll readiness 10x1 s; exit non-zero, timeout,
-  atau error lain -> log dan lanjut ke prereq berikutnya.
-- Test offline (6): argumen winget, quoting Windows, `build_parameters`,
-  klasifikasi `ERROR_CANCELLED`, exit code, konstanta retry. Prompt UAC nyata
-  tidak dijalankan di mesin ini (driver sudah terpasang).
+  layanan yang tetap belum aktif setelah poll, atau error lain -> `failed.push`
+  dan lanjut ke prereq berikutnya.
+- `ensure_dependencies()` mengembalikan label prereq yang gagal.
+  `spawn_auto_install` memanggil callback `on_failed` sekali di thread worker
+  (atau saat thread gagal dibuat) dan `failure_notice(failed)` menyusun pesan
+  `Dependensi belum siap: ... Pasang manual lalu buka ulang aplikasi.`; UI
+  `ui::run` meneruskannya sebagai event `notice {kind:"warning"}` sesudah
+  `emit`/engine siap sehingga tidak hilang tertimpa `init_state` dan tidak lagi
+  hanya tercatat di log.
+- Test offline: argumen winget, quoting Windows, `build_parameters`,
+  klasifikasi `ERROR_CANCELLED`, exit code, konstanta retry, urutan prereq
+  (`missing_list_keeps_apple_before_tailscale`), dan
+  `failure_notice_is_silent_when_ready_and_names_every_failed_prereq` (pesan
+  senyap saat siap dan menyebut semua prereq gagal). Prompt UAC nyata tidak
+  dijalankan di mesin ini (driver sudah terpasang).
 
 ### 13. Shortcut chord keyboard (Ctrl/Cmd+A, C, V, ...)
 - `Command::RemoteKey` membawa `modifiers: Vec<String>`; UI mengirim modifier
@@ -539,8 +564,13 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `Hid::press_combo`: menahan modifier (Ctrl/Win host -> iOS `cmd`, Alt ->
   `alt`, Shift -> `shift`), tap key, lepas modifier urutan terbalik, dengan
   cleanup best-effort bila ada error supaya modifier tidak nyangkut.
-- Test `input::tests::shortcut_keys_and_modifiers_map_to_hid_usages`; validasi
-  di iPhone (Cmd+A/C/V di text field) menunggu perangkat.
+- `shortcut_key(vk)` memetakan tombol OEM punctuation (`0xBA..0xDE`, `0xE2`)
+  dan numpad (`0x60..0x6F` digit/operator) ke nama karakter yang diterima
+  `input::parse_key`, sehingga chord seperti Win+`;`, Win+Shift+`=`, atau
+  numpad `-` dikirim sebagai HID usage nyata, bukan diabaikan/dianggap hex.
+- Test `input::tests::shortcut_keys_and_modifiers_map_to_hid_usages` dan
+  `ui::tests::shortcut_punctuation_and_numpad_map_to_real_hid_usages`; validasi
+  di iPhone (Cmd+A/C/V dan punctuation di text field) menunggu perangkat.
 
 ### 14. Prioritas koneksi: USB -> Wi-Fi lokal -> Tailscale
 - `connect_plan(usb_attached, tailscale_configured)`: bila device terpasang
@@ -584,41 +614,84 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - `src/display.rs` membuka UDP audio sender (port 50000), mengirim
   `build_screen_audio_offer` lalu `build_start_audio_parameters` pada call ID
   yang sama dengan video; RTP audio dipisah dari video, dan watchdog/stream
-  start-stop memakai tag generasi sesi yang sama.
+  start-stop memakai tag generasi sesi yang sama. `MediaHandle.audio` adalah
+  `Arc<AudioGate>`; `MediaHandle::enable_audio()` membuka gate secara
+  idempoten.
 - `src/audio.rs`: `AudioDecoder` AAC-ELD (`AUDIO_ASC = [0xF8, 0xE6, 0x50,
   0x00]`, 48 kHz stereo, 480 samples/frame) dengan `rusty_aac = "=2.3.1"`, queue
   terbatas 24 frame (drop terlama), `AudioPlayer` WASAPI shared polling
   (`wasapi = "=0.29.0"`, `Win32_System_Com`, MTA COM guard) menulis sample ke
-  default render device. Tidak ada output device -> log sekali dan video jalan
-  terus.
+  default render device. `AudioGate` membuat thread/player WASAPI secara lazy
+  pada `enable()` pertama dan membuang semua sample (`push`) sebelum enabled;
+  `stop()` idempoten dan dipanggil dari `Drop`. Tidak ada output device -> log
+  sekali dan video jalan terus.
+- **Gating setelah automation.** `Active.audio_epoch` naik untuk tiap job
+  `HidJob::Startup`/`ResumeUnlock`; HID worker hanya mengirim
+  `Internal::AudioReady {generation, audio_epoch}` setelah job sukses dan tidak
+  dibatalkan. Engine memvalidasi `audio_ready_is_current` (epoch bukan 0,
+  `generation` cocok dengan `Active.generation` dan `session_generation`) lalu
+  memanggil `media.enable_audio()`. Event dari pause/resume/reconnect/sesi lama
+  diabaikan sehingga audio tidak terbuka untuk stream yang sudah basi.
 - Audio mengikuti transport aktif yang sama dengan video (tunnel USB/CDTunnel,
   Wi-Fi lokal, atau Tailscale); tidak ada jalur Bluetooth.
-- Test offline: decode/queue/ASC dan RTP payload; playback nyata, kompatibilitas
-  AU AAC-ELD iPhone, dan WASAPI init belum diuji di perangkat.
+- Test offline: decode/queue/ASC dan RTP payload,
+  `audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly`,
+  `app::tests::audio_ready_matches_generation_and_epoch_only`, dan
+  `app::tests::audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`;
+  playback nyata, kompatibilitas AU AAC-ELD iPhone, dan WASAPI init belum diuji
+  di perangkat.
 
 ### 16. Startup automation dan stop prosedur (lock + unkeep-awake)
 - **Auto start saat aplikasi dibuka.** `on_ready()` (setelah `init_state`)
   memanggil `begin_connect()` bila `wizard_done && has_pairing`; `start_active`
-  lalu menjalankan startup setup dan audio (§15).
-- `HidJob::Startup { secret }`: `queue_startup_setup()` mengirim job setelah
-  `start_active` untuk device berpasangan; `input::startup_setup` menjalankan
-  `unlock(secret)` lalu 16x `brightness_down` + 16x `volume_down`
+  lalu menjalankan startup setup. Audio forwarding tetap tertutup sampai
+  automation sukses (§15).
+- `HidJob::Startup { secret, audio_epoch }`: `queue_startup_setup()` menaikkan
+  `Active.audio_epoch` lalu mengirim job setelah `start_active` untuk device
+  berpasangan; `input::startup_setup` menerima `cancel` dan menjalankan
+  `unlock(secret, cancel)` lalu 16x `brightness_down` + 16x `volume_down`
   (`STARTUP_LEVEL_DECREMENTS = 16`, urutan `startup_press_sequence`: brightness
   dulu, volume kemudian) lewat tombol Consumer HID 80 ms per tekan.
   `queue_startup_setup()` selalu mengirim job dengan `startup_secret(&Vault)`
   (`unwrap_or_default` -> string kosong bila tidak ada kredensial); `unlock("")`
-  tetap wake + klik lalu 16 brightness + 16 volume decrement berjalan.
+  tetap wake + klik lalu 16 brightness + 16 volume decrement berjalan. Bila
+  antrean HID sudah tertutup, kegagalan pengiriman dicatat warning.
 - **Resume auto-unlock.** `resume()` membuka display dengan generasi yang sama,
-  mereset baseline frame/idle, men-spawn worker HID baru, dan mengirim
-  `HidJob::Unlock { secret }` (kredensial kosong tetap wake + klik). `unlock()`
-  saat stream pause memanggil `resume()` alih-alih mengirim unlock ke worker
-  yang tidak ada.
-- **Stop prosedur.** `HidJob::Lock { ack: Option<oneshot::Sender<bool>> }`.
-  `stop_hid` membersihkan `SyncAwake`, mengirim Lock, menunggu ack
-  `HID_STOP_TIMEOUT` (2 s), join/abort worker dalam `HID_STOP_JOIN_TIMEOUT`
-  (3 s). Worker menjalankan `lock_before_stop`/`press_lock` (hold 250 ms, retry
-  sekali dengan Indigo baru bila cooldown) lebih dulu, lalu membersihkan awake.
-  `teardown(active)` berurutan: cancel upload aktif, abort wake task, clear
+  mereset baseline frame/idle, men-spawn worker HID baru, menaikkan
+  `Active.audio_epoch`, dan mengirim `HidJob::ResumeUnlock { secret, audio_epoch }`
+  (kredensial kosong tetap wake + klik). `unlock()` saat stream pause memanggil
+  `resume()` alih-alih mengirim unlock ke worker yang tidak ada.
+- **Pembatalan aman HID.** `HidHandle` membawa `tx` input, `lock_tx` prioritas,
+  `cancel: watch::Sender<bool>`, dan task. `input::pause` memakai loop
+  `sleep_until(deadline)` + `cancel.changed()` sehingga pembatalan membangunkan
+  tunggu settle segera, dan channel cancel yang tertutup mengembalikan
+  `HID_CANCELLED` (bukan dianggap selesai normal). `unlock`, `type_text`, dan
+  `startup_setup` memeriksa `cancel` di antara complete HID report/tombol
+  sehingga stop tidak meninggalkan key/button tertahan. `execute_hid_job`
+  membuang hasil dan tidak mengirim `AudioReady`/notice sukses bila cancel
+  sudah aktif.
+- **Stop prosedur.** Tidak ada lagi job `HidJob::Lock` di antrean input.
+  `stop_hid` membersihkan `SyncAwake`, mengirim `cancel = true`, mengirim ack
+  Lock lewat `lock_tx`, menunggu ack `HID_STOP_TIMEOUT` (2 s), drop `tx`/
+  `lock_tx`, lalu join/abort worker dalam `HID_STOP_JOIN_TIMEOUT` (3 s). Worker
+  `hid_worker` membuang job input yang belum dieksekusi saat cancel dan
+  melayani Lock lewat `fulfill_lock`/`lock_before_stop`/`press_lock` (hold
+  250 ms, retry sekali dengan Indigo baru bila cooldown) di
+  `connect_or_serve_lock` atau loop utama; `connect_or_serve_lock` memilih
+  `lock_rx` secara biased terhadap `Hid::connect` sehingga connect Indigo yang
+  menggantung tidak menahan Lock. `HidConnectOutcome::Connected(Box<Hid>)`
+  dipakai agar enum tidak memicu clippy `large_enum_variant`.
+- **Retry automation dan keep-awake.** Kegagalan connect Indigo sementara untuk
+  `HidJob::Startup`/`ResumeUnlock` tidak membuang job: job disimpan sebagai
+  `pending_auto` dan dicoba ulang tiap `HID_RECONNECT_BACKOFF` (1 s); setelah 3
+  kegagalan berturut-turut dikirim satu `HidNotice {kind:"warning"}` bahwa
+  otomasi masih dicoba ulang. Keep-awake clipboard memakai
+  `connect_or_serve_lock` (bukan `Hid::connect` langsung), memeriksa cancel
+  sebelum pulse, dan membungkus `keep_awake_pulse` dengan timeout
+  `KEEP_AWAKE_PULSE_TIMEOUT` (1 s); error/timeout membuang koneksi Indigo dan
+  retry setelah `HID_KEEP_AWAKE_RETRY` (5 s), sehingga pulse yang menggantung
+  tidak menahan input maupun Lock saat stop.
+- `teardown(active)` berurutan: cancel upload aktif, abort wake task, clear
   awake, `clipboard.stop().await`, `stop_hid`, lalu `media.stop().await`;
   `stop_media` memanggil `stop_hid` sebelum `media.stop()` dan drain event
   media. Shell close memberi `CLOSE_GRACE` 15 s (komentar di `src/ui/mod.rs`:
@@ -631,9 +704,9 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - Live 2027-01-02: unlock dari PC; lock manual lewat rail; resume setelah
   idle timeout berhasil auto-unlock dari layar mati ke home screen
   (`ifluent-idle-resumed-unlocked-20270102.png`, log `media stream up`
-  02:58:31Z setelah Lock 02:57:06Z). Validasi startup automation
-  brightness/volume/audio dan lock otomatis saat close/disconnect/force-close
-  tetap menunggu perangkat.
+  02:58:31Z setelah Lock 02:57:06Z). Gating audio setelah startup/resume,
+  validasi startup automation brightness/volume/audio, dan lock otomatis saat
+  close/disconnect/force-close tetap menunggu perangkat.
 
 ### 17. Re-pair menghapus `data/` dan mengulang wizard
 - Modal kabel saat device terpasang menawarkan `"Lanjut via kabel"`
@@ -762,6 +835,18 @@ sebagai event baru.
   (stall/error), `Internal::Upload` (`upload_event_is_current`). Drain
   `drain_stale_events()`/`drain_media_events()` sebelum start komponen baru.
   `MediaEvent::Stalled` generasi lama diabaikan (`stale_media_stall_is_ignored`).
+- **Audio gating & HID worker.** `Internal::AudioReady` memvalidasi
+  `generation` + `audio_epoch` (`audio_ready_is_current`); epoch naik untuk
+  tiap `Startup`/`ResumeUnlock`, hasil job cancel tidak dikirim, dan `cancel`
+  channel tertutup menolak pause lebih awal. `stop_hid` memakai `lock_tx`
+  prioritas + `cancel` watch; `connect_or_serve_lock` dan loop worker melayani
+  Lock tanpa menunggu antrean input/automation, dan keep-awake dibatasi timeout.
+  Test: `audio_ready_matches_generation_and_epoch_only`,
+  `audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`,
+  `stop_hid_cancels_then_serves_priority_lock_ahead_of_queued_input`,
+  `input::tests::cancellation_wakes_long_pauses_without_sending_anything`,
+  `input::tests::closed_cancel_channel_aborts_pause_instead_of_returning_early`,
+  `audio::tests::audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly`.
 - **Media / decoder.** `VideoBus` memberi token `stream` per `start_stream`;
   `publish_frame`/`set_rotation`/`clear_stream` menolak token lama, dan
   `MediaHandle::stop` memakai `clear_stream(token)` sehingga worker decoder,
@@ -937,7 +1022,10 @@ sebagai event baru.
   `prepare_and_pairing_guards_block_stale_wizard_work`,
   `stop_tailscale_scan_signals_cancel_and_reaps_task`,
   `rescan_tailscale_cancels_previous_and_chains_handle`,
-  `scan_commands_are_ignored_while_the_wizard_is_closed`.
+  `scan_commands_are_ignored_while_the_wizard_is_closed`,
+  `audio_ready_matches_generation_and_epoch_only`,
+  `audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`,
+  `stop_hid_cancels_then_serves_priority_lock_ahead_of_queued_input`.
   `device/ddi.rs`: `cancelled_extraction_leaves_no_cache_or_staging`.
   `device/tailscale.rs`: `cancelled_list_devices_does_not_extract_or_spawn`.
   `config.rs`: `update_if_rejects_stale_host_after_reset`.
@@ -976,7 +1064,13 @@ sebagai event baru.
   `ui/mod.rs`: `initial_rect_uses_full_work_height_and_keeps_aspect`,
   `resize_aspect_anchors_opposite_edges_and_corners`,
   `maximize_fits_work_area_without_covering_taskbar`,
-  `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`.
+  `display_changes_keep_window_inside_work_area_and_aspect_ratio`,
+  `shortcut_punctuation_and_numpad_map_to_real_hid_usages`,
+  `closing_settings_saves_a_dirty_credential_and_otherwise_closes_locally`;
+  `input.rs`: `cancellation_wakes_long_pauses_without_sending_anything`,
+  `closed_cancel_channel_aborts_pause_instead_of_returning_early`;
+  `audio.rs`: `audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly`;
+  `deps.rs`: `failure_notice_is_silent_when_ready_and_names_every_failed_prereq`.
 - **Batasan audit.** Semua race di atas ditutup di batas event/state engine dan
   diuji offline; lihat bagian 20 untuk bukti uji interaktif terbatas pada
   iPhone fisik dengan data terpisah (`target/interactive-test`), sementara alur
@@ -984,7 +1078,7 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **311 passed, 0 failed** (311 test
+- `cargo test --release` pada tree ini: **320 passed, 0 failed** (320 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
@@ -993,15 +1087,22 @@ sebagai event baru.
   batas baca clipboard, teks host 64 MB, pembersihan folder staging clipboard
   saat task dibatalkan, penulisan clipboard yang mempertahankan isi lama saat
   alokasi/gagal, AltGr bukan shortcut field/remote, notice teks host terlalu
-  besar sebagai warning sidebar, masking field wizard maksimal 18 titik, serta
-  UI baru).
+  besar sebagai warning sidebar, masking field wizard maksimal 18 titik, audio
+  gate lazy, validasi epoch/generasi AudioReady, prioritas Lock/cancellation
+  HID, timeout keep-awake, closed cancel channel, notice kegagalan dependensi,
+  shortcut punctuation/numpad, refit DPI/display/work-area, serta UI baru).
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
-  (dijalankan ulang setelah edit terakhir).
+  (dijalankan ulang setelah edit terakhir; `HidConnectOutcome` memakai
+  `Connected(Box<Hid>)` agar tidak memicu `large_enum_variant`).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
-  **70.104.064 byte**, SHA-256
+  **70.181.888 byte**, SHA-256
+  `DEBFDE3BEA64A0CB83E8734AC2B4B6F9BA908187DFD50C45BE61457EF9935F61`
+  (2027-01-02, setelah hardening HID/audio/deps/DPI; bukan binary acceptance).
+  Binary acceptance yang diuji fisik lebih awal tetap tersimpan di
+  `target\acceptance-20270102\ifluent-remote.exe`: 70.104.064 byte, SHA-256
   `B49C0CE6A26C9FC521FC9A6A9E180D99A0B12DC223BE8695765714E7B098852C`
-  (2027-01-02, commit `ffa1f29`; binary yang sama dijalankan di acceptance).
+  (commit `ffa1f29`).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -1152,6 +1253,31 @@ sebagai event baru.
   eksplisit dan meninggalkan folder/parsial yatim; sekarang stack unwind
   membersihkannya, termasuk saat file handle masih ditutup lebih dulu. Test:
   `clipboard::tests::incoming_staging_dir_is_removed_on_drop_unless_kept`.
+- **HID worker tetap bisa dihentikan saat keep-awake/connect menggantung.**
+  Branch keep-awake `hid_worker` sebelumnya memanggil `Hid::connect` dan
+  `keep_awake_pulse` langsung tanpa memilih `lock_rx`/timeout. Sekarang pulse
+  ditangani di luar `tokio::select!` setelah `turn` dikembalikan, connect
+  memakai `connect_or_serve_lock`, pulse dibatasi timeout 1 s, cancel diperiksa
+  sebelum job/pulse, dan `input::pause` mengembalikan `HID_CANCELLED` bila
+  channel cancel tertutup (sebelumnya `changed()` Err dianggap pause selesai
+  normal). Job `Startup`/`ResumeUnlock` yang gagal connect sementara di-retry
+  dengan backoff dan memberi warning sekali setelah 3 kegagalan. Test:
+  `app::tests::stop_hid_cancels_then_serves_priority_lock_ahead_of_queued_input`,
+  `input::tests::cancellation_wakes_long_pauses_without_sending_anything`,
+  `input::tests::closed_cancel_channel_aborts_pause_instead_of_returning_early`,
+  `app::tests::audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`.
+- **Dependensi gagal tidak lagi senyap.** `spawn_auto_install` dipindah dari
+  `bootstrap()` ke `ui::run` setelah window siap/`Command::Ready` dan menerima
+  callback kegagalan; `failure_notice` mengirim notice warning satu kali
+  berisi semua prereq yang gagal, mencakup ketiadaan winget, UAC/instal gagal,
+  dan layanan yang belum aktif setelah poll. Test:
+  `deps::tests::failure_notice_is_silent_when_ready_and_names_every_failed_prereq`.
+- **Perubahan monitor/DPI dan shortcut punctuation.** Handler
+  `WM_DPICHANGED`/`WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE` menjaga window tetap
+  dalam work area dengan rasio terkunci dan minimum size; `shortcut_key`
+  memetakan OEM punctuation/numpad ke usage HID nyata. Test:
+  `ui::tests::display_changes_keep_window_inside_work_area_and_aspect_ratio`,
+  `ui::tests::shortcut_punctuation_and_numpad_map_to_real_hid_usages`.
 - **Tulis clipboard gagal tidak menghapus isi clipboard lama.**
   `set_clipboard_bytes` mengalokasikan dan mengisi blok HGLOBAL
   (`alloc_global_bytes`) sebelum `OpenClipboard`/`EmptyClipboard`; kegagalan
@@ -1163,7 +1289,8 @@ sebagai event baru.
 - **Satu instance per folder exe.** `bootstrap()` mengambil named mutex
   `Local\iFluentRemote-<hash folder exe>` lewat
   `win::acquire_single_instance(exe_dir)` sebelum `AppPaths::init()` menyentuh
-  `data/` atau `deps::spawn_auto_install()` meminta UAC. Dua instance dari
+  `data/` atau `ui::run` memanggil `deps::spawn_auto_install` yang meminta UAC.
+  Dua instance dari
   folder yang sama tidak bisa berbagi `settings.json`/`key.bin`/`secrets.enc`/
   log, membuka sesi remote ganda, atau saling menghapus `data/` saat re-pair;
   instance kedua mendapat pesan jelas dan keluar. Instance portable di folder
@@ -1195,6 +1322,15 @@ sebagai event baru.
   `clipboard::tests::host_file_snapshot_rejects_size_changes_without_reading_beyond_expected`,
   `clipboard::tests::incoming_staging_dir_is_removed_on_drop_unless_kept`,
   `files::tests::upload_source_rejects_changed_size_and_bounds_inline_reads`,
+  `audio::tests::audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly`,
+  `deps::tests::failure_notice_is_silent_when_ready_and_names_every_failed_prereq`,
+  `input::tests::cancellation_wakes_long_pauses_without_sending_anything`,
+  `input::tests::closed_cancel_channel_aborts_pause_instead_of_returning_early`,
+  `app::tests::audio_ready_matches_generation_and_epoch_only`,
+  `app::tests::audio_automation_jobs_carry_their_epoch_and_input_jobs_do_not`,
+  `app::tests::stop_hid_cancels_then_serves_priority_lock_ahead_of_queued_input`,
+  `ui::tests::display_changes_keep_window_inside_work_area_and_aspect_ratio`,
+  `ui::tests::shortcut_punctuation_and_numpad_map_to_real_hid_usages`,
   serta pembaruan `finish_wizard_is_ignored_while_pair_or_prepare_runs`,
   `unlock_secret_validation_accepts_empty_pin_and_password`, dan
   `wizard_scoped_events_carry_wizard_id_and_finish_noops_when_closed`.
@@ -1236,17 +1372,20 @@ sebagai event baru.
   v1.1.0 menambahkan cached IP, unicast QU ke tiap kandidat, scan `/24`, dan
   fallback lockdown/CoreDeviceProxy. Live v1.1.0 tersambung lewat multicast
   IPv6 link-local `Widew-2.local`; `wifi_ip` IPv4 belum tersimpan pada sesi itu.
-- **Audio forwarding**: decode AAC-ELD + WASAPI + RTP audio terverifikasi offline
-  lewat unit test/clippy/build; playback nyata di speaker PC dan latency/drift
-  vs video belum diuji di perangkat.
+- **Audio forwarding**: decode AAC-ELD + WASAPI + RTP audio dan gating lazy
+  `AudioGate` (baru aktif setelah `Startup`/`ResumeUnlock` sukses) terverifikasi
+  offline lewat unit test/clippy/build; playback nyata di speaker PC dan
+  latency/drift vs video belum diuji di perangkat.
 - **Startup automation (unlock, brightness/volume terendah)**: brightness/volume
   hanya lewat tombol Consumer HID berulang (16x), bukan set absolut; butuh
   iPhone untuk memastikan level terendah dan tidak mengganggu fokus/Siri.
   Resume auto-unlock sudah terverifikasi fisik 2027-01-02 (§16); level
-  brightness/volume dan audio belum diuji.
-- **Stop/lock saat close/force-close**: `CLOSE_GRACE` 15 s dan urutan teardown
-  sudah dihitung offline; bukti Lock benar-benar sampai ke iPhone saat close
-  atau force-close belum diulang di perangkat.
+  brightness/volume, gating audio nyata, dan retry automation saat Indigo
+  sempat gagal belum diuji di perangkat.
+- **Stop/lock saat close/force-close**: `CLOSE_GRACE` 15 s, prioritas Lock
+  `lock_tx`, pembatalan `cancel`, dan timeout keep-awake sudah dihitung serta
+  diuji offline; bukti Lock benar-benar sampai ke iPhone saat close atau
+  force-close belum diulang di perangkat.
 - **Upload FileService**: upload inline 86 B dan streaming 65.536 B, kartu
   progres, dan satu banner sukses sudah terbukti di iPhone fisik (2027-01-02,
   `target/acceptance-20270102`); cancel dan file mendekati 1 GiB belum diuji
@@ -1260,9 +1399,11 @@ sebagai event baru.
   (`23ddd89`). Jalur hapus `data/` + wizard ulang tetap diverifikasi lewat test
   Engine/UI.
 - **Dependensi sistem**: `winget` harus tersedia; instalasi driver Apple dan
-  Tailscale bisa meminta UAC/administrator. Pesan kegagalan hanya di log, belum
-  ada progress dialog di UI. `tailscale.exe` child tidak difilter di Process
-  Monitor.
+  Tailscale bisa meminta UAC/administrator. Kegagalan sekarang muncul sebagai
+  notice warning satu kali di UI saat startup (plus log), tetapi belum ada
+  progress dialog saat instalasi masih berjalan. `tailscale.exe` child tidak
+  difilter di Process Monitor; prompt UAC nyata dan kegagalan dependensi belum
+  diuji di mesin bersih.
 - **Validasi fisik item milestone baru**: timeout frame-still, resume
   auto-unlock, clipboard always-active Device -> PC teks, rail top-align/gap
   setengah/urutan x sebelum -, stage corner tanpa blackbar, gating rail saat
@@ -1270,10 +1411,12 @@ sebagai event baru.
   Settings dan modal kabel (plus Batal), Settings tertutup otomatis saat prompt
   kabel tampil, fallback Wi-Fi saat unplug dan reconnect USB via `Lanjut via
   kabel`, serta tidak adanya dialog Trust ulang saat replug sudah terbukti di
-  iPhone fisik 2027-01-02 (§5, §6, §8, §16, §17). Shortcut chord, alert
-  in-screen (selain banner upload), perubahan CTA Selesai->Simpan, resize/
-  aspect-lock live, startup brightness/volume/audio, lock saat close/force-close,
-  re-pair `Ya` (wipe data + wizard ulang), geometri device model lain
-  (17/18/duo/iPad), dan performa 720p belum dijalankan fisik.
+  iPhone fisik 2027-01-02 (§5, §6, §8, §16, §17). Shortcut chord punctuation,
+  alert in-screen (selain banner upload), perubahan CTA Selesai->Simpan,
+  resize/aspect-lock live, perubahan monitor/DPI/work-area, gating audio
+  setelah startup/resume, startup brightness/volume/audio, lock saat
+  close/force-close, re-pair `Ya` (wipe data + wizard ulang), notice kegagalan
+  dependensi, geometri device model lain (17/18/duo/iPad), dan performa 720p
+  belum dijalankan fisik.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.

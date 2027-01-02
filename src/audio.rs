@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusty_aac::AacDecoder;
@@ -161,8 +161,8 @@ impl AudioPlayer {
         Self { tx, stop, thread }
     }
 
-    pub fn sender(&self) -> SyncSender<Vec<f32>> {
-        self.tx.clone()
+    pub fn try_push(&self, samples: Vec<f32>) -> bool {
+        push_frame(&self.tx, samples)
     }
 
     pub fn stop(mut self) {
@@ -170,6 +170,85 @@ impl AudioPlayer {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Gates decoded audio until the startup automation has proven the iPhone is
+/// unlocked and its brightness/volume floors were applied. The playback thread
+/// and WASAPI stream are only created on the first `enable`, so a session
+/// paused/idle or still locked never forwards audio.
+pub struct AudioGate {
+    state: Mutex<AudioGateState>,
+}
+
+struct AudioGateState {
+    player: Option<AudioPlayer>,
+    enabled: bool,
+}
+
+impl AudioGate {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(AudioGateState {
+                player: None,
+                enabled: false,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn enabled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enabled
+    }
+
+    pub fn enable(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.enabled {
+            return true;
+        }
+        state.player = Some(AudioPlayer::start());
+        state.enabled = true;
+        true
+    }
+
+    pub fn push(&self, samples: Vec<f32>) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.enabled {
+            return false;
+        }
+        state
+            .player
+            .as_ref()
+            .is_some_and(|player| player.try_push(samples))
+    }
+
+    pub fn stop(&self) {
+        let player = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.enabled = false;
+            state.player.take()
+        };
+        if let Some(player) = player {
+            player.stop();
+        }
+    }
+}
+
+impl Drop for AudioGate {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -313,5 +392,30 @@ mod tests {
             10
         );
         assert_eq!(AUDIO_QUEUE_FRAMES * 10, 240);
+    }
+
+    #[test]
+    fn audio_gate_is_lazy_drops_until_enabled_and_stops_cleanly() {
+        let gate = AudioGate::new();
+        assert!(!gate.enabled());
+        assert!(!gate.push(vec![0.0; 8]));
+        {
+            let state = gate.state.lock().unwrap();
+            assert!(state.player.is_none(), "playback thread must not start before enable");
+        }
+        assert!(gate.enable());
+        assert!(gate.enabled());
+        assert!(gate.enable(), "enable must be idempotent");
+        {
+            let state = gate.state.lock().unwrap();
+            assert!(state.player.is_some());
+        }
+        gate.stop();
+        assert!(!gate.enabled());
+        assert!(!gate.push(vec![0.0; 8]));
+        {
+            let state = gate.state.lock().unwrap();
+            assert!(state.player.is_none());
+        }
     }
 }

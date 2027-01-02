@@ -10,7 +10,6 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::audio::{AudioDecoder, AudioPlayer};
+use crate::audio::{AudioDecoder, AudioGate};
 use crate::device::Session;
 use crate::hevc::{self, HevcDepacketizer};
 use crate::input;
@@ -351,7 +350,7 @@ pub struct MediaHandle {
     video: VideoBus,
     stream: u64,
     decoder_alive: Arc<AtomicBool>,
-    audio: Option<AudioPlayer>,
+    audio: Arc<AudioGate>,
 }
 
 /// Brings up audio then video on one shared session id, binds the two UDP
@@ -492,10 +491,10 @@ pub async fn start(
         ..Default::default()
     }));
     let audio_shared = Arc::new(Mutex::new(AudioShared::default()));
-    // Audio forwarding: AAC-ELD decode plus WASAPI playback. Skipped silently
-    // if no output device exists; video and RTP/RTCP keep running either way.
-    let audio_player = AudioPlayer::start();
-    let audio_tx = audio_player.sender();
+    // Audio forwarding: AAC-ELD decode stays gated until startup automation
+    // unlocks the phone and applies brightness/volume floors. The WASAPI
+    // playback thread is created lazily by `AudioGate::enable`.
+    let audio_gate = Arc::new(AudioGate::new());
     let decoder_alive = Arc::new(AtomicBool::new(true));
     let decoder_threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(1, 4))
@@ -537,7 +536,7 @@ pub async fn start(
         tokio::spawn(audio_recv_loop(
             audio_udp.clone(),
             audio_shared.clone(),
-            audio_tx,
+            audio_gate.clone(),
             stop_rx.clone(),
         )),
         tokio::spawn(audio_liveness_loop(
@@ -562,7 +561,7 @@ pub async fn start(
         video,
         stream,
         decoder_alive,
-        audio: Some(audio_player),
+        audio: audio_gate,
     })
 }
 
@@ -574,6 +573,12 @@ async fn stop_started_stream(client: &mut DisplayServiceClient<Box<dyn ReadWrite
 }
 
 impl MediaHandle {
+    /// Unlocks PC audio forwarding once startup automation has completed.
+    /// Idempotent: repeated unlocks on one stream leave the same player alive.
+    pub fn enable_audio(&self) {
+        self.audio.enable();
+    }
+
     /// Ordered teardown: release the device session, stop the tasks, then
     /// drop the last frame so no stale screen can be painted.
     pub async fn stop(mut self) {
@@ -588,9 +593,7 @@ impl MediaHandle {
                 task.abort();
             }
         }
-        if let Some(player) = self.audio.take() {
-            player.stop();
-        }
+        self.audio.stop();
         self.video.clear_stream(self.stream);
     }
 }
@@ -851,7 +854,7 @@ async fn video_liveness_loop(
 async fn audio_recv_loop(
     audio_udp: Arc<UdpSocketHandle>,
     shared: Arc<Mutex<AudioShared>>,
-    audio_tx: SyncSender<Vec<f32>>,
+    audio_gate: Arc<AudioGate>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut decoder = AudioDecoder::new();
@@ -880,8 +883,8 @@ async fn audio_recv_loop(
         let Some(samples) = decoder.decode(au) else {
             continue;
         };
-        // drop on backpressure: never block the RTP receive loop
-        let _ = crate::audio::push_frame(&audio_tx, samples);
+        // drop while gated or on backpressure: never block the RTP loop
+        let _ = audio_gate.push(samples);
     }
 }
 
