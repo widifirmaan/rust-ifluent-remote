@@ -163,7 +163,9 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
 - **Notifikasi unlock dihapus**: `input::unlock` me-return string kosong;
   `HidJob::Unlock`/`Startup` tidak mengirim notice sukses; unlock tanpa
   kredensial/terputus tidak lagi mengisi notice. `unlock()` saat stream pause
-  memanggil `resume()` yang otomatis unlock (§16).
+  memanggil `resume()` yang otomatis unlock (§16). Bukti fisik 2027-01-02:
+  resume auto-unlock setelah lock (`ifluent-idle-resumed-unlocked-20270102.png`)
+  dan auto-unlock sesi berikutnya tidak memunculkan alert/notice aplikasi.
 
 ### 4. Clipboard keep-awake (deviasi tercatat)
 - `LOOP.md` baris 70 melarang keep-awake/input palsu secara umum. Untuk
@@ -201,6 +203,15 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   kembali iPhone -> PC, SHA-256 cocok; clipboard teks dua arah, PDF, PNG;
   keep-awake pulse; idle timeout dan resume. Teks/file/PDF/PNG PC -> iPhone
   kini lewat jalur inline 32 MiB.
+- **Bukti fisik Device -> PC teks 2027-01-02** (`target/acceptance-20270102`,
+  binary SHA-256 `B49C0CE6...7B098852C`, stream aktif sejak `04:14:37Z`):
+  pengguna menyalin `IFLUENT-DEV2PC-20270102-42` di iPhone; clipboard PC
+  berubah tepat menjadi teks itu (26 byte, SHA-256
+  `62CA3FC6153B850CF2B91A48EEFE50231564CFAF49B1E5D52D82900DCC816F2D`),
+  lalu snapshot clipboard PC dipulihkan ke format asli `1,7,13,16` dan teks
+  `abcdefghijklmnopqrstuvwxyz0123456789` (36 byte, SHA-256
+  `011FC2994E39D251141540F87A69092B3F22A86767F7283DE7EEEDB3897BEDF6`).
+  Sync selalu aktif: tidak ada tombol/toggle clipboard.
 - Batas platform yang terbukti:
   - True 1 GB iPhone -> PC tidak bisa diuji sekarang karena file terbesar di
     perangkat adalah `nascar_rumble.bin` (261.248.400 B). Kode menerima hingga
@@ -340,6 +351,20 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   sheet, confirm, dan focus field lebih dulu; selama wizard terbuka event
   kabel diabaikan sepenuhnya. Test
   `cable_detected_closes_settings_and_confirm_and_ignores_open_wizard`.
+- **Bukti visual fisik 2027-01-02** (`target/acceptance-20270102`, binary
+  SHA-256 `B49C0CE6...7B098852C`, stream iPhone 15 aktif): screenshot
+  `ifluent-current-3-20270102.png` menunjukkan stage dan rail sama-sama mulai
+  di y=76–79 (top-aligned, bukan bottom), tombol close (x) di atas minimize (-),
+  tidak ada tombol toggle clipboard di rail, dan celah stage ke glass rail
+  ~13 px (21 design px × skala 0,577; setengah nilai lama 42). Sudut
+  kanan-bawah stage rounded halus tanpa blackbar/tepi patah
+  (`ifluent-corner-check-20270102.png`). Klik Settings rail `04:21:01Z`
+  membuka sheet di tengah stage berisi Re-pair, Tailscale, field tunggal
+  `PIN / Password`, `Hentikan layar` (1 menit), `Koneksi` (Kabel), dan CTA
+  `Selesai`; kontrol unlock sampai brightness/extra tampak redup (disabled)
+  sementara settings tetap aktif; klik `04:21:21Z` menutup sheet kembali ke
+  stage (diverifikasi sampling piksel live; screenshot sheet tidak disimpan
+  karena latar iPhone menampilkan foto pribadi).
 
 ### 9. Pairing, cancel, dan error state (live + audit)
 - Pairing USB, `pair_progress`, `wizard_prepare` progress, DDI prepare,
@@ -1209,11 +1234,14 @@ sebagai event baru.
   Tailscale bisa meminta UAC/administrator. Pesan kegagalan hanya di log, belum
   ada progress dialog di UI. `tailscale.exe` child tidak difilter di Process
   Monitor.
-- **Validasi fisik item milestone baru**: timeout frame-still dan resume
-  auto-unlock sudah terbukti di iPhone fisik 2027-01-02 (§6, §16). Mode
-  kabel/USB setelah reconnect, shortcut chord, alert in-screen, geometri device
-  per model nyata (17/18/duo/iPad), radius/tepi rounded pada semua ukuran
-  window, window aspect-lock saat resize, rail gating, dan performa 720p belum
-  dijalankan tanpa iPhone.
+- **Validasi fisik item milestone baru**: timeout frame-still, resume
+  auto-unlock, clipboard always-active Device -> PC teks, rail top-align/gap
+  setengah/urutan x sebelum -, stage corner tanpa blackbar, dan gating rail
+  saat Settings terbuka sudah terbukti di iPhone fisik 2027-01-02 (§5, §6, §8,
+  §16). Mode kabel/USB setelah reconnect, tombol Re-pair + confirm yes/no,
+  penutupan Settings oleh prompt USB, penutupan Trust hanya sekali, shortcut
+  chord, alert in-screen, geometri device per model lain (17/18/duo/iPad),
+  window resize/aspect-lock live, perubahan CTA Selesai->Simpan, dan performa
+  720p belum dijalankan.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.
