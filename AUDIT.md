@@ -720,9 +720,15 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - Bukti fisik 2027-01-02: setelah re-pair dengan kabel USB tercolok, Settings
   menunjukkan `Koneksi: Kabel` dan log mencatat
   `Wi-Fi lockdown & Remote Pairing siap lewat USB`; saat kabel dicabut sesi
-  fallback ke Wi-Fi lokal (`media stream up` 04:29:14Z, §8). Transfer file
-  lewat Wi-Fi lokal/Tailscale belum diuji fisik; upload yang terbukti memakai
-  USB (§11).
+  fallback ke Wi-Fi lokal (`media stream up` 04:29:14Z, §8). Bukti fisik
+  2027-01-02 09:34-09:35 UTC dengan binary final
+  `A4099C41...15309E782` dijalankan langsung dari
+  `target\release\ifluent-remote.exe` (data live): sesi tersambung Wi-Fi
+  lokal (`Wi-Fi lokal: 6 kandidat port 62078 di LAN` -> `media stream up`
+  tanpa kabel), lalu drop 65.536 B via `WM_DROPFILES` ke window live mencatat
+  `unggah dimulai/selesai: 1 file, 65536 B ke Temporary/iFluent` dalam 0,49 s.
+  Transfer file lewat Wi-Fi lokal kini terbukti fisik; upload USB tetap bukti
+  §11; transfer file lewat Tailscale belum diuji fisik.
 
 ### 15. Audio forwarding ke PC (AAC-ELD + WASAPI)
 - Sumber protokol: `pymobiledevice3/remote/core_device/{aac_eld.py,audio_player.py,
@@ -1221,10 +1227,10 @@ sebagai event baru.
 - **Cakupan bukti.** Semua race di atas ditutup di batas event/state engine dan
   diuji offline; bukti fisik 2027-01-02 pada `target/acceptance-20270102`
   mencakup modal kabel/confirm, Trust saat re-pair setelah wipe, reconnect
-  tanpa Trust ulang saat replug biasa, wizard penuh, upload, shortcut chord,
-  alert in-screen, dan stop/lock (§8, §11, §13, §15-§18). Pengukuran beban,
-  varian model, dan jalur jaringan yang belum diuji fisik tetap tercantum di
-  bagian batas platform.
+  tanpa Trust ulang saat replug biasa, wizard penuh, upload USB + Wi-Fi lokal,
+  shortcut chord, alert in-screen, dan stop/lock (§8, §11, §13-§18).
+  Pengukuran beban, varian model, jalur Tailscale yang belum diuji fisik tetap
+  tercantum di bagian batas platform.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
 - `cargo test --release` pada tree ini: **336 passed, 0 failed** (336 test
@@ -1252,15 +1258,15 @@ sebagai event baru.
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
   **70.200.320 byte**, SHA-256
   `A4099C41261EB64ECA50FD2A12F27B622F2A60DA8C8F919286D9D6E15309E782`
-  (2027-01-02, setelah identifier RPPairing per folder `data/`). Binary yang
-  sama disalin ke `target\acceptance-20270102\ifluent-remote.exe`: 70.200.320
-  byte, SHA-256
-  `A4099C41261EB64ECA50FD2A12F27B622F2A60DA8C8F919286D9D6E15309E782`.
+  (2027-01-02, setelah identifier RPPairing per folder `data/`). Path resmi
+  binary: `target\release\ifluent-remote.exe` (dipakai langsung untuk uji
+  live; tidak ada salinan exe lain yang dipakai).
   Bukti fisik di §8-§19 diambil dengan binary acceptance sebelumnya
   (`DEBFDE3B...935F61`), dan simulasi `--no-tail` (§7) dengan binary
-  `641FA194...E44FEA`; binary final ini hanya menambah identifier RPPairing
-  per `host_id` dan test-nya, sehingga re-pair fisik dengan binary final belum
-  dijalankan; logout Tailscale nyata tetap menunggu izin pengguna.
+  `641FA194...E44FEA`; binary final ini sudah menjalani uji fisik live Wi-Fi
+  lokal + upload 65.536 B dari `target\release\ifluent-remote.exe` (§14).
+  Re-pair fisik dengan identifier RPPairing baru belum dijalankan; logout
+  Tailscale nyata tetap menunggu izin pengguna.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
