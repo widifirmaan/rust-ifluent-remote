@@ -4,12 +4,12 @@ Dokumen ini mencatat arsitektur final, keputusan implementasi, sumber referensi,
 bukti yang sudah dijalankan, dan batas platform yang tersisa. Hanya yang benar-
 benar dijalankan pada iPhone fisik (`Widew`, iPhone 15 / `iPhone15,5`, iOS 27.2
 `24B119`, UDID `00008120-0018748A0CC3601E`) yang dicatat sebagai bukti live.
-Item milestone sesudah sesi iPhone terakhir (termasuk seluruh pekerjaan
-pasca-v1.1.0: satu field kredensial, clipboard always-on, startup automation,
-audio, drag-in upload, timeout frame-still, modal konfirmasi, rail gating,
-geometri stage integer, window aspect-lock, audit race, dan hardening
-input/pemulihan file rusak) diverifikasi offline lewat unit test, `cargo clippy`,
-dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
+Item milestone sesudah v1.1.0 (satu field kredensial, clipboard always-on,
+startup automation, audio, drag-in upload, timeout frame-still, modal konfirmasi,
+rail gating, geometri stage integer, window aspect-lock, audit race, dan
+hardening input/pemulihan file rusak) sebagian sudah diverifikasi di iPhone
+fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
+`cargo clippy`, dan `cargo build --release`.
 
 ## Arsitektur final
 
@@ -288,6 +288,10 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   menghentikan sesi aktif/connecting lebih dulu supaya dialog Trust tidak
   muncul di atas mirror yang masih jalan. Test
   `single_lockdown_pair_request_reuses_connection` (lihat `src/device/usb.rs`).
+  Live 2027-01-02: dua siklus cabut/colok kabel USB saat aplikasi berjalan
+  tidak memunculkan dialog Trust lagi di iPhone (pengguna mengonfirmasi tidak
+  ada dialog Trust saat replug, `04:23Z` dan sesudahnya); pairing ulang penuh
+  tidak dijalankan karena menghapus `data/`.
 - Live pada salinan bersih `target/fresh-check` (PID 3408, tanpa `data/` lama):
   pengguna menyelesaikan wizard penuh. iPhone muncul otomatis di langkah 1,
   petunjuk Developer Mode tidak tampil saat aktif, semua perangkat Tailscale
@@ -365,6 +369,25 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   sementara settings tetap aktif; klik `04:21:21Z` menutup sheet kembali ke
   stage (diverifikasi sampling piksel live; screenshot sheet tidak disimpan
   karena latar iPhone menampilkan foto pribadi).
+- **Bukti fisik confirm Re-pair dan Settings ditutup prompt USB 2027-01-02**
+  (`target/acceptance-20270102`, window `739x1108`): dari Settings yang terbuka,
+  klik baris Re-pair `04:28:11Z` memunculkan kartu konfirmasi di dalam stage
+  (`KONFIRMASI`, `Re-pair iPhone?`, `Ya, Re-pair`, `Batal`); klik `Batal`
+  `04:28:21Z` menutup konfirmasi dan sheet Settings tetap terbuka. Sebelumnya
+  dari modal kabel, klik `Re-pair` `04:26:24Z` memunculkan konfirmasi
+  `Re-pair lewat kabel?` dengan `Ya, Re-pair`/`Batal`; `Batal` `04:26:39Z`
+  kembali ke modal kabel. Tombol `Ya, Re-pair` (wipe `data/`) tidak ditekan
+  secara fisik; jalurnya diverifikasi unit test. Lalu dengan Settings terbuka,
+  kabel USB dicabut `04:29:13Z` (`video udp recv berhenti: adapter closed`) dan
+  sesi fallback ke Wi-Fi lokal (`media stream up 04:29:14.771Z`); setelah kabel
+  dicolok kembali, Settings otomatis tertutup dan modal kabel
+  (`iPhone terhubung lewat kabel`, `Lanjut via kabel`/`Re-pair`) tampil di
+  tengah stage dengan seluruh tombol rail termasuk Settings redup. Klik
+  `Lanjut via kabel` `04:33:02Z` menutup modal dan menyambung USB
+  (`media stream up 04:33:02.917Z`, `Wi-Fi lockdown & Remote Pairing siap lewat
+  USB ... 04:33:03.193Z`). Pengguna juga mengonfirmasi tidak ada dialog Trust
+  baru saat kabel dicolok ulang (`23ddd89`). Screenshot latar berisi konten
+  pribadi dihapus setelah inspeksi.
 
 ### 9. Pairing, cancel, dan error state (live + audit)
 - Pairing USB, `pair_progress`, `wizard_prepare` progress, DDI prepare,
@@ -630,8 +653,13 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   memverifikasi pairing lama, config, secret, file scratch terhapus, host ID
   baru, dan hasil pairing basi ditolak; `repair_command_wipes_data_and_marks_wizard_active`,
   `wipe_data_removes_files_and_recreates_the_tree`.
-- Validasi fisik tombol Re-pair + confirm modal belum dijalankan (Lanjut via
-  kabel sudah).
+- Bukti fisik 2027-01-02: modal kabel `Re-pair` membuka konfirmasi
+  `Re-pair lewat kabel?` (`Ya, Re-pair`/`Batal`), `Batal` kembali ke modal
+  kabel; Settings `Re-pair` membuka konfirmasi `Re-pair iPhone?`
+  (`Ya, Re-pair`/`Batal`), `Batal` mempertahankan sheet Settings. `Lanjut via
+  kabel` menyambung ulang USB (`media stream up` + Wi-Fi lockdown siap lewat
+  USB). `Ya, Re-pair` tidak ditekan di perangkat karena menghapus `data/`;
+  jalur wipe + wizard ulang diverifikasi test Engine/UI.
 
 ### 18. Wizard iOS 27-style glass header dan in-screen alerts
 - `src/ui/wizard.rs` (commit `ff4ca6e`): tiap langkah punya `step_header`
@@ -1224,24 +1252,28 @@ sebagai event baru.
   `target/acceptance-20270102`); cancel dan file mendekati 1 GiB belum diuji
   di perangkat. Folder `iFluent` CoreDevice tetap di domain `Temporary` yang
   tidak terlihat di Files tanpa companion FileProvider.
-- **Re-pair di modal kabel/Settings**: jalur hapus `data/` + wizard ulang +
-  confirm yes/no, gating Re-pair Settings dengan presence USB, fallback unplug
-  USB ke Wi-Fi/Tailscale, dan penutupan Settings saat prompt USB muncul
-  terverifikasi dengan test Engine/UI; tombol fisiknya, unplug/replug fisik,
-  dan alur Trust prompt satu-request (`23ddd89`) belum diuji pada iPhone fisik
-  yang tersambung di sesi build terbaru.
+- **Re-pair di modal kabel/Settings**: modal konfirmasi yes/no fisik di kedua
+  entry point sudah diverifikasi (`Batal` kembali ke asal; `Ya` tidak ditekan
+  karena wipe `data/`), Settings otomatis tertutup saat modal kabel muncul,
+  unplug USB fallback ke Wi-Fi lokal, replug mendeteksi kabel dan `Lanjut via
+  kabel` menyambung USB, serta tidak ada dialog Trust baru saat replug
+  (`23ddd89`). Jalur hapus `data/` + wizard ulang tetap diverifikasi lewat test
+  Engine/UI.
 - **Dependensi sistem**: `winget` harus tersedia; instalasi driver Apple dan
   Tailscale bisa meminta UAC/administrator. Pesan kegagalan hanya di log, belum
   ada progress dialog di UI. `tailscale.exe` child tidak difilter di Process
   Monitor.
 - **Validasi fisik item milestone baru**: timeout frame-still, resume
   auto-unlock, clipboard always-active Device -> PC teks, rail top-align/gap
-  setengah/urutan x sebelum -, stage corner tanpa blackbar, dan gating rail
-  saat Settings terbuka sudah terbukti di iPhone fisik 2027-01-02 (§5, §6, §8,
-  §16). Mode kabel/USB setelah reconnect, tombol Re-pair + confirm yes/no,
-  penutupan Settings oleh prompt USB, penutupan Trust hanya sekali, shortcut
-  chord, alert in-screen, geometri device per model lain (17/18/duo/iPad),
-  window resize/aspect-lock live, perubahan CTA Selesai->Simpan, dan performa
-  720p belum dijalankan.
+  setengah/urutan x sebelum -, stage corner tanpa blackbar, gating rail saat
+  Settings terbuka/stream berhenti/modal kabel, modal konfirmasi Re-pair di
+  Settings dan modal kabel (plus Batal), Settings tertutup otomatis saat prompt
+  kabel tampil, fallback Wi-Fi saat unplug dan reconnect USB via `Lanjut via
+  kabel`, serta tidak adanya dialog Trust ulang saat replug sudah terbukti di
+  iPhone fisik 2027-01-02 (§5, §6, §8, §16, §17). Shortcut chord, alert
+  in-screen (selain banner upload), perubahan CTA Selesai->Simpan, resize/
+  aspect-lock live, startup brightness/volume/audio, lock saat close/force-close,
+  re-pair `Ya` (wipe data + wizard ulang), geometri device model lain
+  (17/18/duo/iPad), dan performa 720p belum dijalankan fisik.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.
