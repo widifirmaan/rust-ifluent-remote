@@ -220,21 +220,36 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   auto-stop karena idle. Nilai > 0 menghentikan stream + HID ketika layar
   **tidak menghasilkan frame baru** selama durasi itu; `resume` memulai lagi
   dan otomatis unlock.
-- **Timeout mengikuti frame, bukan input PC.** `VideoBus.frame_generation()`
-  di `src/video.rs` hanya naik saat `publish_frame` valid; `Active` menyimpan
-  `last_frame_gen` + `last_activity`. `tick()` memakai helper
-  `note_stream_activity` (frame baru atau window `SyncAwake` aktif
-  memperpanjang `last_activity`; klik/tombol PC tidak lagi mereset) dan
+- **Timeout mengikuti frame, bukan input PC.** `VideoBus` di `src/video.rs`
+  sekarang menghitung `FrameActivity`: grid RGB kasar 32x64 dengan 4x4 sampel
+  per sel dan ambang delta kanal 12, tanpa 5 baris teratas (status bar /
+  Dynamic Island). `activity_generation()` hanya naik saat frame pertama
+  stream atau saat rata-rata sel di luar band status bar berubah; frame
+  duplikat, noise codec, dan tick jam/baterai status bar tidak dihitung.
+  Display/rotation/clear hanya menaikkan `generation` untuk cache tekstur.
+  `Active` menyimpan `last_frame_gen` + `last_activity`; `tick()` memakai
+  `note_stream_activity` (activity baru atau window `SyncAwake` aktif
+  memperpanjang `last_activity`; klik/tombol PC tidak mereset) dan
   `idle_timeout_expired` (hanya saat `media_running && idle_seconds > 0`).
   Mengubah timeout mereset `last_activity` ke sekarang. Tidak ada perubahan
-  Auto-Lock atau keep-awake di luar sync.
+  Auto-Lock atau keep-awake di luar sync. Stop idle mencatat log info
+  `stream dihentikan: layar iPhone tidak berubah (idle timeout)`.
 - Test `frame_still_timeout_ignores_same_frame_and_pc_input`,
   `idle_timeout_cycles_minutes_and_zero_stays_always_on`,
   `idle_timeout_zero_is_always_on_and_short_values_normalize`,
+  `activity_generation_ignores_duplicates_and_status_bar_ticks`,
   `snapshot_roundtrips_frame_and_rotation_bumps_generation`.
-- Live sebelumnya (sebelum perubahan frame-still): preset idle timeout dan
-  auto-stop/resume terverifikasi; `0` tidak menghentikan stream. Perilaku
-  frame-still baru terverifikasi unit test; validasi iPhone menunggu perangkat.
+- **Bukti fisik 2027-01-02** (`target/acceptance-20270102`, binary SHA-256
+  `B49C0CE6...7B098852C`, commit `ffa1f29`, `idle_seconds: 60`): stream mulai
+  `02:54:36Z`, tick jam `02:55:00Z` diabaikan, stream berhenti otomatis
+  `02:55:47Z` dengan overlay `Stream dihentikan` + tombol `Lanjutkan Stream`
+  (`ifluent-idle-stopped-20270102.png`). Resume `02:56:27Z` membuka stream
+  lagi tanpa unlock (layar sudah terbuka). Setelah tombol Lock rail ditekan
+  `02:57:06Z` (layar mati), stream berhenti lagi `02:58:09Z`; resume
+  `02:58:31Z` mengirim auto-unlock dan iPhone terbuka ke home screen
+  (`ifluent-idle-resumed-unlocked-20270102.png`). Sesi berhenti lagi
+  `02:59:43Z` saat layar diam. Semua bukti screenshot di
+  `%LOCALAPPDATA%\Temp\opencode\ifluent-idle-*.png`.
 
 ### 7. Wizard, auto-scan, Developer Mode, Tailscale
 - Wizard langkah 1 memindai USB otomatis tiap 1500 ms; langkah 3 memindai
@@ -426,8 +441,32 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   sebagai folder `iFluent` milik user di Files. Ini dicatat sebagai batas
   platform, bukan fitur palsu. Upload ke `iFluent` di Files tetap butuh app
   pendamping iOS yang mendaftarkan FileProvider (belum ada).
-- Test offline: `files.rs` (header/inline/empty/chunk/cap/cancel) dan isolasi
-  batch upload di `app.rs`; upload nyata ke iPhone belum dijalankan.
+- **Root cause upload gagal (live 2027-01-02):** `CreateDirectory` tanpa
+  `Mode` membuat `dtfileserviced` membuat folder `0o000` milik root sehingga
+  `ProposeFile` ditolak (`Failed to create directory at path: iFluent`);
+  `GetAttributes` mengembalikan JSON di field `Attributes` berupa XPC `Data`,
+  sedangkan parser lama hanya membaca `String`, sehingga deteksi folder yang
+  sudah ada dan `file_size` ikut gagal. Perbaikan di `src/files.rs` mengikuti
+  `reference/agent-iphone/crates/agent-iphone-protocol/src/session.rs`
+  (~7591-7615): `CreateDirectory` memakai `Mode: UInt64(0o755)`,
+  `SetAttributes` menerapkan `permissions: 0o755, uid: 501, gid: 501` untuk
+  folder baru maupun folder lama yang rusak, dan `reply_attributes` menerima
+  `Data` maupun `String`. Toast error ganda dihapus (`on_upload_event` tidak
+  lagi menambah toast saat notice error sudah tampil) dan log unggah
+  ditambahkan. Test: `attributes_reply_accepts_device_data_bytes_and_strings`,
+  `directory_requests_set_mode_and_mobile_attributes`,
+  `directory_repair_detects_missing_mode_and_root_ownership`,
+  `upload_error_event_and_notice_show_one_banner`.
+- **Bukti fisik upload 2027-01-02** (`target/acceptance-20270102`, binary
+  SHA-256 `A9276AFD...3545A3E`, log `data/logs/ifluent-remote.log`):
+  upload 86 B inline (`unggah dimulai/selesai: 1 file, 86 B`) dan 65.536 B
+  streaming (`unggah selesai: 1 file, 65536 B`) berhasil ke
+  `Temporary/iFluent`; kartu `Terkirim ke iFluent 86 B · selesai` dan satu
+  banner sukses iOS-style terlihat di screenshot
+  `%LOCALAPPDATA%\Temp\opencode\ifluent-upload-clean-20270102.png`. Sesi
+  acceptance lama ditutup benar lewat `WM_CLOSE` (`engine requested exit` ->
+  `UI loop ended`). Catatan: domain `Temporary` CoreDevice tetap tidak tampil
+  di Files "On My iPhone" (root `/private/var/tmp/com.apple.CoreDevice`).
 
 ### 12. Auto-install dependensi saat launch
 - `src/deps.rs`: `Prereq { AppleUsbmux, Tailscale }`. `usbmux_ready()` mengecek
@@ -541,9 +580,12 @@ dan `cargo build --release`; validasi di perangkat menunggu iPhone tersambung.
   `request_close()` lalu menunggu event `exit` engine tanpa nested message
   loop sampai `CLOSE_GRACE`, lalu `quit()`, sehingga shutdown/logoff Windows
   menjalankan prosedur stop yang sama.
-- Live sebelumnya: unlock dari PC; lock manual lewat rail. Validasi startup
-  automation, resume auto-unlock, dan lock otomatis saat close/disconnect/
-  force-close menunggu iPhone.
+- Live 2027-01-02: unlock dari PC; lock manual lewat rail; resume setelah
+  idle timeout berhasil auto-unlock dari layar mati ke home screen
+  (`ifluent-idle-resumed-unlocked-20270102.png`, log `media stream up`
+  02:58:31Z setelah Lock 02:57:06Z). Validasi startup automation
+  brightness/volume/audio dan lock otomatis saat close/disconnect/force-close
+  tetap menunggu perangkat.
 
 ### 17. Re-pair menghapus `data/` dan mengulang wizard
 - Modal kabel saat device terpasang menawarkan `"Lanjut via kabel"`
@@ -889,7 +931,7 @@ sebagai event baru.
   validasi fisik.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **304 passed, 0 failed** (304 test
+- `cargo test --release` pada tree ini: **311 passed, 0 failed** (311 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, config/vault lock, pemulihan file rusak,
@@ -903,10 +945,10 @@ sebagai event baru.
 - `cargo clippy --all-targets -- -D warnings`: **exit 0, tanpa warning**
   (dijalankan ulang setelah edit terakhir).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
-  tertanam; **exit 0**, `target\release\ifluent-remote.exe` = **70.107.136
-  byte**, SHA-256
-  `993D1EB3026EDFB1E963614C25C67E0681411C38FEF38601AAD04DF8B0DC016E`
-  (2027-01-02 00:05:06).
+  tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
+  **70.104.064 byte**, SHA-256
+  `B49C0CE6A26C9FC521FC9A6A9E180D99A0B12DC223BE8695765714E7B098852C`
+  (2027-01-02, commit `ffa1f29`; binary yang sama dijalankan di acceptance).
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
@@ -1147,13 +1189,16 @@ sebagai event baru.
 - **Startup automation (unlock, brightness/volume terendah)**: brightness/volume
   hanya lewat tombol Consumer HID berulang (16x), bukan set absolut; butuh
   iPhone untuk memastikan level terendah dan tidak mengganggu fokus/Siri.
-  Resume auto-unlock dan penghapusan notice unlock baru terverifikasi offline.
+  Resume auto-unlock sudah terverifikasi fisik 2027-01-02 (§16); level
+  brightness/volume dan audio belum diuji.
 - **Stop/lock saat close/force-close**: `CLOSE_GRACE` 15 s dan urutan teardown
   sudah dihitung offline; bukti Lock benar-benar sampai ke iPhone saat close
   atau force-close belum diulang di perangkat.
-- **Upload FileService**: wire mengikuti `pymobiledevice3`/`go-ios`; upload nyata
-  ke iPhone, file >500 B streaming, cancel, dan isolasi batch di perangkat
-  belum dijalankan.
+- **Upload FileService**: upload inline 86 B dan streaming 65.536 B, kartu
+  progres, dan satu banner sukses sudah terbukti di iPhone fisik (2027-01-02,
+  `target/acceptance-20270102`); cancel dan file mendekati 1 GiB belum diuji
+  di perangkat. Folder `iFluent` CoreDevice tetap di domain `Temporary` yang
+  tidak terlihat di Files tanpa companion FileProvider.
 - **Re-pair di modal kabel/Settings**: jalur hapus `data/` + wizard ulang +
   confirm yes/no, gating Re-pair Settings dengan presence USB, fallback unplug
   USB ke Wi-Fi/Tailscale, dan penutupan Settings saat prompt USB muncul
@@ -1164,10 +1209,11 @@ sebagai event baru.
   Tailscale bisa meminta UAC/administrator. Pesan kegagalan hanya di log, belum
   ada progress dialog di UI. `tailscale.exe` child tidak difilter di Process
   Monitor.
-- **Validasi fisik item milestone baru**: mode kabel/USB setelah reconnect,
-  shortcut chord, alert in-screen, geometri device per model nyata (17/18/duo/
-  iPad), radius/tepi rounded pada semua ukuran window, window aspect-lock saat
-  resize, rail gating, timeout frame-still, dan performa 720p belum dijalankan
-  tanpa iPhone.
+- **Validasi fisik item milestone baru**: timeout frame-still dan resume
+  auto-unlock sudah terbukti di iPhone fisik 2027-01-02 (§6, §16). Mode
+  kabel/USB setelah reconnect, shortcut chord, alert in-screen, geometri device
+  per model nyata (17/18/duo/iPad), radius/tepi rounded pada semua ukuran
+  window, window aspect-lock saat resize, rail gating, dan performa 720p belum
+  dijalankan tanpa iPhone.
 - **Figma**: URL Figma komunitas tidak dapat diakses langsung dari lingkungan
   build; desain wizard mengikuti aturan `ui-rules` + referensi iOS 27.
