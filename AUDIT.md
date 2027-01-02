@@ -341,9 +341,16 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   `no_tail_scan_reports_simulated_logged_out_without_extracting_cli`.
   Status PC pengembang saat audit: Tailscale `1.104.5-t788384763-gd9218e278`,
   `BackendState: Running`, 3 peer. Logout fisik belum dilakukan karena
-  memerlukan izin pengguna (berisiko memutus koneksi Tailscale aktif);
-  perilaku belum-login terverifikasi unit test dan jalur simulasi `--no-tail`,
-  belum diuji fisik dengan binary final.
+  memerlukan izin pengguna (berisiko memutus koneksi Tailscale aktif); perilaku
+  belum-login terverifikasi unit test dan uji fisik dengan binary final
+  `641FA194...E44FEA` pada salinan terisolasi `target/acceptance-20270102/no-tail-wizard`
+  dengan `--no-tail`: log mencatat `simulasi Tailscale belum login aktif
+  (--no-tail)` dan `Tailscale dilewati (--no-tail)`, preflight connect gagal
+  cepat dengan `Tailscale di PC ini belum login (NeedsLogin, simulasi --no-tail)`,
+  dan Settings -> baris Tailscale membuka langkah Tailscale wizard yang
+  menampilkan alert kegagalan, hint alasan `NeedsLogin` + `Boleh dilewati atau
+  isi IP manual.`, serta field `IP manual`. Screenshot inspeksi dan folder uji
+  sudah dihapus setelah verifikasi; logout Tailscale nyata tetap tidak dilakukan.
 - Test UI: `wizard_polls_usb_and_tailscale_on_its_own`,
   `developer_guide_hides_once_mode_is_active`,
   `init_state_clears_cached_scan_lists_and_wizard_transients`.
@@ -1235,8 +1242,10 @@ sebagai event baru.
   `target\acceptance-20270102\ifluent-remote.exe`: 70.199.808 byte, SHA-256
   `641FA194D3F151F1755ABAF6602753CE2F1FB8978F5FC1F448E0AF1D80E44FEA`.
   Bukti fisik di §8-§19 diambil dengan binary acceptance sebelumnya
-  (`DEBFDE3B...935F61`); binary baru ini belum menjalani uji fisik, termasuk
-  simulasi/logout Tailscale yang menunggu izin pengguna.
+  (`DEBFDE3B...935F61`); binary final ini sudah menjalani uji fisik simulasi
+  `--no-tail` (flag, dependensi, preflight connect gagal cepat, hint + IP
+  manual di wizard Tailscale; §7), tetapi belum menjalani ulang bukti fisik
+  lain dan logout Tailscale nyata tetap menunggu izin pengguna.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
