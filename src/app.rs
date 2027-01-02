@@ -2316,6 +2316,7 @@ impl Engine {
                 return;
             }
             let count = queue.len();
+            tracing::info!("unggah dimulai: {count} file, {total} B ke Temporary/iFluent");
             send_upload_event(
                 &internal,
                 generation,
@@ -2384,6 +2385,7 @@ impl Engine {
                             cancel_once(sent, total, &name);
                             return;
                         }
+                        tracing::warn!("unggah {name} gagal: {e}");
                         send_upload_event(
                             &internal,
                             generation,
@@ -2408,6 +2410,7 @@ impl Engine {
             if cancelled() {
                 return;
             }
+            tracing::info!("unggah selesai: {ok_count} file, {total} B ke Temporary/iFluent");
             send_upload_event(
                 &internal,
                 generation,

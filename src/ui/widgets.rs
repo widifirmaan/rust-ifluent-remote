@@ -835,6 +835,38 @@ mod tests {
     }
 
     #[test]
+    fn upload_error_event_and_notice_show_one_banner() {
+        let now = Instant::now();
+        let mut state = UiState::default();
+        state.on_engine_event(
+            "upload",
+            &serde_json::json!({
+                "phase": "error",
+                "done": 0,
+                "total": 86,
+                "pct": 0,
+                "name": "a.txt",
+                "error": "File system operation failed"
+            }),
+            now,
+        );
+        assert_eq!(state.clip.kind, ClipKind::Error);
+        assert_eq!(state.clip.title, "Gagal mengirim file");
+        assert!(state.toasts.is_empty());
+        state.on_engine_event(
+            "notice",
+            &serde_json::json!({
+                "kind": "error",
+                "message": "Gagal mengirim a.txt: File system operation failed"
+            }),
+            now,
+        );
+        let entries = alert_entries(&state);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "Gagal mengirim a.txt: File system operation failed");
+    }
+
+    #[test]
     fn alerts_are_newest_first_and_capped() {
         let t0 = Instant::now();
         let mut state = UiState::default();

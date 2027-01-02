@@ -39,8 +39,77 @@ const PROGRESS_POLL: Duration = Duration::from_millis(100);
 const MAX_INLINE_DATA: u64 = 500;
 const UPLOAD_CONFIRM_LEN: usize = 32;
 const FILE_PERMISSIONS: i64 = 0o644;
+/// Explicit mode for `CreateDirectory`: dtfileserviced creates `0o000`
+/// directories when `Mode` is omitted, which later rejects uploads.
+const DIRECTORY_MODE: u64 = 0o755;
 const MOBILE_UID: i64 = 501;
 const MOBILE_GID: i64 = 501;
+
+fn get_attributes_request(session: &str, path: &str) -> XPCObject {
+    xpc!({
+        "Cmd": "FileSystemOperation",
+        "OperationType": "GetAttributes",
+        "SessionID": session,
+        "Path": path,
+        "FollowSymlinks": true,
+    })
+}
+
+fn create_directory_request(session: &str, path: &str) -> XPCObject {
+    xpc!({
+        "Cmd": "FileSystemOperation",
+        "OperationType": "CreateDirectory",
+        "SessionID": session,
+        "Path": path,
+        "Mode": XPCObject::UInt64(DIRECTORY_MODE),
+    })
+}
+
+fn set_attributes_request(session: &str, path: &str) -> Result<XPCObject, String> {
+    let payload = serde_json::json!({
+        "permissions": DIRECTORY_MODE,
+        "uid": MOBILE_UID,
+        "gid": MOBILE_GID,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Serialisasi atribut folder gagal: {e}"))?;
+    Ok(xpc!({
+        "Cmd": "FileSystemOperation",
+        "OperationType": "SetAttributes",
+        "SessionID": session,
+        "Path": path,
+        "Attributes": XPCObject::Data(bytes),
+    }))
+}
+
+/// `GetAttributes` returns its JSON payload as XPC Data (bytes); some
+/// reference clients also tolerate a string. Accept both so attribute checks
+/// work against every dtfileserviced reply shape.
+fn reply_attributes(reply: &Value) -> Option<serde_json::Value> {
+    let raw = reply.as_dictionary()?.get("Attributes")?;
+    let parsed: serde_json::Value = if let Some(bytes) = raw.as_data() {
+        serde_json::from_slice(bytes).ok()?
+    } else {
+        serde_json::from_str(raw.as_string()?).ok()?
+    };
+    parsed.is_object().then_some(parsed)
+}
+
+fn directory_needs_repair(attrs: &serde_json::Value) -> bool {
+    let mode = attrs
+        .get("permissions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let uid = attrs.get("uid").and_then(|v| v.as_u64());
+    let gid = attrs.get("gid").and_then(|v| v.as_u64());
+    (mode & 0o700) != 0o700
+        || uid.is_some_and(|u| u != MOBILE_UID as u64)
+        || gid.is_some_and(|g| g != MOBILE_GID as u64)
+}
+
+fn is_directory_attrs(attrs: &serde_json::Value) -> bool {
+    attrs.get("fileType").and_then(|v| v.as_str()) == Some("directory")
+}
 
 /// File-service domains (pymobiledevice3 `file_service.py::Domain`):
 /// `Temporary` needs no identifier and is the only domain CoreDevice grants a
@@ -195,79 +264,59 @@ impl FileService {
             .ok_or_else(|| "GetRealPath tidak memberi RealPath.".to_string())
     }
 
+    async fn get_attributes(&mut self, path: &str) -> Option<serde_json::Value> {
+        let reply = self
+            .request(get_attributes_request(self.session.as_str(), path))
+            .await
+            .ok()?;
+        reply_attributes(&reply)
+    }
+
     /// Reads a file's size from `GetAttributes` (JSON with a `size` field) so
     /// the clipboard layer can show an aggregate progress total before the
     /// first data byte arrives. `None` when the device will not answer.
     pub async fn file_size(&mut self, path: &str) -> Option<u64> {
-        let reply = self
-            .request(xpc!({
-                "Cmd": "FileSystemOperation",
-                "OperationType": "GetAttributes",
-                "SessionID": self.session.as_str(),
-                "Path": path,
-                "FollowSymlinks": true,
-            }))
-            .await
-            .ok()?;
-        let raw = reply
-            .as_dictionary()?
-            .get("Attributes")?
-            .as_string()?;
-        let json: serde_json::Value = serde_json::from_str(raw).ok()?;
-        json.get("size")?.as_u64()
+        let attrs = self.get_attributes(path).await?;
+        attrs.get("size")?.as_u64()
     }
 
     /// Creates a directory relative to the session's domain root.
     pub async fn create_directory(&mut self, path: &str) -> Result<(), String> {
-        self.request(xpc!({
-            "Cmd": "FileSystemOperation",
-            "OperationType": "CreateDirectory",
-            "SessionID": self.session.as_str(),
-            "Path": path,
-        }))
-        .await
-        .map(|_| ())
+        self.request(create_directory_request(self.session.as_str(), path))
+            .await
+            .map(|_| ())
     }
 
-    /// Creates `path` (and the parent `iFluent` folder when needed). An
-    /// already-existing directory is not an error.
+    /// dtfileserviced creates files and folders owned by root even when the
+    /// session user is mobile. Apply explicit permissions and mobile
+    /// ownership after creating or repairing a directory.
+    async fn set_directory_attributes(&mut self, path: &str) -> Result<(), String> {
+        self.request(set_attributes_request(self.session.as_str(), path)?)
+            .await
+            .map(|_| ())
+    }
+
+    /// Creates `path` when absent and repairs an existing directory (mode or
+    /// ownership) so uploads inside it succeed. An already-existing directory
+    /// is not an error.
     pub async fn ensure_directory(&mut self, path: &str) -> Result<(), String> {
         match self.create_directory(path).await {
-            Ok(()) => Ok(()),
+            Ok(()) => self.set_directory_attributes(path).await,
             Err(error) => {
-                if self.is_directory(path).await {
-                    Ok(())
-                } else {
-                    Err(error)
+                let Some(attrs) = self.get_attributes(path).await else {
+                    return Err(error);
+                };
+                if !is_directory_attrs(&attrs) {
+                    return Err(error);
                 }
+                if directory_needs_repair(&attrs) {
+                    if let Err(repair) = self.set_directory_attributes(path).await {
+                        tracing::warn!("perbaikan atribut folder {path} dilewati: {repair}");
+                    }
+                }
+                Ok(())
             }
         }
-    }
-
-    async fn is_directory(&mut self, path: &str) -> bool {
-        let Ok(reply) = self
-            .request(xpc!({
-                "Cmd": "FileSystemOperation",
-                "OperationType": "GetAttributes",
-                "SessionID": self.session.as_str(),
-                "Path": path,
-                "FollowSymlinks": true,
-            }))
-            .await
-        else {
-            return false;
-        };
-        let Some(raw) = reply
-            .as_dictionary()
-            .and_then(|d| d.get("Attributes"))
-            .and_then(|v| v.as_string())
-        else {
-            return false;
-        };
-        serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .and_then(|json| json.get("fileType").and_then(|v| v.as_str()).map(str::to_string))
-            .is_some_and(|kind| kind == "directory")
     }
 
     /// Requests a fresh file slot at `path`. Returns the response token and
@@ -652,6 +701,71 @@ mod tests {
 
         let ok = plist_dict(&[("NewSessionID", Value::String("s".into()))]);
         assert_eq!(error_from_response(&ok), None);
+    }
+
+    #[test]
+    fn attributes_reply_accepts_device_data_bytes_and_strings() {
+        let json = br#"{"fileType":"directory","size":86,"permissions":493}"#;
+        let as_data = plist_dict(&[("Attributes", Value::Data(json.to_vec()))]);
+        let attrs = reply_attributes(&as_data).expect("data attributes");
+        assert_eq!(attrs["fileType"], "directory");
+        assert_eq!(attrs["size"], 86);
+
+        let as_string = plist_dict(&[(
+            "Attributes",
+            Value::String(String::from_utf8(json.to_vec()).unwrap()),
+        )]);
+        let attrs = reply_attributes(&as_string).expect("string attributes");
+        assert_eq!(attrs["permissions"], 0o755);
+        assert!(is_directory_attrs(&attrs));
+
+        let malformed = plist_dict(&[("Attributes", Value::Data(b"not json".to_vec()))]);
+        assert!(reply_attributes(&malformed).is_none());
+        let scalar = plist_dict(&[("Attributes", Value::Data(b"[]".to_vec()))]);
+        assert!(reply_attributes(&scalar).is_none());
+    }
+
+    #[test]
+    fn directory_requests_set_mode_and_mobile_attributes() {
+        let mkdir = create_directory_request("sid", "iFluent");
+        let dict = mkdir.as_dictionary().expect("dict");
+        assert_eq!(
+            dict.get("OperationType").and_then(|v| v.as_string()),
+            Some("CreateDirectory")
+        );
+        assert_eq!(
+            dict.get("Mode"),
+            Some(&XPCObject::UInt64(DIRECTORY_MODE))
+        );
+        assert_eq!(DIRECTORY_MODE, 0o755);
+
+        let attrs = set_attributes_request("sid", "iFluent").expect("request");
+        let dict = attrs.as_dictionary().expect("dict");
+        assert_eq!(
+            dict.get("OperationType").and_then(|v| v.as_string()),
+            Some("SetAttributes")
+        );
+        let Some(XPCObject::Data(bytes)) = dict.get("Attributes") else {
+            panic!("Attributes must be JSON data");
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+        assert_eq!(parsed["permissions"], 0o755);
+        assert_eq!(parsed["uid"], MOBILE_UID);
+        assert_eq!(parsed["gid"], MOBILE_GID);
+    }
+
+    #[test]
+    fn directory_repair_detects_missing_mode_and_root_ownership() {
+        let healthy = serde_json::json!({"permissions": 0o755, "uid": 501, "gid": 501});
+        assert!(!directory_needs_repair(&healthy));
+        let owner_rw = serde_json::json!({"permissions": 0o700, "uid": 501, "gid": 501});
+        assert!(!directory_needs_repair(&owner_rw));
+        let zero_mode = serde_json::json!({"permissions": 0, "uid": 501, "gid": 501});
+        assert!(directory_needs_repair(&zero_mode));
+        let root_owned = serde_json::json!({"permissions": 0o755, "uid": 0, "gid": 0});
+        assert!(directory_needs_repair(&root_owned));
+        let unknown_owner = serde_json::json!({"permissions": 0o755});
+        assert!(!directory_needs_repair(&unknown_owner));
     }
 
     #[test]

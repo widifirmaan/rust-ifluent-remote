@@ -1351,11 +1351,6 @@ impl UiState {
         } else if phase == "error" {
             self.clip.title = "Gagal mengirim file".into();
         }
-        if let Some(err) = ev.get("error").and_then(Value::as_str) {
-            if !err.is_empty() {
-                self.toast(err, ToastKind::Error, now);
-            }
-        }
     }
 
     // ---- engine events ---------------------------------------------------
