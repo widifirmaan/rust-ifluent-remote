@@ -11,7 +11,7 @@ use super::render::{
     clip_hits_to_stage, local_hit, CursorKind, Geo, Hit, HitAction, Renderer, BLUE, INK, INK2,
 };
 use super::state::{ConfirmKind, FocusField, ProgressBox, UiState};
-use super::text::{Span, TextSpec};
+use super::text::{Span, TextEngine, TextSpec};
 use super::widgets::with_alpha;
 
 const CARD_W: f32 = 722.0;
@@ -347,6 +347,35 @@ fn masked_input(text: &str) -> String {
     "•".repeat(text.chars().count().min(18))
 }
 
+/// Fits an input row's label and value/placeholder into the row width in
+/// pixels. The label keeps its natural width first; the value gets whatever
+/// remains instead of the label being squeezed by a long placeholder.
+fn fit_input_row(
+    text: &mut TextEngine,
+    label: &str,
+    raw_value: &str,
+    placeholder: &str,
+    masked: bool,
+    row_width: f32,
+    s: f32,
+) -> (String, String, [u8; 4]) {
+    let inner_w = row_width - 64.0 * s;
+    let label_max = (inner_w - 120.0 * s - 20.0 * s).max(0.0);
+    let label = text.fit_single_line(label, 28.0 * s, 500, INK, 36.0 * s, label_max);
+    let label_spec = TextSpec::single(label.clone(), 28.0 * s, 500, INK, 36.0 * s);
+    let (label_w, _) = text.measure(&label_spec);
+    let max_input_w = (inner_w - label_w - 20.0 * s).max(0.0);
+    let (shown, color) = if raw_value.is_empty() {
+        (placeholder.to_string(), [17, 17, 20, 82])
+    } else if masked {
+        (masked_input(raw_value), INK)
+    } else {
+        (raw_value.to_string(), INK)
+    };
+    let shown = text.fit_single_line(&shown, 28.0 * s, 500, color, 36.0 * s, max_input_w);
+    (label, shown, color)
+}
+
 impl Renderer {
     fn layout_wizard(&mut self, state: &UiState, s: f32, content_w: f32) -> (Vec<Op>, f32) {
         let mut b = Builder::new(self, s, content_w);
@@ -488,7 +517,7 @@ impl Renderer {
                     "PIN / Password",
                     FocusField::Cred,
                     &state.wizard_secret,
-                    "4-8 digit atau password (kosong = tanpa)",
+                    "4–8 digit / password",
                     true,
                 ));
                 if let Some(e) = &state.cred_error {
@@ -1036,13 +1065,15 @@ impl Renderer {
                     paint::fill_rr(target, rr, ROW_RADIUS * s, if hot { paint::rgb(244, 246, 250) } else { paint::rgb(255, 255, 255) });
                     paint::stroke_rr(target, rr, ROW_RADIUS * s, Color::from_rgba8(0, 0, 0, 14), 1.0 * s);
 
-                    let trailing_w: f32;
-                    match &row.trailing {
+                    let inner_w = rr.width() - 64.0 * s;
+                    let label_spec = match &row.trailing {
                         Trailing::Action(label) => {
                             let spec = TextSpec::single(label.clone(), 28.0 * s, 600, BLUE, 36.0 * s);
                             let (aw, ah) = self.text.measure(&spec);
-                            trailing_w = aw / s;
                             self.text.draw(target, &spec, rr.right() - 32.0 * s - aw, ry * s + (86.0 * s - ah) / 2.0);
+                            let label_max = (inner_w - aw - 20.0 * s).max(0.0);
+                            let label = self.text.fit_single_line(&row.label, 28.0 * s, 500, INK, 36.0 * s, label_max);
+                            TextSpec::single(label, 28.0 * s, 500, INK, 36.0 * s)
                         }
                         Trailing::Input { field, text, placeholder, masked } => {
                             let focused = state.focus == *field;
@@ -1050,24 +1081,18 @@ impl Renderer {
                                 let ring = rect_ltrb(rr.left() - 1.5 * s, rr.top() - 1.5 * s, rr.right() + 1.5 * s, rr.bottom() + 1.5 * s);
                                 paint::stroke_rr(target, ring, (ROW_RADIUS + 1.5) * s, paint::color(BLUE), 3.0 * s);
                             }
-                            let (shown, color) = if text.is_empty() {
-                                (placeholder.clone(), [17, 17, 20, 82])
-                            } else if *masked {
-                                (masked_input(text), INK)
-                            } else {
-                                (text.clone(), INK)
-                            };
-                            // Keep the value inside the row and leave room for
-                            // the row label's ellipsis when the value is long.
-                            let max_input_w = (rr.width() - 124.0 * s).max(0.0);
-                            let shown = self.text.fit_single_line(
-                                &shown,
-                                28.0 * s,
-                                500,
-                                color,
-                                36.0 * s,
-                                max_input_w,
+                            // Give the label its natural width first, then fit
+                            // the value or placeholder into the remaining row.
+                            let (label, shown, color) = fit_input_row(
+                                &mut self.text,
+                                &row.label,
+                                text,
+                                placeholder,
+                                *masked,
+                                rr.width(),
+                                s,
                             );
+                            let label_spec = TextSpec::single(label, 28.0 * s, 500, INK, 36.0 * s);
                             let spec = TextSpec::single(shown, 28.0 * s, 500, color, 36.0 * s);
                             let (iw, ih) = self.text.measure(&spec);
                             let ix = rr.right() - 32.0 * s - iw;
@@ -1087,7 +1112,6 @@ impl Renderer {
                                 );
                             }
                             self.text.draw(target, &spec, ix, iy);
-                            trailing_w = iw / s;
                             if focused && !state.field_selected {
                                 let elapsed = now.saturating_duration_since(state.field_blink).as_secs_f32();
                                 if elapsed % 1.06 < 0.53 {
@@ -1100,11 +1124,9 @@ impl Renderer {
                                     paint::fill_rr(target, caret, 1.5 * s, paint::color(BLUE));
                                 }
                             }
+                            label_spec
                         }
-                    }
-                    let label_max = rr.width() - 64.0 * s - trailing_w * s - 20.0 * s;
-                    let label = self.text.fit_single_line(&row.label, 28.0 * s, 500, INK, 36.0 * s, label_max.max(0.0));
-                    let label_spec = TextSpec::single(label, 28.0 * s, 500, INK, 36.0 * s);
+                    };
                     let (_, lh) = self.text.measure(&label_spec);
                     self.text.draw(target, &label_spec, rr.left() + 32.0 * s, ry * s + (86.0 * s - lh) / 2.0);
 
@@ -1315,5 +1337,33 @@ mod tests {
         assert_eq!(masked_input(""), "");
         assert_eq!(masked_input("1234"), "••••");
         assert_eq!(masked_input(&"x".repeat(4096)).chars().count(), 18);
+    }
+
+    #[test]
+    fn credential_row_keeps_label_and_placeholder_readable() {
+        let mut text = TextEngine::new();
+        // Scale of a 739x1108 window (the acceptance window that exposed the bug).
+        let s = 1108.0 / 1920.0;
+        let row_w = (CARD_W - 2.0 * CARD_PAD_X) * s;
+        let (label, shown, _) = fit_input_row(
+            &mut text,
+            "PIN / Password",
+            "",
+            "4–8 digit / password",
+            true,
+            row_w,
+            s,
+        );
+        assert_eq!(label, "PIN / Password");
+        assert_eq!(shown, "4–8 digit / password");
+        let (label_w, _) =
+            text.measure(&TextSpec::single(label, 28.0 * s, 500, INK, 36.0 * s));
+        let (shown_w, _) =
+            text.measure(&TextSpec::single(shown, 28.0 * s, 500, INK, 36.0 * s));
+        let inner_w = row_w - 64.0 * s;
+        assert!(
+            label_w + shown_w + 20.0 * s <= inner_w + 0.5,
+            "label and placeholder must not overlap"
+        );
     }
 }

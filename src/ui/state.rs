@@ -175,6 +175,20 @@ pub struct ProgressBox {
     pub message: String,
 }
 
+/// Maps engine progress stage keys to the heading shown in the pairing card.
+/// Unknown keys stay out of the UI instead of leaking protocol identifiers.
+fn pair_stage_label(stage: &str) -> &'static str {
+    match stage {
+        "connecting" => "Menghubungkan",
+        "waiting_trust" => "Menunggu Trust",
+        "waiting_unlock" => "iPhone terkunci",
+        "saving" => "Menyimpan pairing",
+        "remote_pairing" => "Menyiapkan Remote Pairing",
+        "wifi_enable" => "Mengaktifkan Wi-Fi",
+        _ => "Memproses…",
+    }
+}
+
 pub struct UiState {
     pub wizard_done: bool,
     pub has_pairing: bool,
@@ -1383,9 +1397,8 @@ impl UiState {
                 if self.wizard_event_is_current(ev) && self.pair_running && !self.pair_cancelled {
                     let stage = str_field(ev, "stage");
                     let message = str_field(ev, "message");
-                    let text = if stage.is_empty() { "Memproses…" } else { stage };
                     self.pair_progress = Some(ProgressBox {
-                        stage: text.to_string(),
+                        stage: pair_stage_label(stage).to_string(),
                         message: message.to_string(),
                     });
                 }
@@ -2602,10 +2615,10 @@ mod tests {
         s.pair_running = true;
         s.on_engine_event(
             "pair_progress",
-            &json!({"wizardId": first_id, "stage":"trust", "message":"ok"}),
+            &json!({"wizardId": first_id, "stage":"waiting_trust", "message":"ok"}),
             now,
         );
-        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
+        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "Menunggu Trust");
 
         let _ = s.close_wizard();
         let cmds = s.open_wizard_at(1, now);
@@ -2946,7 +2959,7 @@ mod tests {
             now,
         );
         let p = s.pair_progress.as_ref().unwrap();
-        assert_eq!(p.stage, "connecting");
+        assert_eq!(p.stage, "Menghubungkan");
         assert_eq!(p.message, "Mencari iPhone");
     }
 
@@ -2987,10 +3000,10 @@ mod tests {
         s.pair_running = true;
         s.on_engine_event(
             "pair_progress",
-            &json!({"wizardId": 1, "stage": "trust", "message": "live"}),
+            &json!({"wizardId": 1, "stage": "waiting_trust", "message": "live"}),
             now,
         );
-        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
+        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "Menunggu Trust");
     }
 
     #[test]
@@ -3066,10 +3079,22 @@ mod tests {
         s.pair_running = true;
         s.on_engine_event(
             "pair_progress",
-            &json!({"stage":"trust","message":"Menunggu Trust"}),
+            &json!({"stage":"waiting_trust","message":"Menunggu Trust"}),
             now,
         );
-        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "trust");
+        assert_eq!(s.pair_progress.as_ref().unwrap().stage, "Menunggu Trust");
+    }
+
+    #[test]
+    fn pair_stage_keys_render_as_user_facing_headings() {
+        assert_eq!(pair_stage_label("connecting"), "Menghubungkan");
+        assert_eq!(pair_stage_label("waiting_trust"), "Menunggu Trust");
+        assert_eq!(pair_stage_label("waiting_unlock"), "iPhone terkunci");
+        assert_eq!(pair_stage_label("saving"), "Menyimpan pairing");
+        assert_eq!(pair_stage_label("remote_pairing"), "Menyiapkan Remote Pairing");
+        assert_eq!(pair_stage_label("wifi_enable"), "Mengaktifkan Wi-Fi");
+        assert_eq!(pair_stage_label("internal_key"), "Memproses…");
+        assert_eq!(pair_stage_label(""), "Memproses…");
     }
 
     #[test]
