@@ -281,6 +281,17 @@ fn remote_pairing_service_error(e: &IdeviceError) -> String {
     }
 }
 
+fn fresh_pairing_file(host_id: &str, sending_host: &str) -> RpPairingFile {
+    // The iPhone keys its RPPairing record by this identifier. Deriving it
+    // from the computer name makes every data/ folder on one PC (for example
+    // the live app and an acceptance copy) overwrite the same trust record.
+    // host_id is random per data/ folder and swapped on re-pair, so each
+    // install keeps its own pairing while sendingHost stays human-readable.
+    let mut pairing = RpPairingFile::generate(sending_host);
+    pairing.identifier = host_id.to_string();
+    pairing
+}
+
 /// Full USB pairing: lockdown pair (with Trust prompt), usbmuxd record save,
 /// device info read, then RPPairing over the `remotepairingdeviced` lockdown
 /// service. Returns the records the vault stores.
@@ -452,7 +463,7 @@ where
         let mut rpc = service
             .into_client(sending_host)
             .map_err(|e| format!("Gagal membuka kanal RPPairing: {e}"))?;
-        let mut rpf = RpPairingFile::generate(sending_host);
+        let mut rpf = fresh_pairing_file(host_id, sending_host);
         match tokio::time::timeout(
             RP_CONNECT_TIMEOUT,
             rpc.connect(&mut rpf, async || "000000".to_string()),
@@ -819,6 +830,18 @@ mod tests {
         assert!(remote_pairing_service_error(&IdeviceError::DeveloperModeNotEnabled).contains("Developer Mode"));
         assert!(remote_pairing_service_error(&IdeviceError::ImageNotMounted).contains("Developer Mode"));
         assert!(remote_pairing_service_error(&IdeviceError::Timeout).contains("remotepairingdeviced"));
+    }
+
+    #[test]
+    fn pairing_identifier_is_scoped_to_data_host_id() {
+        let first = fresh_pairing_file("11111111-1111-4111-8111-111111111111", "BENCH-PC");
+        let second = fresh_pairing_file("22222222-2222-4222-8222-222222222222", "BENCH-PC");
+        assert_eq!(first.identifier, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(second.identifier, "22222222-2222-4222-8222-222222222222");
+        assert_ne!(first.identifier, second.identifier);
+        assert_ne!(first.public_key_bytes(), second.public_key_bytes());
+        let reparsed = RpPairingFile::from_bytes(&first.to_bytes()).unwrap();
+        assert_eq!(reparsed.identifier, first.identifier);
     }
 
     #[test]

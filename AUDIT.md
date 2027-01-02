@@ -493,6 +493,21 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
 - `wizard_paired` hanya di-set pada `PairDone Ok` (lewat `record_pair_done`);
   `start_pair` selalu clear dulu; `on_wizard_close` membatalkan prepare/pair
   yang sedang berjalan dengan menaikkan epoch masing-masing.
+- **Identifier RPPairing per folder `data/`.** Sebelumnya
+  `RpPairingFile::generate(sending_host)` menurunkan identifier (accountID di
+  iPhone) dari `COMPUTERNAME`; dua folder `data/` di PC yang sama (misalnya
+  live `target/release` dan acceptance `target/acceptance-20270102`) memakai
+  identifier sama sehingga pairing ulang satu folder menimpa record RPPairing
+  folder lain. Teramati 2027-01-02 09:15/09:18/09:21 UTC dengan binary
+  `641FA194...E44FEA`: salinan acceptance ditolak
+  `RPPairing validate_pairing ditolak iPhone: Pair verify failed` baik lewat
+  Wi-Fi lokal maupun Tailscale. `usb::fresh_pairing_file` sekarang memakai
+  `Settings.host_id` (UUID acak per `data/`, berganti saat re-pair) sebagai
+  identifier dan tetap memakai `sending_host` untuk `sendingHost`/nama
+  perangkat; record lama di `secrets.enc` tetap dipakai apa adanya untuk
+  reconnect. Test `pairing_identifier_is_scoped_to_data_host_id`. Re-pair
+  fisik dengan identifier baru belum dijalankan (butuh Trust + passcode
+  pengguna).
 
 ### 10. Stage device dinamis, radius sesuai model, dan render 720p
 - `src/specs.rs`: tabel product type iPhone/iPad termasuk seri 18:
@@ -1212,14 +1227,14 @@ sebagai event baru.
   bagian batas platform.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **335 passed, 0 failed** (335 test
+- `cargo test --release` pada tree ini: **336 passed, 0 failed** (336 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, status backend Tailscale belum login/`Peer:
   null`/pesan spesifik, preflight `ensure_ready`, teardown grace/abort CLI
   Tailscale, flag simulasi `--no-tail` (parser, status tanpa ekstrak CLI,
   skip prerequisite dependensi, scan engine), hint + IP manual wizard saat
-  logout dan pemulihan auto-scan,
+  logout dan pemulihan auto-scan, identifier RPPairing per `host_id`,
   config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
@@ -1235,17 +1250,17 @@ sebagai event baru.
   `Connected(Box<Hid>)` agar tidak memicu `large_enum_variant`).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
-  **70.199.808 byte**, SHA-256
-  `641FA194D3F151F1755ABAF6602753CE2F1FB8978F5FC1F448E0AF1D80E44FEA`
-  (2027-01-02, setelah hardening Tailscale belum-login/preflight/teardown dan
-  flag simulasi `--no-tail`). Binary yang sama disalin ke
-  `target\acceptance-20270102\ifluent-remote.exe`: 70.199.808 byte, SHA-256
-  `641FA194D3F151F1755ABAF6602753CE2F1FB8978F5FC1F448E0AF1D80E44FEA`.
+  **70.200.320 byte**, SHA-256
+  `A4099C41261EB64ECA50FD2A12F27B622F2A60DA8C8F919286D9D6E15309E782`
+  (2027-01-02, setelah identifier RPPairing per folder `data/`). Binary yang
+  sama disalin ke `target\acceptance-20270102\ifluent-remote.exe`: 70.200.320
+  byte, SHA-256
+  `A4099C41261EB64ECA50FD2A12F27B622F2A60DA8C8F919286D9D6E15309E782`.
   Bukti fisik di §8-§19 diambil dengan binary acceptance sebelumnya
-  (`DEBFDE3B...935F61`); binary final ini sudah menjalani uji fisik simulasi
-  `--no-tail` (flag, dependensi, preflight connect gagal cepat, hint + IP
-  manual di wizard Tailscale; §7), tetapi belum menjalani ulang bukti fisik
-  lain dan logout Tailscale nyata tetap menunggu izin pengguna.
+  (`DEBFDE3B...935F61`), dan simulasi `--no-tail` (§7) dengan binary
+  `641FA194...E44FEA`; binary final ini hanya menambah identifier RPPairing
+  per `host_id` dan test-nya, sehingga re-pair fisik dengan binary final belum
+  dijalankan; logout Tailscale nyata tetap menunggu izin pengguna.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`
