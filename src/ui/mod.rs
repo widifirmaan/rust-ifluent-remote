@@ -1796,6 +1796,7 @@ pub fn run(
     video: VideoBus,
     config: Arc<ConfigStore>,
     vault: Arc<Vault>,
+    no_tail: bool,
 ) -> ! {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1811,6 +1812,7 @@ pub fn run(
         video.clone(),
         emit,
         crate::device::sending_host(),
+        no_tail,
     );
     runtime.spawn(engine.run(cmd_rx));
 
@@ -1911,7 +1913,7 @@ pub fn run(
     // window can receive events: winget installs Apple Mobile Device Support
     // and Tailscale only when either is missing, and failures surface as a
     // warning notice instead of staying only in the log file.
-    crate::deps::spawn_auto_install(move |failed| {
+    crate::deps::spawn_auto_install(no_tail, move |failed| {
         if let Some(message) = crate::deps::failure_notice(&failed) {
             emit_for_deps("notice", serde_json::json!({ "kind": "warning", "message": message }));
         }

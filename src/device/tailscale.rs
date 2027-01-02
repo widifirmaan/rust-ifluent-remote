@@ -23,6 +23,10 @@ use tokio::sync::watch;
 /// a console window behind the frameless UI.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Error returned for every Tailscale status query while the `--no-tail`
+/// simulation flag is active; it never extracts or spawns the embedded CLI.
+pub(crate) const NO_TAIL_SIMULATION_ERROR: &str = "Tailscale di PC ini belum login (NeedsLogin, simulasi --no-tail). Matikan flag --no-tail atau login ke Tailscale, lalu coba lagi.";
+
 const EMBEDDED_CLI: &[u8] = include_bytes!("../vendor/tailscale.exe");
 const EMBEDDED_CLI_NAME: &str = "tailscale.exe";
 const EMBEDDED_CLI_SHA256: &str =
@@ -411,9 +415,13 @@ async fn find_binary(tools_dir: &Path, cancel: &mut watch::Receiver<bool>) -> Op
 async fn status_raw(
     tools_dir: &Path,
     cancel: &mut watch::Receiver<bool>,
+    no_tail: bool,
 ) -> Result<String, String> {
     if *cancel.borrow() {
         return Err(TAILSCALE_CANCELLED.to_string());
+    }
+    if no_tail {
+        return Err(NO_TAIL_SIMULATION_ERROR.to_string());
     }
     let bin = find_binary(tools_dir, cancel).await.ok_or_else(|| {
         if *cancel.borrow() {
@@ -560,8 +568,9 @@ fn devices_from_status(status: StatusJson) -> Result<Vec<TailscaleDevice>, Strin
 pub async fn list_devices(
     tools_dir: &Path,
     cancel: &mut watch::Receiver<bool>,
+    no_tail: bool,
 ) -> Result<Vec<TailscaleDevice>, String> {
-    let raw = status_raw(tools_dir, cancel).await?;
+    let raw = status_raw(tools_dir, cancel, no_tail).await?;
     parse_status(&raw)
 }
 
@@ -571,8 +580,9 @@ pub async fn list_devices(
 pub async fn ensure_ready(
     tools_dir: &Path,
     cancel: &mut watch::Receiver<bool>,
+    no_tail: bool,
 ) -> Result<(), String> {
-    let raw = status_raw(tools_dir, cancel).await?;
+    let raw = status_raw(tools_dir, cancel, no_tail).await?;
     ensure_ready_from_status(&raw)
 }
 
@@ -714,9 +724,28 @@ mod tests {
     async fn cancelled_list_devices_does_not_extract_or_spawn() {
         let dir = scratch("cancelled");
         let (_tx, mut rx) = watch::channel(true);
-        let err = list_devices(&dir, &mut rx).await.unwrap_err();
+        let err = list_devices(&dir, &mut rx, false).await.unwrap_err();
         assert!(err.contains("dibatalkan"));
         assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn no_tail_simulates_logged_out_without_extracting_cli() {
+        let dir = scratch("no-tail");
+        let (_tx, mut rx) = watch::channel(false);
+        let err = list_devices(&dir, &mut rx, true).await.unwrap_err();
+        assert_eq!(err, NO_TAIL_SIMULATION_ERROR);
+        assert!(err.contains("NeedsLogin"), "{err}");
+        assert!(err.contains("--no-tail"), "{err}");
+        let err = ensure_ready(&dir, &mut rx, true).await.unwrap_err();
+        assert_eq!(err, NO_TAIL_SIMULATION_ERROR);
+        assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
+
+        // Cancellation still wins over the simulation, matching real CLI paths.
+        let (_tx, mut rx) = watch::channel(true);
+        let err = ensure_ready(&dir, &mut rx, true).await.unwrap_err();
+        assert!(err.contains("dibatalkan"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -766,7 +795,7 @@ mod tests {
     async fn cancelled_ensure_ready_does_not_extract_or_spawn() {
         let dir = scratch("ready-cancelled");
         let (_tx, mut rx) = watch::channel(true);
-        let err = ensure_ready(&dir, &mut rx).await.unwrap_err();
+        let err = ensure_ready(&dir, &mut rx, false).await.unwrap_err();
         assert!(err.contains("dibatalkan"));
         assert!(!dir.join(EMBEDDED_CLI_NAME).exists());
         let _ = std::fs::remove_dir_all(dir);

@@ -326,10 +326,24 @@ fisik 2027-01-02 (lihat bukti di tiap bagian), sisanya lewat unit test,
   Test: `tailscale_error_allows_skip_manual_ip_and_recovers_on_next_scan`,
   `tailscale_error_clears_selection_but_keeps_manual_ip`,
   `tailscale_step_always_exposes_hint_and_manual_ip_even_when_logged_out`.
+- **Flag simulasi `--no-tail`.** Menerima `--no-tail` dan alias typo
+  `---no-tail`; bentuk lain (`--no-tail=1`, `no-tail`, `--no-tailx`)
+  diabaikan. Saat aktif, `tailscale::list_devices` dan `ensure_ready` langsung
+  mengembalikan `NO_TAIL_SIMULATION_ERROR` (memuat `NeedsLogin` dan
+  `--no-tail`) tanpa mengekstrak/menjalankan CLI tertanam, preflight connect
+  gagal cepat dengan pesan yang sama, dan `deps::ensure_dependencies` melewati
+  prerequisite Tailscale (tidak memicu winget/UAC) sementara Apple usbmux tetap
+  dicek. Transport USB/Wi-Fi lokal tidak terpengaruh sehingga koneksi tetap
+  dapat berjalan seperti kondisi logout nyata. Test:
+  `no_tail_flag_is_parsed_only_as_an_exact_flag`,
+  `no_tail_simulates_logged_out_without_extracting_cli`,
+  `no_tail_skips_tailscale_install_prerequisite`,
+  `no_tail_scan_reports_simulated_logged_out_without_extracting_cli`.
   Status PC pengembang saat audit: Tailscale `1.104.5-t788384763-gd9218e278`,
   `BackendState: Running`, 3 peer. Logout fisik belum dilakukan karena
   memerlukan izin pengguna (berisiko memutus koneksi Tailscale aktif);
-  perilaku belum-login di atas baru terverifikasi unit test.
+  perilaku belum-login terverifikasi unit test dan jalur simulasi `--no-tail`,
+  belum diuji fisik dengan binary final.
 - Test UI: `wizard_polls_usb_and_tailscale_on_its_own`,
   `developer_guide_hides_once_mode_is_active`,
   `init_state_clears_cached_scan_lists_and_wizard_transients`.
@@ -1191,12 +1205,14 @@ sebagai event baru.
   bagian batas platform.
 
 ### 20. Build, test, clippy, portabilitas, Process Monitor
-- `cargo test --release` pada tree ini: **331 passed, 0 failed** (331 test
+- `cargo test --release` pada tree ini: **335 passed, 0 failed** (335 test
   terdaftar; termasuk seluruh test race, deferred intent, upload, cable,
   presence USB/Re-pair, frame-still, kredensial, media/decoder token, DDI
   cancel, Tailscale scan cancel, status backend Tailscale belum login/`Peer:
   null`/pesan spesifik, preflight `ensure_ready`, teardown grace/abort CLI
-  Tailscale, hint + IP manual wizard saat logout dan pemulihan auto-scan,
+  Tailscale, flag simulasi `--no-tail` (parser, status tanpa ekstrak CLI,
+  skip prerequisite dependensi, scan engine), hint + IP manual wizard saat
+  logout dan pemulihan auto-scan,
   config/vault lock, pemulihan file rusak,
   single-instance guard, seleksi field, chord Shift, blur klik, modal drop,
   tabrakan nama file clipboard case-insensitive, snapshot ukuran file upload,
@@ -1212,15 +1228,15 @@ sebagai event baru.
   `Connected(Box<Hid>)` agar tidak memicu `large_enum_variant`).
 - `cargo build --release`: portable exe x64 dengan `tailscale.exe` dan DDI
   tertanam; **exit 0**, `target\release\ifluent-remote.exe` =
-  **70.166.016 byte**, SHA-256
-  `A0F11C3101A3290C3539C026881A925A7425D0371AF4B8C0D4CBFE8FDCAC8AB8`
-  (2027-01-02, setelah hardening Tailscale belum-login/preflight/teardown).
-  Binary yang sama disalin ke
-  `target\acceptance-20270102\ifluent-remote.exe`: 70.166.016 byte, SHA-256
-  `A0F11C3101A3290C3539C026881A925A7425D0371AF4B8C0D4CBFE8FDCAC8AB8`.
+  **70.199.808 byte**, SHA-256
+  `641FA194D3F151F1755ABAF6602753CE2F1FB8978F5FC1F448E0AF1D80E44FEA`
+  (2027-01-02, setelah hardening Tailscale belum-login/preflight/teardown dan
+  flag simulasi `--no-tail`). Binary yang sama disalin ke
+  `target\acceptance-20270102\ifluent-remote.exe`: 70.199.808 byte, SHA-256
+  `641FA194D3F151F1755ABAF6602753CE2F1FB8978F5FC1F448E0AF1D80E44FEA`.
   Bukti fisik di §8-§19 diambil dengan binary acceptance sebelumnya
   (`DEBFDE3B...935F61`); binary baru ini belum menjalani uji fisik, termasuk
-  logout Tailscale yang menunggu izin pengguna.
+  simulasi/logout Tailscale yang menunggu izin pengguna.
 - Exe hanya mengimpor DLL sistem Windows/CRT.
 - Live Wi-Fi lokal v1.1.0 (release, data asli, tanpa USB): log
   `Wi-Fi lokal: mDNS multicast -> Widew-2.local ([fe80::be:431a:7a91:9104%13]:49152)`

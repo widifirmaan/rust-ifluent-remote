@@ -76,6 +76,8 @@ iFluent Remote pairs an iPhone over USB once, then reconnects over the highest-p
 
    Connect the iPhone by USB, trust the PC, pick the iPhone that appears automatically, enable Developer Mode if asked, select the iPhone's Tailscale peer, then enter one unlock credential (4-8 digit PIN or full password; leave empty for no password). Pairing data and secrets are saved under `data\` beside the exe.
 
+   To exercise the wizard/connect fallback as if Tailscale were logged out on this PC without touching the real service or triggering Tailscale installation, launch with `--no-tail` (the typo `---no-tail` is also accepted). USB and local Wi-Fi transports continue to work normally.
+
 ### Checks
 
 ```powershell
@@ -83,7 +85,7 @@ cargo test --release
 cargo clippy --all-targets -- -D warnings
 ```
 
-The app reads and writes only `data\` next to the executable. Copy the exe and `data\` folder together to move the setup to another PC; delete `data\` to reset to the wizard. Runtime logs go to `data\logs\ifluent-remote.log`. Current verified offline suite: 311 tests passed.
+The app reads and writes only `data\` next to the executable. Copy the exe and `data\` folder together to move the setup to another PC; delete `data\` to reset to the wizard. Runtime logs go to `data\logs\ifluent-remote.log`. Current verified offline suite: 335 tests passed.
 
 ## Platform Limits
 

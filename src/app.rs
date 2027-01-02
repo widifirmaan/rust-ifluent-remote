@@ -658,6 +658,9 @@ pub struct Engine {
     video: VideoBus,
     emit: Emit,
     sending_host: String,
+    /// `--no-tail` simulation: Tailscale status queries fail as logged out and
+    /// never extract or spawn the embedded CLI.
+    no_tail: bool,
     state: State,
     rotation: Arc<AtomicI32>,
     media_tx: UnboundedSender<MediaEvent>,
@@ -760,6 +763,7 @@ impl Engine {
         video: VideoBus,
         emit: Emit,
         sending_host: String,
+        no_tail: bool,
     ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
@@ -772,6 +776,7 @@ impl Engine {
             video,
             emit,
             sending_host,
+            no_tail,
             state: State::Idle,
             rotation: Arc::new(AtomicI32::new(0)),
             media_tx,
@@ -1242,11 +1247,12 @@ impl Engine {
         self.ts_scan_cancel = Some(cancel_tx);
         let internal = self.internal_tx.clone();
         let tools = self.config.paths().tools.clone();
+        let no_tail = self.no_tail;
         let task = tokio::spawn(async move {
             if let Some(prev) = previous {
                 let _ = prev.await;
             }
-            let result = tailscale::list_devices(&tools, &mut cancel_rx).await;
+            let result = tailscale::list_devices(&tools, &mut cancel_rx, no_tail).await;
             let _ = internal.send(Internal::TailscaleList { epoch, result });
         });
         self.ts_scan_task = Some(task);
@@ -1715,6 +1721,7 @@ impl Engine {
         self.connect_cli_running = cli_running.clone();
         let ddi_root = self.config.paths().ddi.clone();
         let tools_dir = ctx.config.paths().tools.clone();
+        let no_tail = self.no_tail;
         let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
             let cancelled = || cancel.load(Ordering::Relaxed);
@@ -1753,7 +1760,8 @@ impl Engine {
                     // needs approval) instead of a generic TCP timeout.
                     status("tailscale", "Memeriksa Tailscale di PC ini...".into());
                     cli_running.store(true, Ordering::Relaxed);
-                    let ready = tailscale::ensure_ready(&tools_dir, &mut cli_cancel_rx).await;
+                    let ready =
+                        tailscale::ensure_ready(&tools_dir, &mut cli_cancel_rx, no_tail).await;
                     cli_running.store(false, Ordering::Relaxed);
                     if cancelled() {
                         return;
@@ -4480,6 +4488,7 @@ mod tests {
             VideoBus::new(),
             emit,
             "test-host".to_string(),
+            false,
         );
         (engine, events, config, vault)
     }
@@ -4724,6 +4733,7 @@ mod tests {
             VideoBus::new(),
             emit,
             "test-host".to_string(),
+            false,
         );
         engine.wizard_id = 7;
         engine.wizard_active = true;
@@ -4781,6 +4791,7 @@ mod tests {
             VideoBus::new(),
             emit,
             "test-host".to_string(),
+            false,
         );
         (engine, events, config, vault, cmd_tx, cmd_rx)
     }
@@ -5036,6 +5047,33 @@ mod tests {
         assert!(stopped.load(Ordering::SeqCst));
         assert!(engine.ts_scan_cancel.is_none());
         assert!(engine.ts_scan_task.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn no_tail_scan_reports_simulated_logged_out_without_extracting_cli() {
+        let dir = scratch("no-tail-scan");
+        let (mut engine, events, config, _vault) = engine_with_recording(&dir);
+        engine.no_tail = true;
+        engine.wizard_active = true;
+        assert!(!engine.handle_command(Command::ListTailscale).await);
+        let internal = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.internal_rx.as_mut().unwrap().recv(),
+        )
+        .await
+        .expect("simulated scan finishes promptly")
+        .expect("internal result");
+        engine.handle_internal(internal).await;
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "tailscale_error");
+        assert_eq!(
+            ev[0].1["message"],
+            crate::device::tailscale::NO_TAIL_SIMULATION_ERROR
+        );
+        drop(ev);
+        assert!(!config.paths().tools.join("tailscale.exe").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -325,13 +325,27 @@ fn prereq_ready(prereq: Prereq) -> bool {
     }
 }
 
+fn missing_for_launch(
+    usbmux_ready: bool,
+    tailscale_ready: bool,
+    no_tail: bool,
+) -> Vec<Prereq> {
+    missing_prerequisites(usbmux_ready, no_tail || tailscale_ready)
+}
+
 /// Detection + unattended install of anything missing. Returns the labels of
 /// prerequisites that could not be made ready. Runs blocking; call from the
-/// startup worker thread.
-pub fn ensure_dependencies() -> Vec<String> {
-    let missing = missing_prerequisites(usbmux_ready(), tailscale_ready());
+/// startup worker thread. With `no_tail` (the `--no-tail` simulation) the
+/// Tailscale prerequisite is skipped entirely, so simulating a logged-out PC
+/// does not prompt to install Tailscale.
+pub fn ensure_dependencies(no_tail: bool) -> Vec<String> {
+    let missing = missing_for_launch(usbmux_ready(), tailscale_ready(), no_tail);
     if missing.is_empty() {
-        tracing::info!("dependensi sistem sudah siap (Apple usbmuxd + Tailscale)");
+        if no_tail {
+            tracing::info!("dependensi sistem sudah siap (Apple usbmuxd); Tailscale dilewati (--no-tail)");
+        } else {
+            tracing::info!("dependensi sistem sudah siap (Apple usbmuxd + Tailscale)");
+        }
         return Vec::new();
     }
     let Some(winget) = winget_executable() else {
@@ -419,7 +433,7 @@ pub fn failure_notice(failed: &[String]) -> Option<String> {
 /// appears immediately. When any prerequisite cannot be made ready, the
 /// callback runs on that worker thread with the failed labels; it must be
 /// thread-safe because it typically emits a UI notice.
-pub fn spawn_auto_install<F>(on_failed: F)
+pub fn spawn_auto_install<F>(no_tail: bool, on_failed: F)
 where
     F: FnOnce(Vec<String>) + Send + 'static,
 {
@@ -428,7 +442,7 @@ where
     let spawned = std::thread::Builder::new()
         .name("ifluent-deps".into())
         .spawn(move || {
-            let failed = ensure_dependencies();
+            let failed = ensure_dependencies(no_tail);
             if !failed.is_empty() {
                 let callback = worker_callback
                     .lock()
@@ -462,6 +476,16 @@ mod tests {
         assert_eq!(missing_prerequisites(true, false), vec![Prereq::Tailscale]);
         assert_eq!(
             missing_prerequisites(false, false),
+            vec![Prereq::AppleUsbmux, Prereq::Tailscale]
+        );
+    }
+
+    #[test]
+    fn no_tail_skips_tailscale_install_prerequisite() {
+        assert!(missing_for_launch(true, false, true).is_empty());
+        assert_eq!(missing_for_launch(false, false, true), vec![Prereq::AppleUsbmux]);
+        assert_eq!(
+            missing_for_launch(false, false, false),
             vec![Prereq::AppleUsbmux, Prereq::Tailscale]
         );
     }

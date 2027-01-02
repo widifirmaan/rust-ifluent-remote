@@ -32,7 +32,21 @@ fn main() {
     }
 }
 
+/// `--no-tail` (also accepts the common `---no-tail` typo) simulates a
+/// logged-out Tailscale on this PC without touching the real service, so the
+/// wizard/preflight fallback path can be exercised safely. `--no-tail=...` is
+/// not a flag value and is deliberately ignored.
+fn no_tail_requested<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .any(|arg| matches!(arg.as_ref(), "--no-tail" | "---no-tail"))
+}
+
 fn bootstrap() -> Result<(), String> {
+    let no_tail = no_tail_requested(std::env::args().skip(1));
     let exe = std::env::current_exe()
         .map_err(|e| format!("Cannot locate the application executable: {e}"))?;
     let exe_dir = exe
@@ -48,6 +62,9 @@ fn bootstrap() -> Result<(), String> {
     std::env::set_var("TMP", &paths.tmp);
     logging::init(&paths.log_file())?;
     tracing::info!("iFluent Remote starting from {}", paths.exe_dir.display());
+    if no_tail {
+        tracing::info!("simulasi Tailscale belum login aktif (--no-tail)");
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -59,5 +76,26 @@ fn bootstrap() -> Result<(), String> {
     let vault = Vault::open(paths.clone())?;
     let config = ConfigStore::open(paths.clone())?;
 
-    ui::run(paths, runtime, video, config, std::sync::Arc::new(vault));
+    ui::run(
+        paths,
+        runtime,
+        video,
+        config,
+        std::sync::Arc::new(vault),
+        no_tail,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_tail_requested;
+
+    #[test]
+    fn no_tail_flag_is_parsed_only_as_an_exact_flag() {
+        assert!(no_tail_requested(["--no-tail"]));
+        assert!(no_tail_requested(["---no-tail"]));
+        assert!(no_tail_requested(["other", "--no-tail", "extra"]));
+        assert!(!no_tail_requested(Vec::<&str>::new()));
+        assert!(!no_tail_requested(["--no-tail=1", "no-tail", "--no-tailx"]));
+    }
 }
